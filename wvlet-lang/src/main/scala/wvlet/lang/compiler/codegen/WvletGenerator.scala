@@ -9,7 +9,7 @@ import wvlet.lang.compiler.transform.ExpressionEvaluator
 import wvlet.lang.model.SyntaxTreeNode
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.plan.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
     ctx: Context = Context.NoContext
@@ -126,6 +126,30 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
       dd + wsOrNL + concat(n.postComments.reverse.map(c => text(c.str)), linebreak)
     else
       wl(dd, wl(n.postComments.map(c => text(c.str))))
+
+  /**
+    * Flatten a Doc tree replacing VList (newlines) with explicit pipe operators. This is used for
+    * stage bodies in flows where newline-as-implicit-pipe doesn't work due to parsing ambiguity.
+    */
+  private def flattenWithPipes(d: Doc): Doc =
+    import CodeFormatter.*
+    d match
+      case VList(d1, d2) =>
+        flattenWithPipes(d1) + text(" | ") + flattenWithPipes(d2)
+      case HList(d1, d2) =>
+        flattenWithPipes(d1) + flattenWithPipes(d2)
+      case Nest(inner) =>
+        flattenWithPipes(inner)
+      case Block(inner) =>
+        ws + flattenWithPipes(inner)
+      case Group(inner) =>
+        flattenWithPipes(inner)
+      case NewLine | WhiteSpaceOrNewLine | MaybeNewLine =>
+        ws
+      case LineBreak =>
+        d // preserve explicit line breaks
+      case _ =>
+        d
 
   private def ddl(d: DDL)(using sc: SyntaxContext): Doc =
     d match
@@ -522,10 +546,103 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
           }
       case e: EmptyRelation =>
         empty
+      case p: PartialQueryApply =>
+        val partialQueryCall =
+          if p.args.isEmpty then
+            expr(p.partialQueryRef)
+          else
+            expr(p.partialQueryRef) + paren(cl(p.args.map(a => expr(a))))
+        relation(p.child) /
+          code(p) {
+            text("|") + ws + partialQueryCall
+          }
       case s: Show =>
         code(s) {
           wl("show", s.showType.toString, s.inExpr.map(x => wl("in", expr(x))))
         }
+      // Flow-related relations
+      case s: StageDef =>
+        // Note: inputRefs are tracked for dependency analysis but the body already contains
+        // the full relation (including 'from' clause), so we only output the body.
+        // Use flattenWithPipes to output stage body inline with explicit pipes,
+        // avoiding parsing ambiguity with newline-as-implicit-pipe inside flows.
+        val trigger =
+          s.trigger match
+            case Some(t) =>
+              wl("if", triggerExpr(t))
+            case None =>
+              empty
+        val config =
+          if s.config.isEmpty then
+            empty
+          else
+            wl("with", "{") + nest(linebreak + configItems(s.config)) + linebreak + "}"
+        val deps =
+          if s.dependsOn.isEmpty then
+            empty
+          else
+            wl("depends on", cl(s.dependsOn.map(d => expr(d))))
+        val body = s.body.map(b => flattenWithPipes(relation(b))).getOrElse(empty)
+        code(s) {
+          group(wl("stage", text(s.name.name), trigger, config, "=", deps, body))
+        }
+      case r: FlowRoute =>
+        val prev     = relation(r.child)
+        val byClause = r.byExpr.map(e => wl("by", expr(e))).getOrElse(empty)
+        val cases    = r
+          .cases
+          .map { c =>
+            c.percentage match
+              case Some(pct) =>
+                wl("case", text(s"${pct}"), "->", expr(c.target))
+              case None =>
+                wl("case", expr(c.condition.get), "->", expr(c.target))
+          }
+        val elseCase = r.elseTarget.map(t => wl("else", "->", expr(t)))
+        prev /
+          code(r) {
+            wl("route", byClause) + text(" {") + nest(linebreak + lines(cases ++ elseCase.toList)) +
+              linebreak + "}"
+          }
+      case f: FlowFork =>
+        val prev   = relation(f.child)
+        val stages = f.stages.map(s => relation(s))
+        prev /
+          code(f) {
+            text("fork {") + nest(linebreak + lines(stages)) + linebreak + "}"
+          }
+      case m: FlowMerge =>
+        val sources  = cl(m.sources.map(s => expr(s)))
+        val joinCond = m.joinCondition.map(c => wl("on", expr(c)))
+        code(m) {
+          group(wl("merge", sources, joinCond))
+        }
+      case w: FlowWait =>
+        val prev = relation(w.child)
+        prev /
+          code(w) {
+            group(wl("wait", paren(expr(w.duration))))
+          }
+      case a: FlowActivate =>
+        val prev    = relation(a.child)
+        val allArgs = expr(a.target) :: a.params.map(p => expr(p))
+        val params  = paren(cl(allArgs))
+        prev /
+          code(a) {
+            group(wl("activate", params))
+          }
+      case j: FlowJump =>
+        val prev = relation(j.child)
+        prev /
+          code(j) {
+            group(wl("->", expr(j.targetFlow)))
+          }
+      case e: FlowEnd =>
+        val prev = relation(e.child)
+        prev /
+          code(e) {
+            text("end()")
+          }
       case other =>
         unsupportedNode(s"relation ${other.nodeName}", other.span)
 
@@ -601,6 +718,34 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
               "= "
           group(wl("type", text(t.name.name) + typeParams, defContexts, parent, sep)) +
             indentedBrace(concat(t.elems.map(e => group(expr(e))), linebreak))
+        case p: PartialQueryDef =>
+          val params =
+            if p.params.isEmpty then
+              empty
+            else
+              paren(cl(p.params.map(x => expr(x))))
+          group(wl("def", text(p.name.name) + params, "=")) + nest(linebreak + relation(p.body))
+        case f: FlowDef =>
+          val dependency =
+            f.dependency match
+              case Some(DependsOnFlow(flowName, _)) =>
+                wl("depends", "on", expr(flowName))
+              case Some(FlowStatePredicate(flowName, stateName, _)) =>
+                wl("if", expr(flowName) + "." + stateName)
+              case None =>
+                empty
+          val params =
+            if f.params.isEmpty then
+              empty
+            else
+              paren(cl(f.params.map(x => expr(x))))
+          val config =
+            if f.config.isEmpty then
+              empty
+            else
+              wl("with", "{") + nest(linebreak + configItems(f.config)) + linebreak + "}"
+          group(wl("flow", text(f.name.name), dependency, params, config, "= {")) +
+            nest(linebreak + lines(f.stages.map(s => relation(s)))) + linebreak + "}"
         case t: ShowQuery =>
           group(wl("show", "query", expr(t.name)))
         case u: UseSchema =>
@@ -719,8 +864,12 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         case i: IntervalLiteral =>
           val s = StringLiteral.fromString(i.stringValue, i.span)
           expr(s) + text(":interval")
+        case d: DurationLiteral =>
+          text(d.stringValue)
         case g: GenericLiteral =>
           text(s"${g.value.stringValue}:${g.literalType.typeName}")
+        case c: ConfigItem =>
+          wl(expr(c.key) + ":", expr(c.value))
         case l: Literal =>
           text(l.stringValue)
         case bq: BackquoteInterpolatedIdentifier =>
@@ -930,5 +1079,34 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         nameExpr(t.name.toExpr)
       case other =>
         expr(e.sqlExpr)
+
+  /**
+    * Generate code for a list of config items.
+    */
+  private def configItems(items: List[ConfigItem])(using sc: SyntaxContext): Doc = lines(
+    items.map(item => group(wl(expr(item.key) + ":", expr(item.value))))
+  )
+
+  /**
+    * Generate code for a stage trigger expression.
+    *
+    * Handles operator precedence by wrapping TriggerOr in parentheses when inside TriggerAnd, since
+    * 'and' has higher precedence than 'or'.
+    */
+  private def triggerExpr(t: StageTrigger)(using sc: SyntaxContext): Doc =
+    t match
+      case StatePredicate(stageName, stateName, _) =>
+        expr(stageName) + text(".") + text(stateName)
+      case TriggerAnd(left, right, _) =>
+        // Wrap TriggerOr children in parentheses to preserve precedence
+        def childDoc(c: StageTrigger): Doc =
+          c match
+            case _: TriggerOr =>
+              paren(triggerExpr(c))
+            case _ =>
+              triggerExpr(c)
+        childDoc(left) + text(" and ") + childDoc(right)
+      case TriggerOr(left, right, _) =>
+        triggerExpr(left) + text(" or ") + triggerExpr(right)
 
 end WvletGenerator

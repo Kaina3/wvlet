@@ -13,13 +13,13 @@
  */
 package wvlet.lang.runner.connector.snowflake
 
-import wvlet.airframe.control.Control
 import wvlet.lang.catalog.SQLFunction
+import wvlet.uni.control.Control
 import wvlet.lang.compiler.DBType
 import wvlet.lang.compiler.WorkEnv
 import wvlet.lang.model.DataType
 import wvlet.lang.runner.connector.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import java.sql.Connection
 import java.sql.DriverManager

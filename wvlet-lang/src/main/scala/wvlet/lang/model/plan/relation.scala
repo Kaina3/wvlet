@@ -13,7 +13,7 @@
  */
 package wvlet.lang.model.plan
 
-import wvlet.airframe.ulid.ULID
+import wvlet.uni.util.ULID
 import wvlet.lang.api.Span.NoSpan
 import wvlet.lang.api.Span
 import wvlet.lang.api.StatusCode
@@ -24,7 +24,7 @@ import wvlet.lang.compiler.TermName
 import wvlet.lang.model.*
 import wvlet.lang.model.DataType.*
 import wvlet.lang.model.expr.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import scala.collection.immutable.ListMap
 
@@ -373,6 +373,38 @@ case class Transform(child: Relation, transformItems: List[Attribute], span: Spa
       child.relationType
     )
     pt
+
+/**
+  * Application of a partial query to an input relation. This is an intermediate representation that
+  * gets resolved by TypeResolver to inline the partial query body.
+  *
+  * Example: `from users | is_active` becomes PartialQueryApply(TableRef(users), is_active, ...)
+  *
+  * @param child
+  *   The input relation
+  * @param partialQueryRef
+  *   Reference to the partial query (identifier or function call with args)
+  * @param args
+  *   Arguments if the partial query is parameterized
+  * @param span
+  *   Source location
+  */
+case class PartialQueryApply(
+    child: Relation,
+    partialQueryRef: NameExpr,
+    args: List[Expression],
+    span: Span
+) extends UnaryRelation:
+  override def toString: String =
+    if args.isEmpty then
+      s"PartialQueryApply[${partialQueryRef.fullName}](${child})"
+    else
+      s"PartialQueryApply[${partialQueryRef.fullName}(${args.mkString(", ")})](${child})"
+
+  // The relation type will be determined after the partial query is resolved
+  override def relationType: RelationType = child.relationType
+
+// Flow-related classes have been moved to flow.scala
 
 case class AddColumnsToRelation(child: Relation, newColumns: List[Attribute], span: Span)
     extends UnaryRelation

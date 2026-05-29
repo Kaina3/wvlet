@@ -1,15 +1,17 @@
 package wvlet.lang.ui.component.editor
 
-import wvlet.airframe.rx.Cancelable
-import wvlet.airframe.rx.Rx
-import wvlet.airframe.rx.RxVar
+// Local Rx work runs on uni.rx (the RPC client returns it). RxVar stays on airframe.rx because
+// it's bound into airframe-rx-html UI components downstream — uni doesn't ship an rx-html
+// replacement yet.
+import wvlet.uni.rx.RxVar
+import wvlet.uni.rx.Rx
 import wvlet.lang.api.v1.frontend.FrontendApi.QueryInfoRequest
 import wvlet.lang.api.v1.frontend.FrontendApi.QueryResponse
 import wvlet.lang.api.v1.frontend.FrontendRPC.RPCAsyncClient
 import wvlet.lang.api.v1.query.QueryError
 import wvlet.lang.api.v1.query.QueryInfo
 import wvlet.lang.api.v1.query.QueryRequest
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import java.util.concurrent.TimeUnit
 import scala.util.Failure

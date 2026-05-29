@@ -128,3 +128,55 @@ case class ModelDef(
 
 case class ValDef(name: TermName, dataType: DataType, expr: Expression, span: Span)
     extends LanguageStatement
+
+/**
+  * A partial query definition that can be applied to relations via pipe. Unlike ModelDef which
+  * defines a complete query starting with 'from', PartialQueryDef defines a query fragment starting
+  * with an operator (where, select, etc.) that can be composed with any relation.
+  *
+  * Example: def is_active = where age > 18 def core_fields = select id, name def older_than(min:
+  * int) = where age > min
+  *
+  * Usage: from users | is_active | core_fields
+  */
+case class PartialQueryDef(name: TermName, params: List[DefArg], body: Relation, span: Span)
+    extends LanguageStatement
+
+/**
+  * FlowDef represents a data flow/workflow definition.
+  *
+  * A flow is a collection of named stages that define a data pipeline with branching, merging, and
+  * control flow capabilities. Unlike PartialQueryDef which is a reusable query fragment, FlowDef
+  * represents a complete workflow with multiple interconnected stages.
+  *
+  * Example:
+  * {{{
+  * flow CustomerJourney(entry_segment: string) = {
+  *   stage entry = from users | where segment_id = entry_segment
+  *   stage check = from entry | switch { case _.active -> engaged; else -> dormant }
+  *   stage engaged = from check | activate('email')
+  *   stage dormant = from check | end()
+  * }
+  * }}}
+  *
+  * @param name
+  *   The name of the flow
+  * @param dependency
+  *   Optional dependency on another flow
+  * @param params
+  *   Parameters for the flow
+  * @param config
+  *   Configuration items for the flow (e.g., schedule, timezone)
+  * @param stages
+  *   List of stage definitions within the flow
+  * @param span
+  *   Source location
+  */
+case class FlowDef(
+    name: TermName,
+    dependency: Option[FlowDependency],
+    params: List[DefArg],
+    config: List[ConfigItem],
+    stages: List[StageDef],
+    span: Span
+) extends LanguageStatement

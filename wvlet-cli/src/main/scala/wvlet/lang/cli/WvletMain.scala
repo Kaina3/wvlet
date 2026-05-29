@@ -1,15 +1,15 @@
 package wvlet.lang.cli
 
-import wvlet.airframe.Design
-import wvlet.airframe.launcher.Launcher
-import wvlet.airframe.launcher.command
+import wvlet.uni.cli.launcher.Launcher
+import wvlet.uni.cli.launcher.command
+import wvlet.uni.design.Design
 import wvlet.lang.BuildInfo
 import wvlet.lang.api.WvletLangException
 import wvlet.lang.compiler.WorkEnv
 import wvlet.lang.runner.connector.DBConnectorProvider
 import wvlet.lang.server.WvletServer
 import wvlet.lang.server.WvletServerConfig
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 object WvletMain:
   private def launcher: Launcher = Launcher.of[WvletMain]

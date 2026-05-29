@@ -25,7 +25,7 @@ import wvlet.lang.model.plan.*
 import wvlet.lang.model.Type
 import wvlet.lang.model.Type.NoType
 import wvlet.lang.model.Type.FunctionType
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * New typer implementation using bottom-up traversal and tpe field. This is designed to replace
@@ -57,8 +57,8 @@ object Typer extends Phase("typer") with LogSupport:
           warn(s"  ${err.message} at ${err.sourceLocation(using context)}")
         }
 
-    // For now, just return the unit unchanged
-    // TODO: Store typed plan in CompilationUnit once we have a field for it
+    // Store the typed plan in CompilationUnit
+    unit.resolvedPlan = typed
     unit
 
   // ============================================

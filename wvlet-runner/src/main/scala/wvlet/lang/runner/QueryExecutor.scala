@@ -13,9 +13,8 @@
  */
 package wvlet.lang.runner
 
-import wvlet.airframe.codec.JDBCCodec
-import wvlet.airframe.codec.MessageCodec
 import wvlet.lang.api.v1.query.QuerySelection
+import wvlet.lang.runner.codec.JDBCCodec
 import wvlet.lang.api.LinePosition
 import wvlet.lang.api.StatusCode
 import wvlet.lang.api.WvletLangException
@@ -35,10 +34,14 @@ import wvlet.lang.model.DataType.SchemaType
 import wvlet.lang.model.DataType.UnresolvedType
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.plan.*
+import wvlet.lang.compiler.connector.QueryResult as XPQueryResult
 import wvlet.lang.runner.connector.DBConnector
 import wvlet.lang.runner.connector.DBConnectorProvider
-import wvlet.log.LogLevel
-import wvlet.log.LogSupport
+import wvlet.lang.runner.connector.trino.TrinoConnector
+import wvlet.uni.log.LogLevel
+import wvlet.uni.log.LogSupport
+import wvlet.uni.weaver.Weaver
+import wvlet.uni.weaver.codec.PrimitiveWeaver.given
 
 import java.sql.SQLException
 import scala.collection.immutable.ListMap
@@ -303,7 +306,7 @@ class QueryExecutor(
     import java.io.{BufferedWriter, File, FileOutputStream, FileWriter, OutputStreamWriter}
     import java.sql.ResultSet
     import java.util.zip.GZIPOutputStream
-    import wvlet.airframe.ulid.ULID
+    import wvlet.uni.util.ULID
     import java.nio.file.{Files, Paths}
     import scala.util.Using
 
@@ -330,12 +333,12 @@ class QueryExecutor(
 
     def writeJSONL(rs: ResultSet, out: File): Long =
       var rowCount = 0L
-      val rowCodec = MessageCodec.of[ListMap[String, Any]]
+      val rowCodec = summon[Weaver[ListMap[String, Any]]]
       Using.resource(BufferedWriter(OutputStreamWriter(GZIPOutputStream(FileOutputStream(out))))) {
         w =>
           val codec = JDBCCodec(rs)
           val it    = codec.mapMsgPackMapRows { msgpack =>
-            rowCodec.fromMsgPack(msgpack)
+            rowCodec.unweave(msgpack)
           }
           while it.hasNext do
             val row = it.next()
@@ -345,14 +348,41 @@ class QueryExecutor(
       }
       rowCount
 
+    // Cross-platform variant for backends that don't expose a JDBC ResultSet (Trino HTTP).
+    // Stream the materialized QueryResult through the same JSON writer the JDBC path produces.
+    def writeJSONLFromXP(r: XPQueryResult, out: File): Long =
+      val rowCodec = summon[Weaver[ListMap[String, Any]]]
+      val names    = r.columns.map(_.name.name)
+      Using.resource(BufferedWriter(OutputStreamWriter(GZIPOutputStream(FileOutputStream(out))))) {
+        w =>
+          r.rows
+            .foreach { row =>
+              val pairs = names
+                .iterator
+                .zip(row.values.iterator)
+                .map { case (n, v) =>
+                  n -> v.orNull.asInstanceOf[Any]
+                }
+              w.write(rowCodec.toJson(ListMap.from(pairs)))
+              w.newLine()
+            }
+      }
+      r.rowCount.toLong
+
     // 1) Execute on Trino (or current engine) and dump to JSONL
     val baseSQL = GenSQL.generateSQLFromRelation(save.child, addHeader = false)
     given monitor: QueryProgressMonitor = context.queryProgressMonitor
-    getDBConnector(defaultProfile).runQuery(baseSQL.sql) { rs =>
-      val n = writeJSONL(rs, jsonlFile)
-      workEnv.info(s"Exported ${n} rows to compressed JSONL at ${jsonlFile.getPath}")
-      n
-    }
+    val sourceConn                      = getDBConnector(defaultProfile)
+    val n                               =
+      sourceConn match
+        case trino: TrinoConnector =>
+          // Trino flows through the HTTP path (PR-D): no JDBC ResultSet, materialize via SqlConnector.
+          writeJSONLFromXP(trino.asSqlConnector.execute(baseSQL.sql), jsonlFile)
+        case _ =>
+          sourceConn.runQuery(baseSQL.sql) { rs =>
+            writeJSONL(rs, jsonlFile)
+          }
+    workEnv.info(s"Exported ${n} rows to compressed JSONL at ${jsonlFile.getPath}")
 
     // 2) Directly COPY from read_json_auto() to Parquet via DuckDB
     val duck                  = dbConnectorProvider.getConnector(DBType.DuckDB, None)
@@ -421,38 +451,47 @@ class QueryExecutor(
               getDBConnector(defaultProfile)
 
           val result =
-            connector.runQuery(generatedSQL.sql) { rs =>
-              val metadata = rs.getMetaData
-              val fields   =
-                for i <- 1 to metadata.getColumnCount
-                yield NamedType(
-                  Name.termName(metadata.getColumnName(i)),
-                  Try(DataType.parse(metadata.getColumnTypeName(i))).getOrElse {
-                    UnresolvedType(metadata.getColumnTypeName(i))
+            connector match
+              case trino: TrinoConnector =>
+                // PR-B: route Trino through the HTTP-backed SqlConnector view added in PR-A.
+                // No JDBC ResultSet, no `JDBCCodec` — `QueryResult.rows` already comes back as
+                // `Seq[Option[String]]` per column, which is the same shape DuckDB's
+                // `varchar`-coerced JDBC path produces downstream. DuckDB stays on the JDBC
+                // path below until it gets its own `SqlConnector` (PR-C+ in this series).
+                tableRowsFromXP(trino.asSqlConnector.execute(generatedSQL.sql))
+              case _ =>
+                connector.runQuery(generatedSQL.sql) { rs =>
+                  val metadata = rs.getMetaData
+                  val fields   =
+                    for i <- 1 to metadata.getColumnCount
+                    yield NamedType(
+                      Name.termName(metadata.getColumnName(i)),
+                      Try(DataType.parse(metadata.getColumnTypeName(i))).getOrElse {
+                        UnresolvedType(metadata.getColumnTypeName(i))
+                      }
+                    )
+                  val outputType = SchemaType(None, Name.NoTypeName, fields.toList)
+                  trace(outputType)
+
+                  val codec    = JDBCCodec(rs)
+                  val rowCodec = summon[Weaver[ListMap[String, Any]]]
+                  var rowCount = 0
+                  val it       = codec.mapMsgPackMapRows { msgpack =>
+                    if rowCount <= config.rowLimit then
+                      rowCodec.unweave(msgpack)
+                    else
+                      null
                   }
-                )
-              val outputType = SchemaType(None, Name.NoTypeName, fields.toList)
-              trace(outputType)
 
-              val codec    = JDBCCodec(rs)
-              val rowCodec = MessageCodec.of[ListMap[String, Any]]
-              var rowCount = 0
-              val it       = codec.mapMsgPackMapRows { msgpack =>
-                if rowCount <= config.rowLimit then
-                  rowCodec.fromMsgPack(msgpack)
-                else
-                  null
-              }
+                  val rows = Seq.newBuilder[ListMap[String, Any]]
+                  while it.hasNext do
+                    val row = it.next()
+                    rowCount += 1
+                    if row != null && rowCount <= config.rowLimit then
+                      rows += row
 
-              val rows = Seq.newBuilder[ListMap[String, Any]]
-              while it.hasNext do
-                val row = it.next()
-                rowCount += 1
-                if row != null && rowCount <= config.rowLimit then
-                  rows += row
-
-              TableRows(outputType, rows.result(), rowCount)
-            }
+                  TableRows(outputType, rows.result(), rowCount)
+                }
           result
         catch
           case e: SQLException =>
@@ -466,6 +505,32 @@ class QueryExecutor(
     end match
 
   end executeQuery
+
+  /**
+    * Adapt a cross-platform `XPQueryResult` (from `SqlConnector.execute`) into the runner's
+    * `TableRows`. Rows come back as `Seq[Option[String]]`; we zip with the declared column names to
+    * build the `ListMap[String, Any]` shape downstream renderers (web UI, REPL printer) already
+    * expect. `None` cells map to `null` to match the JDBC path, where `rs.getString` + `wasNull()`
+    * produces the same effective representation.
+    */
+  private def tableRowsFromXP(r: XPQueryResult): TableRows =
+    val outputType    = SchemaType(None, Name.NoTypeName, r.columns.toList)
+    val columnNames   = r.columns.map(_.name.name)
+    val truncatedRows =
+      r.rows
+        .iterator
+        .take(config.rowLimit)
+        .map { row =>
+          val pairs = columnNames
+            .iterator
+            .zip(row.values.iterator)
+            .map { case (name, value) =>
+              name -> value.orNull.asInstanceOf[Any]
+            }
+          ListMap.from(pairs)
+        }
+        .toList
+    TableRows(outputType, truncatedRows, r.rowCount)
 
   private def executeDebug(debugPlan: ExecuteDebug, lastResult: QueryResult)(using
       context: Context

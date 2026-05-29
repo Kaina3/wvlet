@@ -1,10 +1,7 @@
 package wvlet.lang.compiler
 
-import wvlet.log.LogFormatter.SourceCodeLogFormatter
-import wvlet.log.LogLevel.ALL
-import wvlet.log.LogLevel
-import wvlet.log.LogRotationHandler
-import wvlet.log.Logger
+import wvlet.uni.log.LogLevel
+import wvlet.uni.log.Logger
 
 /**
   * Working directory for finding .wv files and target folders for logs and cache
@@ -13,6 +10,13 @@ import wvlet.log.Logger
   */
 case class WorkEnv(path: String = ".", logLevel: LogLevel = Logger.getDefaultLogLevel)
     extends WorkEnvCompat:
+
+  /**
+    * True iff `path` is an existing directory containing at least one `.wv` file. On the browser
+    * (uni `BrowserFileSystem`) this is naturally `false` because the in-memory FS is empty.
+    */
+  lazy val hasWvletFiles: Boolean =
+    SourceIO.isDirectory(path) && SourceIO.listFiles(path).exists(_.endsWith(".wv"))
 
   def targetFolder: String =
     if hasWvletFiles then
@@ -30,6 +34,18 @@ case class WorkEnv(path: String = ".", logLevel: LogLevel = Logger.getDefaultLog
     else
       // Use the global folder at the user home for an arbitrary directory
       s"${sys.props("user.home")}/.cache/wvlet"
+
+  def saveToCache(path: String, content: String): Unit = SourceIO.writeString(
+    s"${cacheFolder}/${path}",
+    content
+  )
+
+  def loadCache(path: String): Option[VirtualFile] =
+    val target = s"${cacheFolder}/${path}"
+    if SourceIO.existsFile(target) then
+      Some(LocalFile(target))
+    else
+      None
 
   val compilerLogger: Logger = Logger("wvlet.lang.runner")
 

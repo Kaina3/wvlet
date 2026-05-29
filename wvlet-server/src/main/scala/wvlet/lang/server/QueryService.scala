@@ -1,7 +1,5 @@
 package wvlet.lang.server
 
-import wvlet.airframe.control.ThreadUtil
-import wvlet.airframe.ulid.ULID
 import wvlet.lang.api.SourceLocation
 import wvlet.lang.api.StatusCode
 import wvlet.lang.api.WvletLangException
@@ -18,7 +16,9 @@ import wvlet.lang.compiler.query.QueryProgressMonitor
 import wvlet.lang.runner.QueryExecutor
 import wvlet.lang.runner.WvletScriptRunner
 import wvlet.lang.runner.connector.DBConnector
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
+import wvlet.uni.util.ThreadUtil
+import wvlet.uni.util.ULID
 
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap

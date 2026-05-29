@@ -13,7 +13,7 @@
  */
 package wvlet.lang.compiler.parser
 
-import wvlet.airframe.SourceCode
+import wvlet.uni.util.SourceCode
 import wvlet.lang.api.Span
 import wvlet.lang.api.StatusCode
 import wvlet.lang.api.Span.NoSpan
@@ -30,9 +30,10 @@ import wvlet.lang.model.DataType
 import wvlet.lang.model.SyntaxTreeNode
 import wvlet.lang.model.TreeNode
 import wvlet.lang.model.plan
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import scala.collection.immutable.ListMap
+import scala.collection.mutable.ListBuffer
 import scala.util.Try
 
 /**
@@ -221,6 +222,10 @@ class WvletParser(unit: CompilationUnit, isContextUnit: Boolean = false) extends
       case WvletToken.DOUBLE_QUOTE_STRING =>
         consume(WvletToken.DOUBLE_QUOTE_STRING)
         DoubleQuotedIdentifier(t.str, spanFrom(t))
+      case kw if kw.isNonReservedKeyword =>
+        // Non-reserved keywords can be used as identifiers
+        consume(t.token)
+        UnquotedIdentifier(t.str, spanFrom(t))
       case _ =>
         // TODO Define what is reserved (e.g., select, add, true, etc.) or not (e.g., count, table, user)
         reserved()
@@ -237,6 +242,10 @@ class WvletParser(unit: CompilationUnit, isContextUnit: Boolean = false) extends
       case WvletToken.BACKQUOTED_IDENTIFIER =>
         consume(WvletToken.BACKQUOTED_IDENTIFIER)
         BackQuotedIdentifier(t.str, DataType.UnknownType, spanFrom(t))
+      case kw if kw.isNonReservedKeyword =>
+        // Non-reserved keywords can be used as identifiers
+        consume(t.token)
+        UnquotedIdentifier(t.str, spanFrom(t))
       case _ =>
         reserved()
   }
@@ -283,6 +292,505 @@ class WvletParser(unit: CompilationUnit, isContextUnit: Boolean = false) extends
         val stmt: LogicalPlan = statement()
         stmt :: statements()
 
+  /**
+    * Parse a def statement, which can be either a regular function def or a partial query def. If
+    * the body starts with a partial query operator (where, select, etc.), it's parsed as a
+    * PartialQueryDef. Otherwise, it's parsed as a TopLevelFunctionDef.
+    */
+  def defStatement(): LogicalPlan = node {
+    def funName(): NameExpr =
+      val t = scanner.lookAhead()
+      t.token match
+        case id if id.isIdentifier =>
+          identifier()
+        case WvletToken.PLUS | WvletToken.MINUS | WvletToken.STAR | WvletToken.DIV | WvletToken
+              .MOD | WvletToken.AMP | WvletToken.EQ | WvletToken.NEQ | WvletToken.LT | WvletToken
+              .LTEQ | WvletToken.GT | WvletToken.GTEQ =>
+          // symbols
+          consume(t.token)
+          UnquotedIdentifier(t.str, spanFrom(t))
+        case _ =>
+          reserved()
+
+    val t                  = consume(WvletToken.DEF)
+    val name               = funName()
+    val args: List[DefArg] =
+      scanner.lookAhead().token match
+        case WvletToken.L_PAREN =>
+          consume(WvletToken.L_PAREN)
+          val args = defArgs()
+          consume(WvletToken.R_PAREN)
+          args
+        case _ =>
+          Nil
+
+    val defScope: List[DefContext] = context()
+
+    val retType: Option[DataType] =
+      scanner.lookAhead().token match
+        case WvletToken.COLON =>
+          consume(WvletToken.COLON)
+          val id = identifier()
+          val tp = typeParams()
+          Some(DataType.parse(id.fullName, tp))
+        case _ =>
+          None
+
+    scanner.lookAhead().token match
+      case WvletToken.EQ =>
+        consume(WvletToken.EQ)
+        val bodyToken = scanner.lookAhead()
+        if bodyToken.token.isPartialQueryOperator then
+          // Parse as partial query def
+          val body = partialQueryBody()
+          PartialQueryDef(Name.termName(name.leafName), args, body, spanFrom(t))
+        else
+          // Parse as regular function def
+          val body: Option[Expression] =
+            bodyToken.token match
+              case WvletToken.NATIVE =>
+                consume(WvletToken.NATIVE)
+                Some(NativeExpression(name.fullName, retType, spanFrom(bodyToken)))
+              case _ =>
+                Some(expression())
+          TopLevelFunctionDef(
+            FunctionDef(Name.termName(name.leafName), args, defScope, retType, body, spanFrom(t)),
+            spanFrom(t)
+          )
+      case _ =>
+        // No body - regular function def
+        TopLevelFunctionDef(
+          FunctionDef(Name.termName(name.leafName), args, defScope, retType, None, spanFrom(t)),
+          spanFrom(t)
+        )
+  }
+
+  /**
+    * Parse a flow definition: `flow Name(params) = { stage ... }`
+    *
+    * Supports:
+    *   - Flow dependency: `flow Name depends on OtherFlow = { ... }`
+    *   - Flow trigger: `flow Name if OtherFlow.failed = { ... }`
+    *   - Flow config: `flow Name with { schedule: cron(...) } = { ... }`
+    */
+  def flowDef(): FlowDef = node {
+    val t    = consume(WvletToken.FLOW)
+    val name = identifier()
+
+    // Parse optional flow dependency or trigger
+    val dependency: Option[FlowDependency] =
+      scanner.lookAhead().token match
+        case WvletToken.DEPENDS =>
+          consume(WvletToken.DEPENDS)
+          consume(WvletToken.ON)
+          val flowName = identifier()
+          Some(DependsOnFlow(flowName, spanFrom(t)))
+        case WvletToken.IF =>
+          consume(WvletToken.IF)
+          val flowName = identifier()
+          consume(WvletToken.DOT)
+          val stateToken = consumeToken()
+          val stateName  = stateToken.str
+          if stateName != "failed" && stateName != "done" then
+            throw StatusCode
+              .SYNTAX_ERROR
+              .newException(
+                s"Expected 'failed' or 'done', but found '${stateName}'",
+                stateToken.sourceLocation
+              )
+          Some(FlowStatePredicate(flowName, stateName, spanFrom(t)))
+        case _ =>
+          None
+
+    // Parse optional parameters
+    val params: List[DefArg] =
+      scanner.lookAhead().token match
+        case WvletToken.L_PAREN =>
+          consume(WvletToken.L_PAREN)
+          val args = defArgs()
+          consume(WvletToken.R_PAREN)
+          args
+        case _ =>
+          Nil
+
+    // Parse optional config block
+    val config = parseConfigBlock()
+
+    consume(WvletToken.EQ)
+    consume(WvletToken.L_BRACE)
+
+    // Parse stage definitions inside the flow
+    val stages = ListBuffer.empty[StageDef]
+    while scanner.lookAhead().token == WvletToken.STAGE do
+      stages += stageDef()
+      // Skip optional semicolons or newlines between stages
+      while scanner.lookAhead().token == WvletToken.SEMICOLON do
+        consume(WvletToken.SEMICOLON)
+
+    consume(WvletToken.R_BRACE)
+    FlowDef(Name.termName(name.leafName), dependency, params, config, stages.toList, spanFrom(t))
+  }
+
+  /**
+    * Parse a stage definition: `stage name = from ... | ...`
+    *
+    * Supports:
+    *   - Stage trigger: `stage name if primary.failed = ...`
+    *   - Stage config: `stage name with { retries: 3 } = ...`
+    */
+  def stageDef(): StageDef = node {
+    val t    = consume(WvletToken.STAGE)
+    val name = identifier()
+
+    // Parse optional trigger
+    val trigger = parseStageTrigger()
+
+    // Parse optional config block
+    val config = parseConfigBlock()
+
+    consume(WvletToken.EQ)
+
+    // Parse input references (from or merge)
+    val (inputRefs, body) = parseStageInput()
+
+    // Parse optional depends on clause
+    val dependsOn: List[NameExpr] =
+      if scanner.lookAhead().token == WvletToken.DEPENDS then
+        consume(WvletToken.DEPENDS)
+        consume(WvletToken.ON)
+        parseNameList()
+      else
+        Nil
+
+    StageDef(Name.termName(name.leafName), inputRefs, dependsOn, trigger, config, body, spanFrom(t))
+  }
+
+  /**
+    * Parse stage input (from, merge, or depends on only)
+    */
+  private def parseStageInput(): (List[NameExpr], Option[Relation]) =
+    val t = scanner.lookAhead()
+    t.token match
+      case WvletToken.FROM =>
+        consume(WvletToken.FROM)
+        val inputRef = identifier()
+        // Create a TableRef to reference the stage
+        val tableRef = TableRef(inputRef, inputRef.span)
+        // Check for pipeline operators
+        val body =
+          if scanner.lookAhead().token == WvletToken.PIPE then
+            Some(queryBlock(tableRef))
+          else
+            Some(tableRef)
+        (List(inputRef), body)
+      case WvletToken.MERGE =>
+        consume(WvletToken.MERGE)
+        val refs = parseNameList()
+        // Check for optional join condition
+        val joinCond =
+          if scanner.lookAhead().token == WvletToken.ON then
+            consume(WvletToken.ON)
+            Some(expression())
+          else
+            None
+        val body = FlowMerge(refs, joinCond, spanFrom(t))
+        // Check for pipeline operators
+        val finalBody =
+          if scanner.lookAhead().token == WvletToken.PIPE then
+            Some(queryBlock(body))
+          else
+            Some(body)
+        // inputRefs should be empty for merge, as sources are in FlowMerge node
+        (Nil, finalBody)
+      case WvletToken.DEPENDS =>
+        // depends on only, no data input
+        (Nil, None)
+      case _ =>
+        // Direct relation/expression
+        val body = relation()
+        (Nil, Some(body))
+    end match
+
+  end parseStageInput
+
+  /**
+    * Parse a comma-separated list of names
+    */
+  private def parseNameList(): List[NameExpr] =
+    val names = ListBuffer.empty[NameExpr]
+    names += identifier()
+    while scanner.lookAhead().token == WvletToken.COMMA do
+      consume(WvletToken.COMMA)
+      names += identifier()
+    names.toList
+
+  /**
+    * Parse a config block: `with { key: value; ... }`
+    *
+    * Returns empty list if no `with` keyword is present.
+    */
+  private def parseConfigBlock(): List[ConfigItem] =
+    scanner.lookAhead().token match
+      case WvletToken.WITH =>
+        val t = consume(WvletToken.WITH)
+        consume(WvletToken.L_BRACE)
+        val items = ListBuffer.empty[ConfigItem]
+
+        while scanner.lookAhead().token != WvletToken.R_BRACE do
+          val startOffset = scanner.lookAhead().offset
+          val la          = scanner.lookAhead()
+          // Check if token can start a config item (identifier or non-reserved keyword)
+          if la.token == WvletToken.IDENTIFIER || la.token.isNonReservedKeyword then
+            val key = identifierSingle()
+            consume(WvletToken.COLON)
+            val value = configValue()
+            items += ConfigItem(key, value, key.span.extendTo(value.span))
+          // Skip optional separators (semicolons or commas)
+          while scanner.lookAhead().token == WvletToken.SEMICOLON ||
+            scanner.lookAhead().token == WvletToken.COMMA
+          do
+            consumeToken()
+
+          // Ensure progress is made to prevent infinite loop
+          if startOffset == scanner.lookAhead().offset &&
+            scanner.lookAhead().token != WvletToken.R_BRACE
+          then
+            throw StatusCode
+              .SYNTAX_ERROR
+              .newException(
+                s"Unexpected token in config block: ${scanner.lookAhead().token}",
+                la.sourceLocation
+              )
+
+        consume(WvletToken.R_BRACE)
+        items.toList
+      case _ =>
+        Nil
+
+  /**
+    * Parse a config value, which can be a duration literal (e.g., 5m, 30s) or a regular expression.
+    *
+    * Duration literals are recognized when an integer is immediately followed by a duration suffix
+    * (ms, s, m, h, d). For other expressions, use the general expression parser.
+    *
+    * Note: Numeric expressions like `1 + 2` starting with an integer literal are not directly
+    * supported in config values. Use computed values or parentheses for complex expressions.
+    */
+  private def configValue(): Expression =
+    val t = scanner.lookAhead()
+    t.token match
+      case WvletToken.INTEGER_LITERAL =>
+        val numToken = consumeToken()
+        val numValue = numToken.str.replaceAll("_", "").toLong
+        // Check if followed by a duration suffix
+        val next = scanner.lookAhead()
+        next.token match
+          case WvletToken.IDENTIFIER =>
+            DurationUnit.fromSuffix(next.str) match
+              case Some(unit) =>
+                consumeToken() // consume the unit identifier
+                DurationLiteral(numValue, unit, spanFrom(numToken))
+              case None =>
+                // Not a duration suffix, return as integer literal
+                LongLiteral(numValue, numToken.str, spanFrom(numToken))
+          case _ =>
+            LongLiteral(numValue, numToken.str, spanFrom(numToken))
+      case _ =>
+        expression()
+
+  /**
+    * Parse a stage trigger: `if stage.failed` or `if stage.done`
+    *
+    * Returns None if no `if` keyword is present.
+    */
+  private def parseStageTrigger(): Option[StageTrigger] =
+    scanner.lookAhead().token match
+      case WvletToken.IF =>
+        consume(WvletToken.IF)
+        Some(parseTriggerOr())
+      case _ =>
+        None
+
+  /**
+    * Parse OR-level trigger expression (lowest precedence).
+    */
+  private def parseTriggerOr(): StageTrigger =
+    var left = parseTriggerAnd()
+    while scanner.lookAhead().token == WvletToken.OR do
+      consume(WvletToken.OR)
+      val right = parseTriggerAnd()
+      left = TriggerOr(left, right, left.span.extendTo(right.span))
+    left
+
+  /**
+    * Parse AND-level trigger expression.
+    */
+  private def parseTriggerAnd(): StageTrigger =
+    var left = parseTriggerPrimary()
+    while scanner.lookAhead().token == WvletToken.AND do
+      consume(WvletToken.AND)
+      val right = parseTriggerPrimary()
+      left = TriggerAnd(left, right, left.span.extendTo(right.span))
+    left
+
+  /**
+    * Parse primary trigger expression: `stage.state` or `(expr)`.
+    */
+  private def parseTriggerPrimary(): StageTrigger =
+    val t = scanner.lookAhead()
+    t.token match
+      case WvletToken.L_PAREN =>
+        consume(WvletToken.L_PAREN)
+        val inner = parseTriggerOr()
+        consume(WvletToken.R_PAREN)
+        inner
+      case _ =>
+        val stageName = identifier()
+        consume(WvletToken.DOT)
+        val stateToken = consumeToken()
+        val stateName  = stateToken.str
+        if stateName != "failed" && stateName != "done" then
+          throw StatusCode
+            .SYNTAX_ERROR
+            .newException(
+              s"Expected 'failed' or 'done', but found '${stateName}'",
+              stateToken.sourceLocation
+            )
+        StatePredicate(stageName, stateName, spanFrom(t))
+
+  /**
+    * Parse flow route expression: `route { case cond -> target; ... }` or `route by hash(key) {
+    * case 50% -> target; ... }`
+    *
+    * Supports both conditional routing (case expr -> target) and percentage-based routing (case N%
+    * -> target).
+    */
+  def flowRouteExpr(input: Relation): FlowRoute = node {
+    val t = consume(WvletToken.ROUTE)
+
+    // Parse optional 'by' clause for deterministic partitioning
+    val byExpr: Option[Expression] =
+      if scanner.lookAhead().token == WvletToken.BY then
+        consume(WvletToken.BY)
+        Some(expression())
+      else
+        None
+
+    consume(WvletToken.L_BRACE)
+
+    val cases      = ListBuffer.empty[FlowRouteCase]
+    var elseTarget = Option.empty[NameExpr]
+
+    while scanner.lookAhead().token == WvletToken.CASE ||
+      scanner.lookAhead().token == WvletToken.ELSE
+    do
+      val caseT = scanner.lookAhead()
+      caseT.token match
+        case WvletToken.CASE =>
+          consume(WvletToken.CASE)
+          val caseExpr = expression()
+          consume(WvletToken.R_ARROW)
+          val target = identifier()
+
+          // When 'by' clause is present, integer cases are treated as percentages
+          // Otherwise, all cases are treated as conditions
+          val routeCase =
+            caseExpr match
+              case LongLiteral(value, _, _) if byExpr.isDefined =>
+                // Pattern: route by hash(key) { case 50 -> target }
+                if value < 0 || value > 100 then
+                  throw StatusCode
+                    .SYNTAX_ERROR
+                    .newException(
+                      s"Expected percentage in [0, 100], but got: ${value}",
+                      caseT.sourceLocation
+                    )
+                FlowRouteCase(None, Some(value.toInt), target, spanFrom(caseT))
+              case _ =>
+                // Conditional routing: route { case expr -> target }
+                FlowRouteCase(Some(caseExpr), None, target, spanFrom(caseT))
+          cases += routeCase
+        case WvletToken.ELSE =>
+          consume(WvletToken.ELSE)
+          consume(WvletToken.R_ARROW)
+          elseTarget = Some(identifier())
+        case _ =>
+          ()
+      end match
+      // Skip optional semicolons
+      while scanner.lookAhead().token == WvletToken.SEMICOLON do
+        consume(WvletToken.SEMICOLON)
+    end while
+
+    consume(WvletToken.R_BRACE)
+    FlowRoute(input, byExpr, cases.toList, elseTarget, spanFrom(t))
+  }
+
+  /**
+    * Parse flow fork expression: `fork { stage a = ...; stage b = ...; }`
+    */
+  def flowForkExpr(input: Relation): FlowFork = node {
+    val t = consume(WvletToken.FORK)
+    consume(WvletToken.L_BRACE)
+
+    val stages = ListBuffer.empty[StageDef]
+    while scanner.lookAhead().token == WvletToken.STAGE do
+      stages += stageDef()
+      // Skip optional semicolons
+      while scanner.lookAhead().token == WvletToken.SEMICOLON do
+        consume(WvletToken.SEMICOLON)
+
+    consume(WvletToken.R_BRACE)
+    FlowFork(input, stages.toList, spanFrom(t))
+  }
+
+  /**
+    * Parse flow wait expression: `wait('7 days')`
+    */
+  def flowWaitExpr(input: Relation): FlowWait = node {
+    val t = consume(WvletToken.WAIT)
+    consume(WvletToken.L_PAREN)
+    val duration = expression()
+    consume(WvletToken.R_PAREN)
+    FlowWait(input, duration, spanFrom(t))
+  }
+
+  /**
+    * Parse flow activate expression: `activate('email', template: 'promo_v1')`
+    */
+  def flowActivateExpr(input: Relation): FlowActivate = node {
+    val t = consume(WvletToken.ACTIVATE)
+    consume(WvletToken.L_PAREN)
+    val target = expression()
+    val params =
+      if scanner.lookAhead().token == WvletToken.COMMA then
+        consume(WvletToken.COMMA)
+        functionArgs()
+      else
+        Nil
+    consume(WvletToken.R_PAREN)
+    FlowActivate(input, target, params, spanFrom(t))
+  }
+
+  /**
+    * Parse flow end expression: `end()`
+    */
+  def flowEndExpr(input: Relation): FlowEnd = node {
+    val t = consume(WvletToken.END)
+    consume(WvletToken.L_PAREN)
+    consume(WvletToken.R_PAREN)
+    FlowEnd(input, spanFrom(t))
+  }
+
+  /**
+    * Parse flow jump expression: `-> FlowName`
+    */
+  def flowJumpExpr(input: Relation): FlowJump = node {
+    val t      = consume(WvletToken.R_ARROW)
+    val target = identifier()
+    FlowJump(input, target, spanFrom(t))
+  }
+
   def statement(): LogicalPlan = node {
     val t = scanner.lookAhead()
     t.token match
@@ -295,8 +803,9 @@ class WvletParser(unit: CompilationUnit, isContextUnit: Boolean = false) extends
       case WvletToken.MODEL =>
         modelDef()
       case WvletToken.DEF =>
-        val d = funDef()
-        TopLevelFunctionDef(d, spanFrom(t))
+        defStatement()
+      case WvletToken.FLOW =>
+        flowDef()
       case WvletToken.VAL =>
         valDef()
       case WvletToken.SHOW =>
@@ -683,7 +1192,18 @@ class WvletParser(unit: CompilationUnit, isContextUnit: Boolean = false) extends
 
     FunctionDef(Name.termName(name.leafName), args, defScope, retType, body, spanFrom(t))
   }
-  end funDef
+
+  /**
+    * Parse a partial query body: a chain of query operators without a from clause. Uses
+    * EmptyRelation as the implicit input that will be replaced when applied via pipe.
+    */
+  private def partialQueryBody(): Relation = node {
+    val t = scanner.lookAhead()
+    // Start with EmptyRelation as the implicit input
+    val input = EmptyRelation(t.span)
+    // Parse query operators chained with pipe
+    queryBlock(input)
+  }
 
   def defArgs(): List[DefArg] =
     val t = scanner.lookAhead()
@@ -1185,6 +1705,32 @@ class WvletParser(unit: CompilationUnit, isContextUnit: Boolean = false) extends
         Dedup(input, spanFrom(t))
       case WvletToken.DEBUG =>
         debugExpr(input)
+      // Flow operators
+      case WvletToken.ROUTE =>
+        flowRouteExpr(input)
+      case WvletToken.FORK =>
+        flowForkExpr(input)
+      case WvletToken.WAIT =>
+        flowWaitExpr(input)
+      case WvletToken.ACTIVATE =>
+        flowActivateExpr(input)
+      case WvletToken.END =>
+        flowEndExpr(input)
+      case WvletToken.R_ARROW =>
+        flowJumpExpr(input)
+      case id if id.isIdentifier =>
+        // Potential partial query application: `relation | partial_query` or `relation | partial_query(args)`
+        val name = identifier()
+        val args =
+          scanner.lookAhead().token match
+            case WvletToken.L_PAREN =>
+              consume(WvletToken.L_PAREN)
+              val argList = functionArgs()
+              consume(WvletToken.R_PAREN)
+              argList
+            case _ =>
+              Nil
+        PartialQueryApply(input, name, args, spanFrom(t))
       case _ =>
         input
     end match

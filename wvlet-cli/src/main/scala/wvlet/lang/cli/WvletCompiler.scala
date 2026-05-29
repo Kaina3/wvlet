@@ -1,9 +1,9 @@
 package wvlet.lang.cli
 
-import wvlet.airframe.control.Control
+import wvlet.uni.cli.launcher.argument
+import wvlet.uni.cli.launcher.option
+import wvlet.uni.control.Control
 import wvlet.airframe.codec.MessageCodec
-import wvlet.airframe.launcher.argument
-import wvlet.airframe.launcher.option
 import wvlet.lang.api.StatusCode
 import wvlet.lang.api.v1.query.QuerySelection
 import wvlet.lang.catalog.Profile
@@ -30,7 +30,7 @@ import wvlet.lang.model.expr.NameExpr
 import wvlet.lang.runner.QueryExecutor
 import wvlet.lang.runner.connector.DBConnector
 import wvlet.lang.runner.connector.DBConnectorProvider
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}

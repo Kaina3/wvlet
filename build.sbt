@@ -3,14 +3,13 @@ import scala.scalanative.build.GC
 import scala.scalanative.build.Mode
 import scala.scalanative.build.NativeConfig
 
-val AIRFRAME_VERSION = "2025.1.27"
+val UNI_VERSION = "2026.1.11"
 
-val AIRSPEC_VERSION        = AIRFRAME_VERSION
 val TRINO_VERSION          = "476"
 val AWS_SDK_VERSION        = "2.20.146"
 val SCALAJS_DOM_VERSION    = "2.8.1"
-val DUCKDB_JDBC_VERSION    = "1.4.3.0"
-val SNOWFLAKE_JDBC_VERSION = "3.28.0"
+val DUCKDB_JDBC_VERSION    = "1.5.3.0"
+val SNOWFLAKE_JDBC_VERSION = "4.2.0"
 
 val SCALA_3 = IO.read(file("SCALA_VERSION")).trim
 // ThisBuild / resolvers ++= Resolver.sonatypeOssRepos("snapshots")
@@ -32,22 +31,32 @@ val buildSettings = Seq[Setting[?]](
   libraryDependencies ++=
     Seq(
       // https://users.scala-lang.org/t/scala-js-with-3-7-0-package-scala-contains-object-and-package-with-same-name-caps/10786/5
-      "org.scala-lang"      %% "scala3-library" % scalaVersion.value,
-      "org.wvlet.airframe" %%% "airspec"        % AIRSPEC_VERSION % Test
+      "org.scala-lang" %% "scala3-library" % scalaVersion.value,
+      "org.wvlet.uni" %%% "uni-test"       % UNI_VERSION % Test
     ),
-  testFrameworks += new TestFramework("wvlet.airspec.Framework"),
+  testFrameworks += new TestFramework("wvlet.uni.test.Framework"),
   // Don't use pipelining as it tends to slowdown the build
   usePipelining := false
 )
 
+// uni-core's JS compat$ references java.security.SecureRandom, so any Scala.js module that
+// links uni's randomness or ULID code paths needs this polyfill on the classpath. The artifact
+// name is hard-coded with the sjs1_2.13 classifier because the polyfill is only published
+// against the Scala 2.13 binary ABI on Scala.js 1.x — `%%%` would not resolve under Scala 3.
+val scalajsJavaSecureRandom: ModuleID =
+  "org.scala-js" % "scalajs-java-securerandom_sjs1_2.13" % "1.0.0"
+
 lazy val jvmProjects: Seq[ProjectReference] = Seq(
   api.jvm,
+  httpServer,
   server,
   lang.jvm,
   runner,
   client.jvm,
   spec,
-  cli
+  cli,
+  cliCore.jvm,
+  testUtil
 )
 
 lazy val jsProjects: Seq[ProjectReference] = Seq(
@@ -57,10 +66,17 @@ lazy val jsProjects: Seq[ProjectReference] = Seq(
   ui,
   uiMain,
   playground,
-  sdkJs
+  sdkJs,
+  cliCore.js
 )
 
-lazy val nativeProjects: Seq[ProjectReference] = Seq(api.native, lang.native, wvc, wvcLib)
+lazy val nativeProjects: Seq[ProjectReference] = Seq(
+  api.native,
+  lang.native,
+  cliCore.native,
+  wvc,
+  wvcLib
+)
 
 val noPublish = Seq(
   publishArtifact := false,
@@ -90,13 +106,10 @@ lazy val api = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     name          := "wvlet-api",
     buildInfoKeys := Seq[BuildInfoKey](name, version, scalaVersion, sbtVersion),
     buildInfoOptions += BuildInfoOption.BuildTime,
-    buildInfoPackage := "wvlet.lang",
-    libraryDependencies ++=
-      Seq(
-        "org.wvlet.airframe" %%% "airframe-http"    % AIRFRAME_VERSION,
-        "org.wvlet.airframe" %%% "airframe-metrics" % AIRFRAME_VERSION
-      )
+    buildInfoPackage                        := "wvlet.lang",
+    libraryDependencies += "org.wvlet.uni" %%% "uni" % UNI_VERSION
   )
+  .jsSettings(libraryDependencies += scalajsJavaSecureRandom)
 
 def generateWvletLib(path: File, packageName: String, className: String): String = {
   val srcDir      = path
@@ -158,10 +171,7 @@ lazy val lang = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     Compile / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value / "wvlet-stdlib",
     libraryDependencies ++=
       Seq(
-        "org.wvlet.airframe" %% "airframe" % AIRFRAME_VERSION,
-        // For reading profile
-        "org.wvlet.airframe" %% "airframe-config" % AIRFRAME_VERSION,
-        "org.wvlet.airframe" %% "airframe-ulid"   % AIRFRAME_VERSION,
+        "org.wvlet.uni" %%% "uni" % UNI_VERSION,
         // For resolving parquet file schema
         "org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION,
         // Add a reference implementation of the compiler
@@ -184,6 +194,15 @@ lazy val lang = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       ((ThisBuild / baseDirectory).value / "spec" ** "*.wv").get ++
         ((ThisBuild / baseDirectory).value / "wvlet-stdlib" ** "*.wv").get
   )
+  .jsSettings(
+    libraryDependencies += scalajsJavaSecureRandom,
+    // wvlet-lang.js targets Node.js — uni.io.FileSystemJS uses @JSImport for `os` / `fs` /
+    // `path` / `zlib`, which the linker can only emit under a real ModuleKind. CommonJSModule
+    // is the most compatible option for Node-side test runs and downstream consumers.
+    scalaJSLinkerConfig ~= {
+      _.withModuleKind(ModuleKind.CommonJSModule)
+    }
+  )
   .dependsOn(api)
 
 val specRunnerSettings = Seq(
@@ -201,7 +220,7 @@ lazy val wvc = project
   .enablePlugins(ScalaNativePlugin)
   .in(file("wvc"))
   .settings(buildSettings, name := "wvc")
-  .dependsOn(lang.native)
+  .dependsOn(lang.native, cliCore.native)
 
 lazy val wvcLib = project
   .in(file("wvc-lib"))
@@ -326,14 +345,11 @@ lazy val cli = project
       Def
         .sequential(
           Def.task[Unit] {
-            // Install NPM dependencies
+            // Install pnpm dependencies
             scala
               .sys
               .process
-              .Process(
-                List("npm", "install", "--silent", "--no-audit", "--no-fund"),
-                (ThisBuild / baseDirectory).value
-              )
+              .Process(List("pnpm", "install", "--silent"), (ThisBuild / baseDirectory).value)
               .!
             // Trigger compilation from Scala.js to JS
             val assetFiles = (uiMain / Compile / fullLinkJS).value
@@ -342,7 +358,7 @@ lazy val cli = project
               .sys
               .process
               .Process(
-                List("npm", "run", "build-ui", "--silent", "--no-audit", "--no-fund"),
+                List("pnpm", "run", "--silent", "build-ui"),
                 (ThisBuild / baseDirectory).value
               )
               .!
@@ -369,6 +385,21 @@ lazy val cli = project
   )
   .dependsOn(server)
 
+/**
+  * Shared test helpers that wrap uni-test (e.g., AirSpec-DI-style `initDesign` + per-test
+  * dependency injection).
+  */
+lazy val testUtil = project
+  .in(file("wvlet-test-util"))
+  .settings(
+    buildSettings,
+    noPublish,
+    ideSkipProject := false,
+    name           := "wvlet-test-util",
+    libraryDependencies ++=
+      Seq("org.wvlet.uni" %% "uni" % UNI_VERSION, "org.wvlet.uni" %% "uni-test" % UNI_VERSION)
+  )
+
 lazy val runner = project
   .in(file("wvlet-runner"))
   .settings(
@@ -379,13 +410,14 @@ lazy val runner = project
     Test / javaOptions ++= Seq("--enable-native-access=ALL-UNNAMED"),
     libraryDependencies ++=
       Seq(
-        "org.jline"                     % "jline"             % "3.30.6",
-        "org.wvlet.airframe"           %% "airframe-launcher" % AIRFRAME_VERSION,
-        "com.github.ben-manes.caffeine" % "caffeine"          % "3.2.3",
-        "org.apache.arrow"              % "arrow-vector"      % "18.3.0",
-        "org.duckdb"                    % "duckdb_jdbc"       % DUCKDB_JDBC_VERSION,
-        "io.trino"                      % "trino-jdbc"        % TRINO_VERSION,
-        "net.snowflake"                 % "snowflake-jdbc"    % SNOWFLAKE_JDBC_VERSION,
+        "org.jline"                     % "jline"        % "4.1.3",
+        "com.github.ben-manes.caffeine" % "caffeine"     % "3.2.4",
+        "org.apache.arrow"              % "arrow-vector" % "19.0.0",
+        "org.duckdb"                    % "duckdb_jdbc"  % DUCKDB_JDBC_VERSION,
+        // trino-jdbc removed in PR-D: TrinoConnector now talks the Trino REST protocol via uni's
+        // HttpSyncClient (see wvlet-lang's TrinoSqlConnector). trino-testing stays in test scope
+        // for the in-process TestingTrinoServer — that artifact doesn't pull in trino-jdbc.
+        "net.snowflake" % "snowflake-jdbc" % SNOWFLAKE_JDBC_VERSION,
         // exclude() and jar() are necessary to avoid https://github.com/sbt/sbt/issues/7407
         // tpc-h connector neesd to download GB's of jar, so excluding it
         "io.trino" % "trino-testing" % TRINO_VERSION % Test exclude ("io.trino", "trino-tpch"),
@@ -405,12 +437,12 @@ lazy val runner = project
         //        ) cross (CrossVersion.for3Use2_13)
       )
   )
-  .dependsOn(lang.jvm)
+  .dependsOn(lang.jvm, testUtil % Test)
 
 lazy val spec = project
   .in(file("wvlet-spec"))
   .settings(buildSettings, specRunnerSettings, noPublish, name := "wvlet-spec")
-  .dependsOn(runner)
+  .dependsOn(runner, testUtil % Test)
 
 lazy val sdkJs = project
   .in(file("wvlet-sdk-js"))
@@ -430,26 +462,74 @@ lazy val sdkJs = project
   )
   .dependsOn(lang.js)
 
+// Cross-platform wvlet CLI surface. Same `version` / `compile` / `to_wvlet` commands across
+// JVM, Node.js, and Scala Native. Compile-only — does not pull in wvlet-runner / wvlet-server,
+// so JS and Native bundles stay slim. The full-featured `wvlet` JVM command (run / ui / REPL)
+// is still produced by wvlet-cli, which can layer on top of this.
+lazy val cliCore = crossProject(JVMPlatform, JSPlatform, NativePlatform)
+  .crossType(CrossType.Pure)
+  .in(file("wvlet-cli-core"))
+  .settings(buildSettings, noPublish, name := "wvlet-cli-core")
+  .jsSettings(
+    libraryDependencies += scalajsJavaSecureRandom,
+    scalaJSUseMainModuleInitializer := true,
+    Compile / mainClass             := Some("wvlet.lang.cli.WvletCliMain"),
+    scalaJSLinkerConfig ~= {
+      // The repo package.json sets "type": "module", so the linked .js must be an ES module.
+      _.withModuleKind(ModuleKind.ESModule)
+    },
+    // Link directly into the npm package layout. `bin/wvlet.js` imports `lib/main.js`, so
+    // `pnpm run build` (which calls `./sbt cliCoreJS/fullLinkJS`) drops the bundle straight
+    // into the publishable folder.
+    Compile / fastLinkJS / scalaJSLinkerOutputDirectory :=
+      (ThisBuild / baseDirectory).value / "sdks" / "cli-node" / "lib",
+    Compile / fullLinkJS / scalaJSLinkerOutputDirectory :=
+      (ThisBuild / baseDirectory).value / "sdks" / "cli-node" / "lib"
+  )
+  .nativeSettings(
+    // The C wrapper in `lang.native`'s `src/main/resources/scala-native/` is unconditionally
+    // compiled and linked into every downstream Native binary, so its `duckdb_*` references
+    // need `-lduckdb` available at the final link step. Scala Native's `@link("duckdb")`
+    // annotation on `DuckDBApi` only triggers when that extern object is reachable, and
+    // cli-core tests / binaries typically don't reach the DuckDB code path. Add the flag
+    // explicitly here. (Local macOS linker tolerates the missing flag because the dylib is
+    // already on the search path; GNU ld on Linux is strict.)
+    nativeConfig ~= { c =>
+      c.withLinkingOptions(c.linkingOptions :+ "-lduckdb")
+    }
+  )
+  .dependsOn(lang)
+
+// JVM-only host for HTTP server bits that wvlet maintains. Hosts the few pieces uni doesn't
+// ship (e.g. StaticContent) and re-exports uni-netty as a transitive runtime for downstream
+// modules.
+lazy val httpServer = project
+  .in(file("wvlet-http-server"))
+  .settings(
+    buildSettings,
+    name := "wvlet-http-server",
+    libraryDependencies ++=
+      Seq("org.wvlet.uni" %% "uni" % UNI_VERSION, "org.wvlet.uni" %% "uni-netty" % UNI_VERSION)
+  )
+
 lazy val server = project
   .in(file("wvlet-server"))
   .settings(
     buildSettings,
     name := "wvlet-server",
-    libraryDependencies ++=
-      Seq(
-        // For redirecting slf4j logs to airframe-log
-        "org.slf4j"           % "slf4j-jdk14"         % "2.0.17",
-        "org.wvlet.airframe" %% "airframe-launcher"   % AIRFRAME_VERSION,
-        "org.wvlet.airframe" %% "airframe-http-netty" % AIRFRAME_VERSION
-      ),
-    reStart / baseDirectory := (ThisBuild / baseDirectory).value
+    // Route SLF4J calls (e.g. from JDBC drivers) into java.util.logging so they share the
+    // same handler as wvlet.uni.log.
+    libraryDependencies += "org.slf4j" % "slf4j-jdk14" % "2.0.18",
+    reStart / baseDirectory           := (ThisBuild / baseDirectory).value
   )
-  .dependsOn(api.jvm, client.jvm, runner)
+  .dependsOn(api.jvm, client.jvm, runner, httpServer, testUtil % Test)
 
+// Hand-written uni-RPC clients live in wvlet-client/{shared,jvm,js}/src/main/scala. The
+// FrontendRPC shim aggregates the per-service clients so consumers see a single surface.
 lazy val client = crossProject(JVMPlatform, JSPlatform)
   .in(file("wvlet-client"))
-  .enablePlugins(AirframeHttpPlugin)
-  .settings(buildSettings, airframeHttpClients := Seq("wvlet.lang.api.v1.frontend:rpc:FrontendRPC"))
+  .settings(buildSettings)
+  .jsSettings(libraryDependencies += scalajsJavaSecureRandom)
   .dependsOn(api)
 
 import org.scalajs.linker.interface.OutputPatterns
@@ -467,10 +547,8 @@ lazy val ui = project
     Test / jsEnv := new org.scalajs.jsenv.jsdomnodejs.JSDOMNodeJSEnv(),
     libraryDependencies ++=
       Seq(
-        "org.wvlet.airframe" %%% "airframe"         % AIRFRAME_VERSION,
-        "org.wvlet.airframe" %%% "airframe-http"    % AIRFRAME_VERSION,
-        "org.wvlet.airframe" %%% "airframe-rx-html" % AIRFRAME_VERSION,
-        "org.scala-js"       %%% "scalajs-dom"      % SCALAJS_DOM_VERSION
+        "org.wvlet.uni" %%% "uni"         % UNI_VERSION,
+        "org.scala-js"  %%% "scalajs-dom" % SCALAJS_DOM_VERSION
       )
   )
   .dependsOn(api.js, client.js)
@@ -520,7 +598,7 @@ def uiSettings: Seq[Setting[?]] = Seq(
 
 def linkerConfig(config: StandardConfig): StandardConfig = {
   config
-    // Check IR works properly since Scala.js 1.20.2 https://github.com/scala-js/scala-js/pull/4867
+    // Check IR works properly since Scala.js 1.21.0 https://github.com/scala-js/scala-js/pull/4867
     .withCheckIR(true)
     .withSourceMap(true)
     .withModuleKind(ModuleKind.ESModule)
@@ -534,12 +612,8 @@ lazy val labs = project
     buildSettings,
     noPublish,
     // Override noPublish setting to allow IDEA import
-    ideSkipProject := false,
-    name           := "wvlet-labs",
-    libraryDependencies ++=
-      Seq(
-        "org.wvlet.airframe" %% "airframe-launcher" % AIRFRAME_VERSION,
-        "org.duckdb"          % "duckdb_jdbc"       % DUCKDB_JDBC_VERSION
-      )
+    ideSkipProject                     := false,
+    name                               := "wvlet-labs",
+    libraryDependencies += "org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION
   )
   .dependsOn(lang.jvm)

@@ -14,21 +14,24 @@
 package wvlet.lang.ui
 
 import org.scalajs.macrotaskexecutor.MacrotaskExecutor.Implicits.*
-import wvlet.airframe.Design
-import wvlet.airframe.http.Http
-import wvlet.airframe.rx.Rx
-import wvlet.airframe.rx.RxVar
 import wvlet.lang.api.v1.frontend.FrontendRPC
 import wvlet.lang.api.v1.query.QueryError
 import wvlet.lang.ui.component.MainFrame
 import wvlet.lang.ui.component.editor.FileNav
 import wvlet.lang.ui.component.editor.WvletEditor
-import wvlet.log.LogSupport
+import wvlet.uni.design.Design
+import wvlet.uni.dom.all.renderTo
+import wvlet.uni.http.Http
+import wvlet.uni.log.LogSupport
+import wvlet.uni.rx.Rx
+import wvlet.uni.rx.RxVar
 
 object WvletUIMain extends LogSupport:
   def main(args: Array[String]): Unit = render
 
-  private val rpcClient = FrontendRPC.newRPCAsyncClient(Http.client.newJSClient)
+  // The JS HTTP channel factory is auto-installed by wvlet.uni.http.HttpCompat
+  // when the uni module is loaded.
+  private val rpcClient = FrontendRPC.newRPCAsyncClient(Http.client.newAsyncClient)
 
   protected[ui] def design: Design = Design
     .newDesign
@@ -38,11 +41,11 @@ object WvletUIMain extends LogSupport:
 
   def render: Unit = rpcClient
     .FrontendApi
-    .status()
+    .status
     .map { status =>
       info(s"Connected to the server: ${status}")
       val frame = MainFrame()
-      // Let Airframe DI design build UI components for WvletEditor
+      // Let the uni Design build UI components for WvletEditor
       val editor = design.newSession.build[WvletEditor]
       frame(editor).renderTo("main")
     }
