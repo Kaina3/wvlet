@@ -24,13 +24,20 @@ class ParserSpecCDPBehavior extends ParserSpec("spec/cdp_behavior")
 
 // TPC-H queries translated into Wvlet
 class ParserSpecTPCH extends ParserSpec("spec/tpch")
+// TPC-DS queries translated into Wvlet
+class ParserSpecTPCDS extends ParserSpec("spec/tpcds")
 // Trino queries written in Wvlet
 class ParserSpecTrino extends ParserSpec("spec/trino")
 // TD-Trino specific queries
 class ParserSpecTDTrino extends ParserSpec("spec/td-trino")
 
 // Basic SQL queries
-class ParserSpecSqlBasic extends ParserSpec("spec/sql/basic")
+class ParserSpecSqlBasic
+    extends ParserSpec(
+      "spec/sql/basic",
+      Map("tablesample-unsupported.sql" -> "Sampling forms that are not parsed yet")
+    )
+
 // TPC-H SQL
 class ParserSpecSqlTPCH extends ParserSpec("spec/sql/tpc-h")
 // TPC-DS SQL

@@ -20,6 +20,7 @@ import wvlet.uni.json.JSON.JSONObject
 import wvlet.uni.json.JSON.JSONString
 import wvlet.uni.json.JSON.JSONValue
 import wvlet.uni.log.LogSupport
+import scala.util.Try
 
 /**
   * Cross-platform Trino client built on uni's `HttpSyncClient`.
@@ -93,7 +94,40 @@ object Trino extends LogSupport:
   private[trino] def withTrinoHeaders(req: Request, config: TrinoConfig): Request =
     val base = req.setHeader("X-Trino-User", config.user).setHeader("X-Trino-Source", config.source)
     val withCatalog = config.catalog.foldLeft(base)((r, c) => r.setHeader("X-Trino-Catalog", c))
-    config.schema.foldLeft(withCatalog)((r, s) => r.setHeader("X-Trino-Schema", s))
+    val withSchema = config.schema.foldLeft(withCatalog)((r, s) => r.setHeader("X-Trino-Schema", s))
+    authorizationHeader(config).foldLeft(withSchema)((r, v) => r.setHeader("Authorization", v))
+
+  /**
+    * The `Authorization` header for the configured credentials: `Bearer <token>` for token auth,
+    * `Basic <base64(user:password)>` for password auth. Password credentials require HTTPS — Trino
+    * coordinators reject them over insecure connections, so failing here gives a clearer error than
+    * the server's would. Setting both is ambiguous and rejected.
+    */
+  private[trino] def authorizationHeader(config: TrinoConfig): Option[String] =
+    (config.token, config.password) match
+      case (Some(_), Some(_)) =>
+        throw StatusCode
+          .INVALID_ARGUMENT
+          .newException(
+            "Trino auth accepts either a bearer token or a password, not both — unset one"
+          )
+      case (Some(token), None) =>
+        Some(s"Bearer ${token}")
+      case (None, Some(password)) =>
+        if !config.useHttps then
+          throw StatusCode
+            .INVALID_ARGUMENT
+            .newException(
+              "Trino password authentication requires HTTPS — set useHttps on the connection"
+            )
+        val credential = java
+          .util
+          .Base64
+          .getEncoder
+          .encodeToString(s"${config.user}:${password}".getBytes("UTF-8"))
+        Some(s"Basic ${credential}")
+      case (None, None) =>
+        None
 
   /**
     * Send `req` and surface non-2xx responses as exceptions. `HttpSyncClient` already throws on
@@ -169,12 +203,20 @@ object Trino extends LogSupport:
     * wvlet `DataType`. We strip trailing parameters before parsing because wvlet's `DataType.parse`
     * doesn't accept the full Trino type grammar — close-enough for column metadata used by the CLI
     * printer. Anything we still can't map (compound types like `array(bigint)`, vendor extensions,
-    * future Trino additions) falls back to `any` so column display never breaks rendering.
+    * future Trino additions) falls back to `any` so column display never breaks rendering. Decimal
+    * precision/scale and the time zone of timestamps are kept, so local file exports (Parquet)
+    * write the source's column types.
     */
   private[trino] def parseTrinoType(name: String): DataType =
-    val base = name.takeWhile(c => c != '(' && c != ' ').toLowerCase
+    val lower = name.trim.toLowerCase
+    val base  = lower.takeWhile(c => c != '(' && c != ' ')
     try
-      DataType.parse(base)
+      if base == "timestamp" && lower.endsWith("with time zone") then
+        DataType.TimestampType(DataType.TimestampField.TIMESTAMP, withTimeZone = true)
+      else if base == "decimal" then
+        Try(DataType.parse(lower)).getOrElse(DataType.parse(base))
+      else
+        DataType.parse(base)
     catch
       case _: Exception =>
         DataType.AnyType

@@ -20,17 +20,26 @@ import scala.scalanative.unsigned.*
   * file schema inference (parquet, csv, …) — JSON is handled cross-platform by `JSONAnalyzer`
   * higher up.
   *
-  * Requires `libduckdb` to be installed at link time (`-lduckdb`); on macOS Homebrew puts it at
-  * `/opt/homebrew/lib/libduckdb.dylib` which the system linker finds by default.
+  * libduckdb is loaded at runtime by [[DuckDBLoader]], not linked. When it can't be found,
+  * [[isAvailable]] and [[canExecute]] report `false` and the other methods throw
+  * `UnsupportedOperationException`, like the Scala.js backend.
   */
 trait DuckDBCompat:
-  def isAvailable: Boolean = true
-  def canExecute: Boolean  = true
+  def isAvailable: Boolean = DuckDBLoader.isLoaded
+  def canExecute: Boolean  = DuckDBLoader.isLoaded
+
+  /** Why libduckdb could not be loaded, with how to install it or point `WVLET_LIBDUCKDB` at it. */
+  def notAvailableMessage: String = DuckDBLoader.notAvailableMessage
+
+  private def requireLoaded(): Unit =
+    if !DuckDBLoader.isLoaded then
+      throw new UnsupportedOperationException(notAvailableMessage)
 
   def schemaOf(path: String): RelationType =
     if !Files.isRegularFile(Paths.get(path)) then
       EmptyRelationType
     else
+      requireLoaded()
       Zone {
         val db  = stackalloc[DuckDBApi.duckdb_database]()
         val con = stackalloc[DuckDBApi.duckdb_connection]()
@@ -87,23 +96,58 @@ trait DuckDBCompat:
     *
     * `duckdb_fetch_chunk` takes the 48-byte `duckdb_result` struct BY VALUE in C, which Scala
     * Native's `@extern` ABI for `CStruct6` doesn't emit correctly (chunk returns null). We use the
-    * small C wrapper `wvlet_duckdb_fetch_chunk(duckdb_result *)` from `wvlet_duckdb_helpers.c` to
+    * small C wrapper `wvlet_duckdb_fetch_chunk(duckdb_result *)` from `wvlet_duckdb_loader.c` to
     * forward by-value internally on the C side.
     */
-  def execute(sql: String): QueryResult = Zone {
-    val db  = stackalloc[DuckDBApi.duckdb_database]()
-    val con = stackalloc[DuckDBApi.duckdb_connection]()
-    if DuckDBApi.duckdb_open(null, db) != 0 then
+  def execute(sql: String): QueryResult =
+    val session = newSession(None)
+    try session.execute(sql)
+    finally session.close()
+
+  /**
+    * Open a persistent session holding one `duckdb_database` + `duckdb_connection` pair; every
+    * `session.execute(sql)` runs on that connection, so in-memory tables and other session state
+    * survive across calls. `path` opens a file-backed database; `None` opens an in-memory one.
+    *
+    * The opaque C handles are plain pointer values, so they can outlive the `stackalloc`ed out-
+    * parameter slots used here; `close()` writes them back into fresh slots for `duckdb_disconnect`
+    * / `duckdb_close`.
+    */
+  def newSession(path: Option[String] = None): DuckDBSession = Zone {
+    requireLoaded()
+    val db    = stackalloc[DuckDBApi.duckdb_database]()
+    val con   = stackalloc[DuckDBApi.duckdb_connection]()
+    val cPath = path.map(p => toCString(p)).getOrElse(null)
+    if DuckDBApi.duckdb_open(cPath, db) != 0 then
       throw StatusCode.NOT_IMPLEMENTED.newException("duckdb_open failed")
-    try
-      if DuckDBApi.duckdb_connect(!db, con) != 0 then
-        throw StatusCode.NOT_IMPLEMENTED.newException("duckdb_connect failed")
-      try runQuery(!con, sql)
-      finally DuckDBApi.duckdb_disconnect(con)
-    finally
+    if DuckDBApi.duckdb_connect(!db, con) != 0 then
       DuckDBApi.duckdb_close(db)
-    end try
+      throw StatusCode.NOT_IMPLEMENTED.newException("duckdb_connect failed")
+    NativeDuckDBSession(!db, !con)
   }
+
+  private class NativeDuckDBSession(db: DuckDBApi.duckdb_database, con: DuckDBApi.duckdb_connection)
+      extends DuckDBSession:
+    private var closed = false
+
+    override def execute(sql: String): QueryResult =
+      if closed then
+        throw new IllegalStateException("DuckDB session is already closed")
+      Zone {
+        runQuery(con, sql)
+      }
+
+    override def close(): Unit =
+      if !closed then
+        closed = true
+        val conSlot = stackalloc[DuckDBApi.duckdb_connection]()
+        !conSlot = con
+        DuckDBApi.duckdb_disconnect(conSlot)
+        val dbSlot = stackalloc[DuckDBApi.duckdb_database]()
+        !dbSlot = db
+        DuckDBApi.duckdb_close(dbSlot)
+
+  end NativeDuckDBSession
 
   private def runQuery(con: DuckDBApi.duckdb_connection, sql: String)(using Zone): QueryResult =
     val result = stackalloc[DuckDBApi.duckdb_result]()

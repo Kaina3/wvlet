@@ -32,7 +32,7 @@ Key packages and files (links go to GitHub, labels show file names only):
 - **Trees (plan)**: [LogicalPlan.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/LogicalPlan.scala), [relation.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala), [plan.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala), [ddl.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/ddl.scala), [sqlPlan.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/sqlPlan.scala), [execution.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/execution.scala)
 - **Types**: [DataType.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/DataType.scala), [TreeNode.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/TreeNode.scala)
 - **Symbols**: [Symbol.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/Symbol.scala), [SymbolInfo.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/Symbolnfo.scala), [SymbolLabeler.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/analyzer/SymbolLabeler.scala)
-- **Type resolution**: [TypeResolver.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/analyzer/TypeResolver.scala)
+- **Type resolution**: [Typer.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/typer/Typer.scala), [TyperRules.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/typer/TyperRules.scala), with shared resolvers [FunctionInliner.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/analyzer/FunctionInliner.scala), [RelationRefResolver.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/analyzer/RelationRefResolver.scala), [AggregationResolver.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/analyzer/AggregationResolver.scala)
 - **Rewriting infra**: [RewriteRule.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/RewriteRule.scala)
 - **Execution planning**: [ExecutionPlanner.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/planner/ExecutionPlanner.scala)
 - **Pretty printing**: [WvletGenerator.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/codegen/WvletGenerator.scala), [LogicalPlanPrinter.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/codegen/LogicalPlanPrinter.scala)
@@ -81,11 +81,12 @@ Terminology:
 
 Symbols provide stable identifiers for definitions and queries across phases.
 
-- **Symbol**: unique ID + back‑pointer to the owning tree (set during labeling and updated on copies). See [Symbol.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/Symbol.scala).
-- **SymbolInfo**: phase‑mutable info attached to a symbol (see [SymbolInfo.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/Symbolnfo.scala)):
+- **Symbol**: unique ID + eagerly known `name` + back‑pointer to the defining tree (set during labeling and automatically re‑pointed when the defining node is copied during rewriting). See [Symbol.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/Symbol.scala).
+- **SymbolInfo**: an immutable description of the resolved symbol (see [SymbolInfo.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/Symbolnfo.scala)); re-resolving a symbol (e.g., re-defining a model in REPL) assigns a new SymbolInfo:
   - `symbolType`: `Package | Import | ModelDef | TypeDef | MethodDef | ValDef | Relation | Query | Expression`
   - `tpe` / `dataType`: the resolved `Type` (`DataType` for most symbols)
-  - scope/owner: used for name resolution
+  - scope/owner and `compilationUnit`: used for name resolution and locating the defining source
+- **SymbolCompleter**: computes a SymbolInfo on the first access (the lazy-completion design of the Scala 3 compiler's Namer). Model definitions without an explicit schema are completed on demand by typing the model body in its defining context (`ModelDefCompleter`), so cross‑unit references resolve independently of unit compilation order. `Symbol.symbolInfo` never returns null; cyclic completions raise `CYCLIC_SYMBOL_REFERENCE`, and resolution code can consult `Symbol.isCompleting` to defer recursive references (reported later as `RECURSIVE_MODEL_REFERENCE` with the full path).
 
 **Where symbols appear today**
 - Definitions: [PackageDef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala), [Import](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala), [TypeDef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala), [TopLevelFunctionDef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala), [ModelDef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala), [ValDef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala), and the top‑level [Query](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala#L666) get symbols in [SymbolLabeler.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/analyzer/SymbolLabeler.scala).
@@ -119,25 +120,30 @@ A few special cases:
 
 ### 2) Symbol Labeling
 `analyzer/SymbolLabeler.scala` assigns symbols and seeds `SymbolInfo`:
-- `ModelDef`: `ModelSymbolInfo` seeded with `givenRelationType.getOrElse(child.relationType)`.
+- `ModelDef`: `ModelSymbolInfo` with the declared schema when given; otherwise a lazy `ModelDefCompleter` that types the model body on demand in its defining context.
 - `ValDef`: `ValSymbolInfo` seeded from the parsed `v.dataType` and expression.
 - Top‑level queries/relations get `QuerySymbol`/`RelationAliasSymbolInfo` as appropriate.
 
 This phase also establishes scopes for packages, types, and methods so later passes can resolve names.
 
 ### 3) Type Resolution and Tree Rewrites
-[TypeResolver.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/analyzer/TypeResolver.scala) resolves types and replaces unresolved leaves with concrete scans/values:
+[Typer.scala](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/compiler/typer/Typer.scala) types the plan with in-place `tpe` assignment (following the Scala 3 compiler's design) and replaces unresolved leaves with concrete scans/values. A single bottom-up pass interleaves structural resolution and expression typing, followed by a fixpoint loop that inlines function calls and aggregation shorthands only when candidates are present:
 - [TableRef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala#L200) → [TableScan](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala#L928) via catalog lookup or known type definitions.
 - [FileRef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala#L212) → [FileScan](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala#L225) by inspecting JSON/Parquet to obtain a `schema`.
 - [ModelScan](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala#L966) binds to the referenced [ModelDef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala)’s `relationType`.
 - [ValDef](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/plan.scala) table value constants: when referenced as a table, the resolver detects `SchemaType` on the `ValDef` and rewrites to a [Values](https://github.com/wvlet/wvlet/blob/main/wvlet-lang/src/main/scala/wvlet/lang/model/plan/relation.scala#L147) relation with that schema.
 
 **Where types live today**
-- Expressions compute `def dataType` on demand.
-- Plans compute `def relationType`. Leaf/source plans also carry `schema: RelationType` in constructors.
+- The Typer assigns each expression's type to its mutable `tpe` field in place; the legacy `def dataType` reports a resolved `tpe` first and falls back to a structural computation (`typedOr`).
+- Plans compute `def relationType`. Leaf/source plans also carry `schema: RelationType` in constructors; locally-scoped references (CTE aliases, flow stages) carry their relation type in `tpe`.
 - Definitions store type on their `SymbolInfo` (authoritative for `ModelDef`, seeded for `ValDef`).
+- Genuine type mismatches are collected as per-unit diagnostics (`CompilationUnit.typerErrors`); `CompilerOptions.failOnTypeErrors` turns them into compile failures.
 
-Ongoing work: moving toward a symbol‑centric typing model (see “Typing Model” below and issue #1175).
+**Name visibility (issue #93)**
+- Units declaring a named `package` are visible only within that package or through an `import`; standard-library presets and units without a package declaration are globally visible.
+- A top-level name defined in multiple visible files resolves deterministically (source file name order) and reports a duplicate-definition warning.
+
+Ongoing work: unifying `dataType`/`tpe` into a single field (issue #71); see issue #392 for the overall typing roadmap.
 
 ### 4) Normalization / Optimizations (ongoing)
 Tree rewrites are expressed via `RewriteRule` and applied with the `transform*` APIs on plans/exprs. Typical examples:
@@ -217,14 +223,14 @@ GenSQL converts a resolved `LogicalPlan` (and its `ExecutionPlan` tasks) into ex
 
 **Generating a SELECT**
 - `generateSQLFromRelation(relation)` performs:
-  1) **Expand**: Inline `ModelScan` bodies and function arguments; evaluate backquoted identifier interpolations; re-run `TypeResolver` on the inlined tree.
+  1) **Expand**: Inline `ModelScan` bodies and function arguments; evaluate backquoted identifier interpolations; re-run the `Typer` on the inlined tree.
   2) **Print**: Hand the expanded `Relation` to `SqlGenerator.print` with a `CodeFormatterConfig(sqlDBType = ctx.dbType)`.
   3) **Wrap**: Optionally add a header comment with compiler version and source position.
 
 **Expansion details (inline models and locals)**
 - **Model binding**: Looks up the referenced `ModelDef` and creates a child `Context` where model parameters are bound as `ValSymbolInfo` with their argument expressions.
 - **Rewrite & evaluate**: Rewrites the model body with those bindings and evaluates backquote‑interpolated identifiers and simple native expressions.
-- **Re‑resolve types**: Resolves the result again through `TypeResolver` to ensure types and schemas are consistent post‑inlining.
+- **Re‑resolve types**: Resolves the result again through `Typer.resolveRelation` to ensure types and schemas are consistent post‑inlining.
 
 **SqlGenerator (SELECT/DDL printer)**
 - **Purpose**: Works on `LogicalPlan` and `Expression` to produce a pretty‑printed SQL `Doc` using the Wadler‑inspired formatter.
@@ -318,4 +324,4 @@ Questions or proposals? Open an issue and tag “compiler” or send a PR updati
 - Expand optimization passes (projection/filter pushdown, join key normalization).
 - SQL dialect backends.
 
-If you’re about to change phase ordering, add a short ADR (Architecture Decision Record) and link it here.
+If you’re about to change phase ordering, explain why in the PR description and update this page.

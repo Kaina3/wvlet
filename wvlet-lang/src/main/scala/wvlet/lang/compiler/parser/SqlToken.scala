@@ -77,7 +77,9 @@ enum SqlToken(val tokenType: TokenType, val str: String):
   case STAR         extends SqlToken(Op, "*")
   case QUESTION     extends SqlToken(Op, "?")
 
-  case R_ARROW extends SqlToken(Op, "->")
+  case R_ARROW        extends SqlToken(Op, "->")
+  case R_DOUBLE_ARROW extends SqlToken(Op, "=>")
+  case COLON_EQ       extends SqlToken(Op, ":=")
 
   // Special keywords
   case EQ   extends SqlToken(Op, "=")
@@ -330,6 +332,9 @@ end SqlToken
 object SqlToken:
   val keywords       = SqlToken.values.filter(_.tokenType == Keyword).toSeq
   val specialSymbols = SqlToken.values.filter(_.tokenType == Op).toSeq
+
+  /** Reserved keywords that start an expression, so they can also start a select item */
+  val expressionStartKeywords = Set(SqlToken.EXISTS, SqlToken.NOT)
 
   val literalStartKeywords = Seq(
     SqlToken.NULL,

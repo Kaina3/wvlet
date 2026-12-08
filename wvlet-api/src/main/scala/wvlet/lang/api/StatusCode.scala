@@ -35,33 +35,74 @@ enum StatusCode(statusType: StatusType):
 
   // User errors
   case SYNTAX_ERROR               extends StatusCode(StatusType.UserError)
+  case TYPE_ERROR                 extends StatusCode(StatusType.UserError)
   case UNEXPECTED_TOKEN           extends StatusCode(StatusType.UserError)
   case UNCLOSED_MULTILINE_LITERAL extends StatusCode(StatusType.UserError)
 
-  case INVALID_ARGUMENT             extends StatusCode(StatusType.UserError)
-  case SCHEMA_NOT_FOUND             extends StatusCode(StatusType.UserError)
-  case TABLE_NOT_FOUND              extends StatusCode(StatusType.UserError)
-  case CATALOG_NOT_FOUND            extends StatusCode(StatusType.UserError)
-  case COLUMN_NOT_FOUND             extends StatusCode(StatusType.UserError)
-  case PARTIAL_QUERY_NOT_FOUND      extends StatusCode(StatusType.UserError)
-  case PARTIAL_QUERY_COLUMN_MISSING extends StatusCode(StatusType.UserError)
-  case PARTIAL_QUERY_INVALID_BODY   extends StatusCode(StatusType.UserError)
-  case NOT_A_RELATION               extends StatusCode(StatusType.UserError)
-  case FILE_NOT_FOUND               extends StatusCode(StatusType.UserError)
-  case SCHEMA_ALREADY_EXISTS        extends StatusCode(StatusType.UserError)
-  case TABLE_ALREADY_EXISTS         extends StatusCode(StatusType.UserError)
-  case UNAUTHENTICATED              extends StatusCode(StatusType.UserError)
-  case PERMISSION_DENIED            extends StatusCode(StatusType.UserError)
+  case INVALID_ARGUMENT        extends StatusCode(StatusType.UserError)
+  case SCHEMA_NOT_FOUND        extends StatusCode(StatusType.UserError)
+  case TABLE_NOT_FOUND         extends StatusCode(StatusType.UserError)
+  case CATALOG_NOT_FOUND       extends StatusCode(StatusType.UserError)
+  case COLUMN_NOT_FOUND        extends StatusCode(StatusType.UserError)
+  case PARTIAL_QUERY_NOT_FOUND extends StatusCode(StatusType.UserError)
+  case STAGE_NOT_FOUND         extends StatusCode(StatusType.UserError)
+  case FLOW_NOT_FOUND          extends StatusCode(StatusType.UserError)
+  case MODEL_NOT_FOUND         extends StatusCode(StatusType.UserError)
+  // No `extend <name> as <type class>[A]` statement for a `cast as <name>`
+  case TYPE_CLASS_MAPPING_NOT_FOUND extends StatusCode(StatusType.UserError)
+  // A function the target engine does not bind (e.g. a DuckDB-only function on the wvlet engine)
+  case FUNCTION_NOT_FOUND                extends StatusCode(StatusType.UserError)
+  case INVALID_MODEL_CONFIG              extends StatusCode(StatusType.UserError)
+  case OPERATION_TIMED_OUT               extends StatusCode(StatusType.UserError)
+  case PARTIAL_QUERY_COLUMN_MISSING      extends StatusCode(StatusType.UserError)
+  case PARTIAL_QUERY_INVALID_BODY        extends StatusCode(StatusType.UserError)
+  case RECURSIVE_MODEL_REFERENCE         extends StatusCode(StatusType.UserError)
+  case CYCLIC_SYMBOL_REFERENCE           extends StatusCode(StatusType.UserError)
+  case MODEL_EXPANSION_LIMIT_EXCEEDED    extends StatusCode(StatusType.UserError)
+  case RECURSIVE_FUNCTION_REFERENCE      extends StatusCode(StatusType.UserError)
+  case INVALID_LOOP_ITERABLE             extends StatusCode(StatusType.UserError)
+  case RECURSIVE_PARTIAL_QUERY_REFERENCE extends StatusCode(StatusType.UserError)
+  case INLINE_EXPANSION_LIMIT_EXCEEDED   extends StatusCode(StatusType.UserError)
+  case NOT_A_RELATION                    extends StatusCode(StatusType.UserError)
+  case FILE_NOT_FOUND                    extends StatusCode(StatusType.UserError)
+  // A connector type whose module is not on the classpath (e.g. DuckDB in the CLI)
+  case CONNECTOR_NOT_INSTALLED extends StatusCode(StatusType.UserError)
+  case SCHEMA_ALREADY_EXISTS   extends StatusCode(StatusType.UserError)
+  case SCHEMA_DRIFT_DETECTED   extends StatusCode(StatusType.UserError)
+  case TABLE_ALREADY_EXISTS    extends StatusCode(StatusType.UserError)
+  case UNAUTHENTICATED         extends StatusCode(StatusType.UserError)
+  case PERMISSION_DENIED       extends StatusCode(StatusType.UserError)
 
   case NOT_IMPLEMENTED              extends StatusCode(StatusType.UserError)
   case NON_RETRYABLE_INTERNAL_ERROR extends StatusCode(StatusType.UserError)
   case COMPILATION_FAILURE          extends StatusCode(StatusType.UserError)
   case UNEXPECTED_STATE             extends StatusCode(StatusType.UserError)
   case QUERY_EXECUTION_FAILURE      extends StatusCode(StatusType.UserError)
+  // The user cancelled the running query, e.g., with Ctrl-C in the REPL
+  case QUERY_CANCELLED extends StatusCode(StatusType.UserError)
 
   case TEST_FAILED extends StatusCode(StatusType.UserError)
+  // A log record written by a newer format version, or with an operation tag this build doesn't
+  // know; replay stops rather than skipping it
+  case UNSUPPORTED_LOG_FORMAT extends StatusCode(StatusType.UserError)
+  // A commit that a concurrent commit invalidated, such as a copy-on-write `delete` of a table
+  // that another writer appended to after the delete read it; running the statement again may
+  // succeed
+  case COMMIT_CONFLICT extends StatusCode(StatusType.UserError)
+  // A read of an L-Store version below its retention floor, whose files expiry may have deleted
+  case VERSION_EXPIRED extends StatusCode(StatusType.UserError)
 
   case INTERNAL_ERROR extends StatusCode(StatusType.InternalError)
+  // A flow activation sink failed to deliver the stage output (e.g. a webhook returned an
+  // error status); the stage attempt is retried per its retry policy
+  case ACTIVATION_FAILED extends StatusCode(StatusType.InternalError)
+  // A log record failed its checksum or is truncated
+  case CORRUPTED_LOG_RECORD extends StatusCode(StatusType.InternalError)
+  // A data file that a catalog names is missing, or its size or checksum differs from its entry
+  case CORRUPTED_DATA_FILE extends StatusCode(StatusType.InternalError)
+  // An exchange page between distributed tasks failed its checksum, is truncated, or has another
+  // codec version
+  case CORRUPTED_EXCHANGE_PAGE extends StatusCode(StatusType.InternalError)
 
   case RESOURCE_EXHAUSTED extends StatusCode(StatusType.ResourceExhausted)
 
@@ -82,9 +123,12 @@ enum StatusCode(statusType: StatusType):
     val baseMsg   = s"[${this.name}] ${msg}"
     val locString = s"${sourceLocation.locationString}"
     val column    = sourceLocation.position.map(_.column).getOrElse(1)
-    val line      = sourceLocation.codeLineAt
-    val err       =
-      if line.isEmpty then
+    // The line may quote a presigned URL
+    val line = UrlRedaction.redact(sourceLocation.codeLineAt)
+    val err  =
+      if locString.isEmpty then
+        baseMsg
+      else if line.isEmpty then
         s"${baseMsg} (${locString})"
       else
         var pos = 0

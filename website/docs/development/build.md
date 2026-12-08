@@ -3,7 +3,7 @@
 
 ## Building from Source 
 
-To build Wvlet, you will need at least JDK17 or later. To test Trino connector, JDK24 or later is required (as of December 2024).  
+To build Wvlet, you will need JDK 17 or later. Testing the server and the Trino connector requires JDK 25 or later.
 
 ```bash
 # Clone the source code repository
@@ -53,8 +53,20 @@ The server will be reloaded automatically when you update .md files.
 Wvlet can be compiled to a native library using Scala Native, which compiles Scala code to a native binary for the target OS and CPU architecture.
 
 :::info
-To build native libraries, you need to install `clang`, `llvm`, `libstdc++-12-dev`, and `libgc` (Boehm GC) on your system. See also [Scala Native Setup](https://scala-native.org/en/latest/user/setup.html). 
+To build native libraries, you need to install `clang`, `llvm`, and `libstdc++-12-dev` on your system. See also [Scala Native Setup](https://scala-native.org/en/latest/user/setup.html). 
 :::
+
+### DuckDB Dependency
+
+Native binaries do not link [libduckdb](https://duckdb.org/docs/installation/), so building them needs neither `duckdb.h` nor the DuckDB library. They load libduckdb at runtime, the first time a DuckDB feature is used (schema inference for Parquet/CSV files, or the `duckdb` connector), and look for it in this order:
+
+1. The path in the `WVLET_LIBDUCKDB` environment variable
+2. The OS loader's search path (`DYLD_LIBRARY_PATH` on macOS, `LD_LIBRARY_PATH` on Linux, `PATH` on Windows, and the default directories)
+3. `/opt/homebrew/lib` and `/usr/local/lib` (macOS), or `/usr/local/lib` and `/usr/lib` (Linux)
+
+Installing DuckDB with a package manager (e.g. `brew install duckdb` on macOS) is usually enough. Without libduckdb, everything else keeps working and DuckDB features report that libduckdb is not available.
+
+CI runs the Scala Native tests without libduckdb. Tests that need DuckDB skip themselves when `DuckDB.canExecute` (or `DuckDB.isAvailable`) is false; DuckDB itself is tested on the JVM and Scala.js jobs. After changing the native DuckDB bindings, run `./sbt "langNative/testOnly *DuckDB*"` locally with libduckdb installed.
 
 To build libwvlet.so (Linux) or libwvlet.dylib (macOS), run the following command:
 

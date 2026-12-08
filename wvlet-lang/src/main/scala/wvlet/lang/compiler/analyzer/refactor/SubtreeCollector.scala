@@ -15,7 +15,7 @@ package wvlet.lang.compiler.analyzer.refactor
 
 import wvlet.lang.model.plan.*
 import wvlet.lang.model.expr.{Expression, SubQueryExpression}
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import scala.collection.mutable.ListBuffer
 

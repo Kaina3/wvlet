@@ -12,7 +12,8 @@ import scala.scalajs.js
   * }}}
   */
 object WvletCliMain:
-  private def launcher: Launcher = Launcher.of[WvletCli]
+
+  private def launcher: Launcher = WvletCli.launcher
 
   def main(args: Array[String]): Unit =
     // Scala.js's main initializer doesn't wire `process.argv` into `args` automatically — when
@@ -21,8 +22,11 @@ object WvletCliMain:
     val argv     = js.Dynamic.global.process.argv.asInstanceOf[js.Array[String]]
     val realArgs = argv.toArray.drop(2)
     try
-      launcher.execute(realArgs)
+      WvletCli.rejectJvmOnlyCommand(realArgs)
+      launcher.execute(WvletCliCommands.withDefaultCommand(realArgs))
     catch
+      case e: Throwable if WvletCliCommands.isSuccessfulExit(e) =>
+      // --version: the version is already printed
       case e: Throwable =>
         Console.err.println(e.getMessage)
         js.Dynamic.global.process.exit(1)

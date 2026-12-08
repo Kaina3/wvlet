@@ -30,6 +30,7 @@ import wvlet.lang.model.DataType.TimestampField
 import wvlet.lang.model.DataType.TimestampType
 import wvlet.lang.model.DataType.TypeParameter
 import wvlet.lang.model.DataType.TypeVariable
+import wvlet.lang.model.DataType.UnresolvedTypeParameter
 import wvlet.lang.model.DataType.VarcharType
 import wvlet.lang.model.expr.Identifier
 import wvlet.lang.model.expr.Literal
@@ -45,28 +46,89 @@ import wvlet.uni.log.LogSupport
   * @param sourceFile
   */
 object DataTypeParser extends LogSupport:
+
+  /**
+    * Parse a type name reported by a SQL engine or written in SQL, e.g. a catalog column type.
+    * SQL-only names such as `interval` map to their Wvlet types
+    */
   def parse(str: String): DataType = DataTypeParser(WvletScanner(SourceFile.fromWvletString(str)))
     .parse()
 
-  def parse(str: String, typeParams: List[DataType]): DataType = toDataType(str, typeParams)
+  /**
+    * Parse a type name written in a .wv source, where SQL-only names such as `interval` are not
+    * type names
+    */
+  def parseWvlet(str: String): DataType = DataTypeParser(
+    WvletScanner(SourceFile.fromWvletString(str)),
+    sqlNames = false
+  ).parse()
+
+  def parse(str: String, typeParams: List[DataType]): DataType = toDataType(
+    str,
+    typeParams,
+    sqlNames = false
+  )
+
+  /**
+    * Build a type from a SQL type name, keeping element type names as written (e.g. `BIGINT` in
+    * `ARRAY(BIGINT)`) so that they are rendered back in the engine's spelling
+    */
+  def parseSqlType(str: String, typeParams: List[DataType]): DataType = toDataType(
+    str,
+    typeParams,
+    resolvePrimitiveParams = false,
+    sqlNames = true
+  )
+
+  /** SQL type names that Wvlet spells differently */
+  private val sqlTypeAliases: Map[String, DataType] = Map("interval" -> DataType.DurationType)
+
+  private def isSqlTypeAlias(name: String): Boolean = sqlTypeAliases.contains(name)
 
   private def unexpected(msg: String): WvletLangException = StatusCode
     .SYNTAX_ERROR
     .newException(msg)
 
-  private def toDataType(typeName: String, params: List[DataType]): DataType =
-    typeName match
+  /**
+    * Resolve a type argument naming a primitive type (e.g. `long` in `array[long]`). The parser
+    * reads every bracketed name as a type parameter, which is right only for generic ones such as
+    * `A` in `array[A]`
+    */
+  private def elementType(param: DataType): DataType =
+    param match
+      case UnresolvedTypeParameter(name, None) if DataType.isPrimitiveTypeName(name.toLowerCase) =>
+        DataType.getPrimitiveType(name.toLowerCase)
+      case other =>
+        other
+
+  private def toDataType(
+      typeName: String,
+      params: List[DataType],
+      resolvePrimitiveParams: Boolean = true,
+      sqlNames: Boolean
+  ): DataType =
+    def elem(p: DataType): DataType =
+      if resolvePrimitiveParams then
+        elementType(p)
+      else
+        p
+
+    // SQL type names are case-insensitive: CAST(x AS DECIMAL(17,2)) must produce the same
+    // DecimalType as decimal(17,2), not fall through to an opaque GenericType
+    typeName.toLowerCase match
       case p if params.isEmpty && DataType.isPrimitiveTypeName(p) =>
-        DataType.getPrimitiveType(typeName)
+        DataType.getPrimitiveType(p)
+      case p if sqlNames && isSqlTypeAlias(p) =>
+        sqlTypeAliases(p)
       case "varchar" if params.size <= 1 =>
         if params.isEmpty then
           DataType.getPrimitiveType("varchar")
         else
           VarcharType(params.headOption)
       case "array" if params.size == 1 =>
-        ArrayType(params(0))
+        ArrayType(elem(params(0)))
       case "map" if params.size == 2 =>
-        MapType(params(0), params(1))
+        MapType(elem(params(0)), elem(params(1)))
       case "decimal" =>
         if params.size == 0 then
           // Use the default precision and scale of DuckDb
@@ -82,9 +144,11 @@ object DataTypeParser extends LogSupport:
       case _ =>
         GenericType(Name.typeName(typeName), params)
 
+  end toDataType
+
 end DataTypeParser
 
-class DataTypeParser(scanner: WvletScanner) extends LogSupport:
+class DataTypeParser(scanner: WvletScanner, sqlNames: Boolean = true) extends LogSupport:
   import DataTypeParser.*
 
   private def consume(expected: WvletToken): TokenData[WvletToken] =
@@ -130,7 +194,7 @@ class DataTypeParser(scanner: WvletScanner) extends LogSupport:
                 consume(WvletToken.L_PAREN)
                 params = typeParams()
                 consume(WvletToken.R_PAREN)
-                toDataType(typeName, params)
+                toDataType(typeName, params, sqlNames = sqlNames)
               case WvletToken.L_BRACKET =>
                 // duckdb list types: integer[], varchar[], ...
                 consume(WvletToken.L_BRACKET)
@@ -138,19 +202,22 @@ class DataTypeParser(scanner: WvletScanner) extends LogSupport:
                 t2.token match
                   case WvletToken.R_BRACKET =>
                     consume(WvletToken.R_BRACKET)
-                    ArrayType(toDataType(typeName, Nil))
+                    ArrayType(toDataType(typeName, Nil, sqlNames = sqlNames))
                   case WvletToken.IDENTIFIER =>
                     consume(WvletToken.IDENTIFIER)
                     consume(WvletToken.R_BRACKET)
-                    ArrayType(toDataType(typeName, Nil))
+                    ArrayType(toDataType(typeName, Nil, sqlNames = sqlNames))
                   case WvletToken.INTEGER_LITERAL =>
                     val size = consume(WvletToken.INTEGER_LITERAL)
                     consume(WvletToken.R_BRACKET)
-                    FixedSizeArrayType(toDataType(typeName, Nil), size.str.toInt)
+                    FixedSizeArrayType(
+                      toDataType(typeName, Nil, sqlNames = sqlNames),
+                      size.str.toInt
+                    )
                   case _ =>
                     throw unexpected(s"Unexpected token ${t2}")
               case _ => // do nothing
-                toDataType(typeName, params)
+                toDataType(typeName, params, sqlNames = sqlNames)
         end match
       case _ =>
         throw unexpected(s"Unexpected token ${t}")
@@ -211,7 +278,9 @@ class DataTypeParser(scanner: WvletScanner) extends LogSupport:
         val paramName = ts.str.toLowerCase
         val paramType = dataType()
         NamedType(Name.termName(paramName), paramType)
-      case WvletToken.IDENTIFIER if !DataType.isKnownTypeName(t.str.toLowerCase) =>
+      case WvletToken.IDENTIFIER
+          if !DataType.isKnownTypeName(t.str.toLowerCase) &&
+            !(sqlNames && isSqlTypeAlias(t.str.toLowerCase)) =>
         val id = consume(WvletToken.IDENTIFIER)
         TypeVariable(Name.typeName(id.str.trim))
       case _ =>

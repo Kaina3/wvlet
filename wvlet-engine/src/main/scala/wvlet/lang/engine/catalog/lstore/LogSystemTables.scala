@@ -1,0 +1,467 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine.catalog.lstore
+
+import wvlet.lang.engine.catalog.MemTable
+import wvlet.lang.engine.vector.*
+import wvlet.lang.lstore.LogValue
+import wvlet.lang.lstore.LogValue.*
+
+import java.math.BigDecimal as JBigDecimal
+import java.time.Instant
+import java.time.LocalDate
+
+/**
+  * The catalog's own relations, queryable as `system.<name>` (`prod.system.<name>` for an attached
+  * database): `tables`, `columns`, `partitions`, `partition_sets`, `snapshots`, and `commits`, read
+  * at one catalog version, and the views `partition_stats` and `partition_set_stats` of the column
+  * statistics of each data file and each partition set. `partitions` lists every data file, inline
+  * or in a partition set. `roots` lists the partition sets of the catalog's latest root, which
+  * holds the statistics of compacted files and changes no other relation. `dropped_tables` lists
+  * the dropped tables `restore table` can still restore
+  */
+object LogSystemTables:
+  private def schemaOf(columns: (String, PType)*): Schema = Schema(
+    columns.map((n, t) => Field(n, t)).toIndexedSeq
+  )
+
+  /** The columns of each relation */
+  val schemas: Map[String, Schema] = Map(
+    "tables" ->
+      schemaOf(
+        "table_id"       -> PType.Str,
+        "name"           -> PType.Str,
+        "schema_version" -> PType.Int64,
+        "parent_id"      -> PType.Str,
+        "fork_version"   -> PType.Int64,
+        "version"        -> PType.Int64,
+        "row_count"      -> PType.Int64
+      ),
+    "columns" ->
+      schemaOf(
+        "table_id"       -> PType.Str,
+        "schema_version" -> PType.Int64,
+        "column_id"      -> PType.Int64,
+        "name"           -> PType.Str,
+        "data_type"      -> PType.Str
+      ),
+    "partitions" ->
+      schemaOf(
+        "table_id"       -> PType.Str,
+        "file_id"        -> PType.Str,
+        "path"           -> PType.Str,
+        "rows"           -> PType.Int64,
+        "bytes"          -> PType.Int64,
+        "schema_version" -> PType.Int64,
+        "checksum"       -> PType.Int64
+      ),
+    "partition_stats" ->
+      schemaOf(
+        "table_id"    -> PType.Str,
+        "file_id"     -> PType.Str,
+        "column_id"   -> PType.Int64,
+        "column_name" -> PType.Str,
+        "min"         -> PType.Str,
+        "max"         -> PType.Str,
+        "nulls"       -> PType.Int64
+      ),
+    "partition_sets" ->
+      schemaOf(
+        "table_id"       -> PType.Str,
+        "set_id"         -> PType.Str,
+        "path"           -> PType.Str,
+        "files"          -> PType.Int64,
+        "rows"           -> PType.Int64,
+        "schema_version" -> PType.Int64,
+        "checksum"       -> PType.Int64
+      ),
+    "partition_set_stats" ->
+      schemaOf(
+        "table_id"    -> PType.Str,
+        "set_id"      -> PType.Str,
+        "column_id"   -> PType.Int64,
+        "column_name" -> PType.Str,
+        "min"         -> PType.Str,
+        "max"         -> PType.Str,
+        "nulls"       -> PType.Int64
+      ),
+    "roots" ->
+      schemaOf(
+        "root_version" -> PType.Int64,
+        "table_id"     -> PType.Str,
+        "name"         -> PType.Str,
+        "path"         -> PType.Str,
+        "state"        -> PType.Str,
+        "files"        -> PType.Int64,
+        "rows"         -> PType.Int64
+      ),
+    "snapshots" -> schemaOf("name" -> PType.Str, "table_id" -> PType.Str, "version" -> PType.Int64),
+    "dropped_tables" ->
+      schemaOf(
+        "name"             -> PType.Str,
+        "table_id"         -> PType.Str,
+        "dropped_version"  -> PType.Int64,
+        "dropped_at"       -> PType.TimestampTz,
+        "row_count"        -> PType.Int64,
+        "restorable_until" -> PType.TimestampTz
+      ),
+    "commits" ->
+      schemaOf(
+        "tx_id"       -> PType.Str,
+        "version"     -> PType.Int64,
+        "author"      -> PType.Str,
+        "kind"        -> PType.Str,
+        "time_millis" -> PType.Int64
+      )
+  )
+
+  /**
+    * Relation `name` of `view`, named `as`; None for an unknown relation. `roots` lists `root`, the
+    * latest root of the catalog `view` reads, and `dropped_tables` the rows of `dropped`
+    */
+  def table(
+      name: String,
+      view: CatalogView,
+      as: String,
+      root: Option[CatalogRoot] = None,
+      dropped: => Seq[Seq[Any]] = Nil
+  ): Option[MemTable] = schemas
+    .get(name.toLowerCase)
+    .map { schema =>
+      val rows: Seq[Seq[Any]] =
+        name.toLowerCase match
+          case "tables" =>
+            view
+              .tables
+              .map { (id, t) =>
+                Seq(
+                  id.toString,
+                  t.name,
+                  t.schemaVersion.toLong,
+                  t.parent.map(_.toString).orNull,
+                  t.forkSeq.getOrElse(null),
+                  view.change(id).map(_.lastChangeSeq).getOrElse(null),
+                  rowsOf(view, id)
+                )
+              }
+              .toSeq
+          case "columns" =>
+            view
+              .allColumns
+              .map { case ((id, version, columnId), c) =>
+                Seq(id.toString, version.toLong, columnId.toLong, c.name, c.dataType)
+              }
+              .toSeq
+          case "partitions" =>
+            view
+              .partitions
+              .map { case ((id, file), p) =>
+                Seq(
+                  id.toString,
+                  file.toString,
+                  p.file.path,
+                  p.file.rows,
+                  p.file.bytes,
+                  p.schemaVersion.toLong,
+                  p.file.checksum.getOrElse(null)
+                )
+              }
+              .toSeq
+          case "partition_stats" =>
+            statsRows(
+              view,
+              view
+                .partitions
+                .map { case ((t, f), p) =>
+                  (t, f.toString, p.file.stats)
+                }
+            )
+          case "partition_sets" =>
+            view
+              .sets
+              .map { case ((t, ptr), e) =>
+                Seq(
+                  t.toString,
+                  ptr.toString,
+                  e.set.path,
+                  e.set.count.toLong,
+                  e.set.rows,
+                  e.schemaVersion.toLong,
+                  e.set.checksum
+                )
+              }
+              .toSeq
+          case "partition_set_stats" =>
+            statsRows(
+              view,
+              view
+                .sets
+                .map { case ((t, ptr), e) =>
+                  (t, ptr.toString, e.set.stats)
+                }
+            )
+          case "roots" =>
+            rootRows(root, view)
+          case "snapshots" =>
+            view.snapshots.map((n, s) => Seq(n, s.table.map(_.toString).orNull, s.seq)).toSeq
+          case "dropped_tables" =>
+            dropped
+          case _ =>
+            view.commits.map((tx, c) => Seq(tx, c.seq, c.author, c.kind, c.timeMillis)).toSeq
+      MemTable(as, schema, Seq(batchOf(schema, rows)), Nil)
+    }
+
+  /** The rows of `system.roots`: one per set of `root`; a table dropped since keeps no name */
+  def rootRows(root: Option[CatalogRoot], view: CatalogView): Seq[Seq[Any]] =
+    val names = view.tables.map((id, t) => id -> t.name).toMap
+    for
+      r        <- root.toSeq
+      (id, tr) <- r.tables.toSeq.sortBy(_._1)
+      s        <- tr.sets
+    yield
+      val state =
+        if s.live then
+          "live"
+        else
+          "history"
+      Seq(
+        r.seq,
+        id.toString,
+        names.get(id).orNull,
+        s.set.path,
+        state,
+        s.set.count.toLong,
+        s.set.rows
+      )
+
+  /**
+    * The rows of `system.dropped_tables`: the tables of branch `c` dropped at or before `head` that
+    * `restore table` can still restore, newest drop first. `restorable_until` is when expiry may
+    * delete the table's files: its drop's `dropped_days` when it is the latest drop of its name, or
+    * the regular window of the version before the drop, whichever is later
+    */
+  def droppedRows(c: LogCatalog, head: Long): Seq[Seq[Any]] =
+    val record = c.retention
+    val policy = record.policy
+    val floor  = record.floorOf(c.retentionKey)
+    val drops  = CatalogExpiry.dropped(c, head)
+    val latest =
+      drops.groupBy(_.row.name.toLowerCase).values.map(_.maxBy(d => (d.seq, d.id)).id).toSet
+    val times = CatalogExpiry.timesOf(c, head).toMap
+    drops
+      .filter(d => floor.of(d.id) < d.seq)
+      .reverse
+      .map { d =>
+        val p       = RetentionPolicy.ofTable(d.row.properties, policy).getOrElse(policy)
+        val regular = times.getOrElse(d.seq - 1, d.timeMillis) + p.windowMillis
+        val until   =
+          if latest.contains(d.id) then
+            regular.max(d.timeMillis + policy.droppedWindowMillis)
+          else
+            regular
+        Seq(
+          d.row.name,
+          d.id.toString,
+          d.seq,
+          d.timeMillis * 1000L,
+          rowsOf(c.at(d.seq - 1), d.id),
+          until * 1000L
+        )
+      }
+
+  private def rowsOf(view: CatalogReader, id: LogId): Long = view.files(id).map(_._2.file.rows).sum
+
+  /** The columns of `show versions in <table>` */
+  val versionsSchema: Schema = schemaOf(
+    "version"   -> PType.Int64,
+    "time"      -> PType.TimestampTz,
+    "change"    -> PType.Str,
+    "row_count" -> PType.Int64,
+    "author"    -> PType.Str,
+    "expired"   -> PType.Bool
+  )
+
+  /**
+    * The versions of `view` that changed table `id`, newest first. A version can hold several
+    * commits, so its change is read from the table before and after it, not from the commits'
+    * kinds. A version below `floor` that no snapshot in `pinned` names has expired: its files may
+    * be gone, so its row count is null and its change is read from the commits' kinds
+    */
+  def versions(
+      view: CatalogView,
+      id: LogId,
+      as: String,
+      floor: Long = 0L,
+      pinned: Set[Long] = Set.empty
+  ): MemTable =
+    def readable(seq: Long): Boolean = seq >= floor || pinned.contains(seq)
+    val bySeq                        = view.commits.map(_._2).toSeq.groupBy(_.seq)
+    val rows                         = bySeq
+      .keys
+      .toSeq
+      .sorted(using Ordering[Long].reverse)
+      .flatMap { seq =>
+        val after = view.past(seq)
+        after
+          .table(id)
+          .filter(_ => after.change(id).exists(_.lastChangeSeq == seq))
+          .map { row =>
+            val commits = bySeq(seq)
+            val ops     = commits.flatMap(_.kind.split(",")).toSet
+            val before  = view.past(seq - 1)
+            val files   = Option.when(readable(seq))(after.files(id))
+            val change  =
+              files match
+                case Some(fs) if seq == 0 || readable(seq - 1) =>
+                  changeOf(before, id, row, fs.map(_._1).toSet, ops)
+                case _ =>
+                  changeByOps(before, row, id, ops)
+            Seq(
+              seq,
+              commits.map(_.timeMillis).max * 1000L,
+              change,
+              files.map(_.map(_._2.file.rows).sum).getOrElse(null),
+              commits.map(_.author).distinct.mkString(","),
+              !readable(seq)
+            )
+          }
+      }
+    MemTable(as, versionsSchema, Seq(batchOf(versionsSchema, rows)), Nil)
+
+  end versions
+
+  // A data compaction (`rewrite_files`) with no other retire at the version: the rows stay
+  private def rewriteOnly(ops: Set[String]): Boolean =
+    ops("rewrite_files") && !ops("retire_files") && !ops("retire_all")
+
+  // The change of a version whose files, or those before it, may have expired
+  private def changeByOps(before: CatalogView, row: TableRow, id: LogId, ops: Set[String]): String =
+    before.table(id) match
+      case _ if ops("restore_table") =>
+        "restore"
+      case None =>
+        "create"
+      case Some(old) if old.schemaVersion != row.schemaVersion =>
+        "alter"
+      case Some(old) if old.name != row.name =>
+        "rename"
+      case _ if rewriteOnly(ops) =>
+        "rewrite"
+      case _ if ops("retire_all") =>
+        "replace"
+      case _ if ops("retire_files") =>
+        "update"
+      case _ if ops("add_files") || ops("attach_partition_set") =>
+        "append"
+      case _ =>
+        "properties"
+
+  // `ops` are the op names of every commit at the version, which may touch other tables too
+  private def changeOf(
+      before: CatalogView,
+      id: LogId,
+      row: TableRow,
+      next: Set[FileId],
+      ops: Set[String]
+  ): String =
+    before.table(id) match
+      case _ if ops("restore_table") =>
+        "restore"
+      case None =>
+        "create"
+      case Some(old) if old.schemaVersion != row.schemaVersion =>
+        "alter"
+      case Some(old) =>
+        val prev = before.files(id).map(_._1).toSet
+        if prev == next then
+          if old.name != row.name then
+            "rename"
+          else
+            "properties"
+        else if prev.subsetOf(next) then
+          "append"
+        else if rewriteOnly(ops) then
+          "rewrite"
+        else if prev.intersect(next).isEmpty && !ops("retire_files") then
+          "replace"
+        else
+          "update"
+
+  // One row per file and column with statistics; a column's name and type are those of the latest
+  // schema version holding it
+  private def statsRows(
+      view: CatalogView,
+      files: Iterator[(LogId, String, Seq[ColumnStats])]
+  ): Seq[Seq[Any]] =
+    val columns =
+      view
+        .allColumns
+        .toSeq
+        .sortBy { case ((_, version, _), _) =>
+          version
+        }
+        .map { case ((t, _, id), c) =>
+          (t, id) -> c
+        }
+        .toMap
+    files
+      .flatMap { (t, file, stats) =>
+        stats.map { s =>
+          val c = columns.get((t, s.columnId))
+          Seq(
+            t.toString,
+            file,
+            s.columnId.toLong,
+            c.map(_.name).orNull,
+            display(s.min, c.map(_.dataType)),
+            display(s.max, c.map(_.dataType)),
+            s.nulls
+          )
+        }
+      }
+      .toSeq
+
+  end statsRows
+
+  // A statistic as text in the column's type: dates and timestamps as such, decimals scaled
+  private def display(v: LogValue, dataType: Option[String]): String =
+    (v, dataType.map(LogWarehouse.ptypeOf)) match
+      case (NullValue, _) =>
+        null
+      case (LongValue(x), Some(PType.Date)) =>
+        LocalDate.ofEpochDay(x).toString
+      case (LongValue(x), Some(PType.Timestamp | PType.TimestampTz)) =>
+        Instant
+          .ofEpochSecond(Math.floorDiv(x, 1000000L), Math.floorMod(x, 1000000L) * 1000L)
+          .toString
+      case (LongValue(x), Some(PType.Decimal(_, scale))) =>
+        JBigDecimal.valueOf(x, scale).toPlainString
+      case (LongValue(x), _) =>
+        x.toString
+      case (DoubleValue(x), _) =>
+        x.toString
+      case (StringValue(x), _) =>
+        x
+      case (BoolValue(x), _) =>
+        x.toString
+      case (other, _) =>
+        other.toString
+
+  /** One batch of `rows`, each with a value (or null) per column of `schema` */
+  def batchOf(schema: Schema, rows: Seq[Seq[Any]]): Batch = Batch(
+    schema.fields.indices.map(i => Vec.fromValues(schema.fields(i).ptype, rows.map(_(i)))).toArray,
+    rows.size
+  )
+
+end LogSystemTables

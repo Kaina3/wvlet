@@ -1,11 +1,9 @@
 package wvlet.lang.cli
 
-import wvlet.uni.cli.launcher.argument
-import wvlet.uni.cli.launcher.option
 import wvlet.uni.control.Control
-import wvlet.airframe.codec.MessageCodec
 import wvlet.lang.api.StatusCode
 import wvlet.lang.api.v1.query.QuerySelection
+import wvlet.lang.catalog.LazyCatalog
 import wvlet.lang.catalog.Profile
 import wvlet.lang.compiler.codegen.CodeFormatterConfig
 import wvlet.lang.compiler.codegen.GenSQL
@@ -28,31 +26,20 @@ import wvlet.lang.model.plan.LogicalPlan
 import wvlet.lang.model.plan.PackageDef
 import wvlet.lang.model.expr.NameExpr
 import wvlet.lang.runner.QueryExecutor
-import wvlet.lang.runner.connector.DBConnector
-import wvlet.lang.runner.connector.DBConnectorProvider
+import wvlet.lang.runner.QueryExecutorConfig
+import wvlet.lang.runner.QueryResult
+import wvlet.lang.runner.activity.ItemStores
+import wvlet.lang.runner.connector.ConnectorCatalogs
+import wvlet.lang.runner.connector.ConnectorProvider
+import wvlet.lang.runner.engine.WvletEngineSession
+import wvlet.uni.cli.launcher.option
 import wvlet.uni.log.LogSupport
+import wvlet.uni.weaver.Weaver
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import java.io.{FileWriter, PrintWriter}
 import scala.jdk.CollectionConverters.*
-
-case class WvletCompilerOption(
-    @option(prefix = "-w", description = "Working folder")
-    workFolder: String = ".",
-    @option(prefix = "-f,--file", description = "Read a query from the given file (.wv or .sql)")
-    file: Option[String] = None,
-    @argument(description = "query")
-    query: Option[String] = None,
-    @option(prefix = "-t,--target", description = "Target database type")
-    targetDBType: Option[String] = None,
-    @option(prefix = "--profile", description = "Profile to use")
-    profile: Option[String] = None,
-    @option(prefix = "--catalog", description = "Context database catalog to use")
-    catalog: Option[String] = None,
-    @option(prefix = "--schema", description = "Context database schema to use")
-    schema: Option[String] = None
-)
 
 /**
   * Options for pattern analysis command
@@ -189,50 +176,45 @@ case class ReadabilityMetricsDirOption(
     language: Option[String] = None
 )
 
+
+/**
+  * Compiles and runs a query with the JVM connectors (`ConnectorProvider`), which also read table
+  * schemas of the profile's engines. The npm and Native `wvlet` use `WvletCliCompiler` instead.
+  *
+  * @param profile
+  *   the effective profile, usually `compilerOption.resolveProfile(default)`
+  */
 class WvletCompiler(
-    opts: WvletGlobalOption,
-    compilerOption: WvletCompilerOption,
+    opts: WvletCliGlobalOption,
+    compilerOption: WvletCliCompileOption,
     workEnv: WorkEnv,
-    dbConnectorProvider: DBConnectorProvider
+    dbConnectorProvider: ConnectorProvider,
+    profile: Profile
 ) extends LogSupport
     with AutoCloseable:
 
-  private lazy val currentProfile: Profile =
-    // Resolve the profile from DBType or profile name
-    compilerOption.targetDBType match
-      case Some(dbType) =>
-        if compilerOption.profile.isDefined then
-          throw StatusCode
-            .INVALID_ARGUMENT
-            .newException("Specify either -t (--target) or --profile")
-        val resolvedDBType = DBType.fromString(dbType)
-        debug(s"Using syntax for ${resolvedDBType}")
-        Profile.defaultProfileFor(resolvedDBType)
-      case _ =>
-        Profile.getProfile(compilerOption.profile, compilerOption.catalog, compilerOption.schema)
+  private def currentProfile: Profile = profile
 
-  private var _dbConnector: DBConnector = null
-
-  private def getDBConnector: DBConnector = synchronized {
-    if _dbConnector == null then
-      _dbConnector = dbConnectorProvider.getConnector(currentProfile)
-    _dbConnector
-  }
-
-  override def close(): Unit = Option(_dbConnector).foreach(_.close())
+  // Closing the provider closes every cached connector, including the default engine, the
+  // in-process engine for local file reads, and the scratch DuckDB connector for exports
+  override def close(): Unit = dbConnectorProvider.close()
 
   private def createCompiler(parseOnly: Boolean = false): Compiler =
     createCompiler(parseOnly = parseOnly, sourceFolders = List(compilerOption.workFolder))
 
   private def createCompiler(parseOnly: Boolean, sourceFolders: List[String]): Compiler =
-    val dbType = compilerOption.targetDBType.map(DBType.fromString).getOrElse(currentProfile.dbType)
+    val dbType = compilerOption
+      .targetDBType
+      .map(DBType.fromString)
+      .getOrElse(currentProfile.defaultEngine.dbType)
 
     val options = CompilerOptions(
       sourceFolders = sourceFolders,
       workEnv = workEnv,
-      catalog = currentProfile.catalog,
-      schema = currentProfile.schema,
-      dbType = dbType
+      catalog = currentProfile.defaultEngine.catalog,
+      schema = currentProfile.defaultEngine.schema,
+      dbType = dbType,
+      failOnTypeErrors = compilerOption.strict
     )
 
     val compiler =
@@ -240,18 +222,64 @@ class WvletCompiler(
         Compiler.parseOnly(options)
       else
         Compiler(options)
-    // Set catalog from connector
-    currentProfile
-      .catalog
+    // Set catalog from connector. The in-process wvlet engine needs no catalog setting: its
+    // registered tables form the `wvlet` catalog. Without the engine's connector module (e.g.
+    // DuckDB in the CLI), compile still generates the engine's SQL, with no catalog
+    val defaultEngine = currentProfile.defaultEngine
+    WvletEngineSession
+      .defaultCatalogName(defaultEngine)
+      .filter { _ =>
+        val available = dbConnectorProvider.isAvailable(defaultEngine.`type`)
+        if !available then
+          debug(
+            s"The ${defaultEngine.`type`} connector is not installed. Compiling without its catalog"
+          )
+        available
+      }
       .foreach { catalog =>
-        val schema = currentProfile.schema.getOrElse("main")
-        compiler.setDefaultCatalog(getDBConnector.getCatalog(catalog, schema))
+        val schema = defaultEngine.schema.getOrElse("main")
+        compiler.setDefaultCatalog(
+          ConnectorCatalogs.catalogOf(
+            dbConnectorProvider.getConnector(defaultEngine),
+            defaultEngine,
+            catalog,
+            schema
+          )
+        )
       }
 
     currentProfile
+      .defaultEngine
       .schema
       .foreach { schema =>
         compiler.setDefaultSchema(schema)
+      }
+
+    // Register every profile connector under its name so queries can reference
+    // `from <connector>.<table>` and switch engines with `use <connector>` (#1861 Phase 2).
+    // Non-default connectors get a LazyCatalog so they only connect on first reference.
+    currentProfile
+      .connectors
+      .foreach { c =>
+        val schema                                   = c.schema.getOrElse("main")
+        val catalogName                              = c.catalog.getOrElse(c.name)
+        def lazyCatalogOf(name: String): LazyCatalog = LazyCatalog(
+          name,
+          c.dbType,
+          () => ConnectorCatalogs.catalogOf(dbConnectorProvider.getConnector(c), c, name, schema)
+        )
+        compiler.addConnectorCatalog(
+          c.name,
+          lazyCatalogOf(catalogName),
+          schema,
+          // Engines may span multiple catalogs (e.g. Trino), addressable with 4-part
+          // <connector>.<catalog>.<schema>.<table> names
+          catalogProvider =
+            if dbConnectorProvider.isEngineType(c.`type`) then
+              Some(lazyCatalogOf)
+            else
+              None
+        )
       }
 
     compiler
@@ -490,7 +518,7 @@ class WvletCompiler(
 
     info(s"Exporting readability metrics for ${sliced.size} files from ${inDir} -> ${outPath} (parseOnly=${opt.parseOnly})")
 
-    val codec = MessageCodec.of[ReadabilityMetricRecord]
+    val codec = Weaver.of[ReadabilityMetricRecord]
 
     // IMPORTANT: Don't set sourceFolders to inDir. If inDir contains non-query artifacts
     // (e.g., files starting with "SyntaxError%"), the compiler may pick them up and fail
@@ -575,22 +603,35 @@ class WvletCompiler(
 
     info(s"Done. processed=${processed}, failed=${failed}")
 
-  def run(): Unit =
-    val compiler = createCompiler()
-    Control.withResource(
-      QueryExecutor(dbConnectorProvider, currentProfile, compiler.compilerOptions.workEnv)
-    ) { executor =>
-      val inputUnit     = getInputUnit(forSQL = false)
-      val compileResult = compile(inputUnit)
-      given Context     = compileResult.context
+  /** Run the query and print the result as a box table */
+  def run(): Unit = println(execute().toPrettyBox())
 
-      val queryResult = executor.executeSelectedStatement(
-        inputUnit,
-        QuerySelection.All,
-        linePosition = inputUnit.resolvedPlan.sourceLocation.position,
-        compileResult.context
-      )
-      println(queryResult.toPrettyBox())
+  /** Run the query and return its result, with every row or only the displayed ones */
+  def execute(allRows: Boolean = false): QueryResult =
+    val compiler = createCompiler()
+    val workEnv  = compiler.compilerOptions.workEnv
+    Control.withResource(ItemStores.forWorkEnv(workEnv)) { itemStore =>
+      Control.withResource(
+        QueryExecutor(
+          dbConnectorProvider,
+          currentProfile,
+          workEnv,
+          QueryExecutorConfig().withItemStore(itemStore).withFinalQueryAllRows(allRows)
+        )
+      ) { executor =>
+        val inputUnit     = getInputUnit(forSQL = false)
+        val compileResult = compile(inputUnit)
+        // Evaluate `test` and `debug` statements, as the npm and Native `wvlet run` do
+        val runContext = compileResult.context.withDebugRun(true)
+        given Context  = runContext
+
+        executor.executeSelectedStatement(
+          inputUnit,
+          QuerySelection.All,
+          linePosition = inputUnit.resolvedPlan.sourceLocation.position,
+          runContext
+        )
+      }
     }
 
   /**
@@ -1174,7 +1215,7 @@ class WvletCompiler(
     val outputJsonPath = patternOption.output.orElse(Some(extractJsonPath))
 
     val extractContent = new String(Files.readAllBytes(Paths.get(extractJsonPath)), StandardCharsets.UTF_8)
-    val extractData    = MessageCodec.of[SaExtJson].fromJson(extractContent)
+    val extractData    = Weaver.of[SaExtJson].fromJson(extractContent)
     println(s"[stream-update-params] Loaded ${extractData.patterns.size} patterns from $extractJsonPath")
 
     // ── Build file lookup ──────────────────────────────────────────────────
@@ -1535,13 +1576,13 @@ class WvletCompiler(
 
     // ── Step 1: Load selected hashes from ILP result ────────────────────────
     val ilpContent = new String(Files.readAllBytes(Paths.get(ilpJsonPath)), StandardCharsets.UTF_8)
-    val ilpResult  = MessageCodec.of[SaIlpJson].fromJson(ilpContent)
+    val ilpResult  = Weaver.of[SaIlpJson].fromJson(ilpContent)
     val selectedHashes: Set[Int] = ilpResult.selected.map(_.structuralHash).toSet
     println(s"[stream-apply] ${selectedHashes.size} patterns selected by ILP")
 
     // ── Step 2: Load occurrencePaths from extract JSON ──────────────────────
     val extractContent = new String(Files.readAllBytes(Paths.get(extractJsonPath)), StandardCharsets.UTF_8)
-    val extractData    = MessageCodec.of[SaExtJson].fromJson(extractContent)
+    val extractData    = Weaver.of[SaExtJson].fromJson(extractContent)
     val selectedPats   = extractData.patterns.filter(p => selectedHashes.contains(p.structuralHash))
     println(s"[stream-apply] ${selectedPats.size} patterns found in extract JSON")
 

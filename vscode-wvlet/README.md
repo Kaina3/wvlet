@@ -17,6 +17,17 @@ This extension provides syntax highlighting and language support for the Wvlet q
   - Comment toggling
   - Word pattern recognition
 
+- **Run Queries**: click **Run** above a query or press `Cmd+Enter` / `Ctrl+Enter` to run it on the built-in Wvlet engine, over local Parquet, CSV, JSON, and Iceberg data. Rows, test results, and errors appear in the **Wvlet Results** view. Nothing else needs to be installed.
+
+- **Language Server**:
+  - Inline compilation diagnostics (errors and warnings as you type)
+  - Document outline (models, types, vals, and flows)
+  - Code completion for keywords, in-file models, and column names
+  - Hover with type information for columns and expressions, and signatures for models and types
+  - Go-to-definition for models and types
+
+  Language server features currently resolve symbols within the same file only.
+
 ## Supported File Extensions
 
 - `.wv` - Wvlet query files

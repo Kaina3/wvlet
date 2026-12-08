@@ -18,17 +18,23 @@ import wvlet.lang.api.Span
 import wvlet.lang.api.StatusCode
 import wvlet.lang.catalog.Catalog
 import wvlet.lang.catalog.InMemoryCatalog
+import wvlet.lang.compiler.analyzer.DataFilePath
+import wvlet.lang.compiler.analyzer.FileSchemaCache
 import wvlet.lang.compiler.query.QueryProgressMonitor
 import wvlet.lang.compiler.typer.TyperError
 import wvlet.lang.compiler.typer.TyperState
 import wvlet.lang.model.RelationType
 import wvlet.lang.model.Type
 import wvlet.lang.model.expr.NameExpr
+import wvlet.lang.model.plan.ExtendDef
 import wvlet.lang.model.plan.Import
 import wvlet.uni.log.LogSupport
 
 import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters.*
+
+/** An `extend` mapping and the compilation unit that defines it */
+case class TypeClassMapping(definition: ExtendDef, unit: CompilationUnit)
 
 /**
   * GlobalContext is a shared context for all compilation units in the same compilation run.
@@ -50,11 +56,58 @@ case class GlobalContext(compilerOptions: CompilerOptions):
   // Loaded contexts for source .wv files
   private val contextTable = new ConcurrentHashMap[SourceFile, Context]().asScala
 
+  // Names already checked for duplicate top-level definitions across compilation units,
+  // and the confirmed duplicates (name -> defining file names)
+  private val duplicateCheckedNames    = new ConcurrentHashMap[Name, Boolean]().asScala
+  private val duplicateDefinitionQueue =
+    new java.util.concurrent.ConcurrentLinkedQueue[(Name, List[String])]()
+
+  def duplicateDefinitions: List[(Name, List[String])] = duplicateDefinitionQueue.asScala.toList
+
+  /**
+    * Record and return whether the given name still needs a duplicate-definition check. The check
+    * runs at most once per name to keep symbol lookup fast
+    */
+  def needsDuplicateCheck(name: Name): Boolean =
+    duplicateCheckedNames.putIfAbsent(name, true).isEmpty
+
+  def addDuplicateDefinition(name: Name, fileNames: List[String]): Unit = duplicateDefinitionQueue
+    .add(name -> fileNames)
+
+  // Package-level index of the top-level symbols of all compilation units, used for global
+  // symbol lookup without scanning every unit (issue #1811)
+  val symbolIndex = GlobalSymbolIndex()
+
   // Globally available definitions (Name and Symbols)
   var defs: GlobalDefinitions = scala.compiletime.uninitialized
 
   var defaultCatalog: Catalog = loadCatalog(compilerOptions)
   var defaultSchema: String   = compilerOptions.schema.getOrElse("main")
+
+  // Connector-name -> catalog registry for resolving `from <connector>.<table>` references
+  // against the connectors activated by the current profile (#1861 Phase 2)
+  val connectorCatalogs = scala.collection.mutable.Map.empty[String, ConnectorCatalogEntry]
+
+  /** Register a database imported on the in-process wvlet engine under its alias */
+  def addEngineDatabase(alias: String, catalog: Catalog): Unit =
+    connectorCatalogs(alias.toLowerCase) = ConnectorCatalogEntry(
+      catalog,
+      "main",
+      site = CatalogSite.Engine
+    )
+
+  // (catalog, schema) locations bound by `table ... in <catalog>.<schema>` declarations,
+  // recorded by SymbolLabeler. A non-empty set means an imported static catalog is active for
+  // those locations, so DDL statements can warn on targets the snapshot does not know (#1999)
+  val declaredTableBindings = scala.collection.mutable.Set.empty[(String, String)]
+
+  // `extend <name> as <type class>[A] = {...}` mappings, keyed by (lower-cased name, type class),
+  // with the unit that defines each, recorded by SymbolLabeler
+  val typeClassMappings = scala.collection.mutable.Map.empty[(String, String), TypeClassMapping]
+
+  // Schemas inferred for `from '<file>'` references, validated by file mtime, so interactive
+  // recompiles (LSP, REPL) do not re-open DuckDB or re-parse JSON for unchanged files
+  val fileSchemaCache = FileSchemaCache()
 
   var workEnv: WorkEnv = compilerOptions.workEnv
 
@@ -75,7 +128,8 @@ case class GlobalContext(compilerOptions: CompilerOptions):
 
   private def loadCatalog(compilerOptions: CompilerOptions): Catalog = InMemoryCatalog(
     catalogName = compilerOptions.catalog.getOrElse("memory"),
-    functions = Nil
+    functions = Nil,
+    catalogDBType = compilerOptions.dbType
   )
 
   /**
@@ -84,8 +138,32 @@ case class GlobalContext(compilerOptions: CompilerOptions):
     * @param scope
     * @return
     */
-  def getContextOf(unit: CompilationUnit, scope: Scope = Scope.NoScope): Context = contextTable
-    .getOrElseUpdate(unit.sourceFile, Context(global = this, scope = scope, compilationUnit = unit))
+  def getContextOf(unit: CompilationUnit, scope: Scope = Scope.NoScope): Context =
+    contextTable.get(unit.sourceFile) match
+      case Some(ctx) =>
+        ctx
+      case None =>
+        val created = Context(global = this, scope = scope, compilationUnit = unit)
+        contextTable.putIfAbsent(unit.sourceFile, created) match
+          case None =>
+            // The unit may already have been labeled in a previous compilation run (e.g.,
+            // preset standard library units shared between compilers), so index its known
+            // symbols. Registering after winning putIfAbsent seeds the index exactly once
+            // even when multiple threads request the context concurrently
+            symbolIndex.addAll(unit)
+            created
+          case Some(existing) =>
+            existing
+
+  /**
+    * Release a transient compilation unit (e.g. an in-memory LSP document snapshot) from the global
+    * symbol index and context table. Long-lived compilers compile a fresh snapshot per editor
+    * request; without eviction the stale snapshots accumulate, and their symbols shadow the
+    * definitions of the real workspace files
+    */
+  def releaseUnit(unit: CompilationUnit): Unit =
+    symbolIndex.remove(unit)
+    contextTable.remove(unit.sourceFile)
 
   def getAllContexts: List[Context]                 = contextTable.values.toList
   def getAllCompilationUnits: List[CompilationUnit] = getAllContexts
@@ -115,9 +193,18 @@ case class Context(
     isDebugRun: Boolean = false,
     queryProgressMonitor: QueryProgressMonitor = QueryProgressMonitor.noOp,
     // Typer-specific state (following Scala 3 pattern)
-    typerState: TyperState = TyperState.empty
+    typerState: TyperState = TyperState.empty,
+    // The connector of a `model <name> in <connector>` body: its tables and dialect
+    pinnedCatalog: Option[ConnectorCatalogEntry] = None
 ) extends LogSupport:
   def isGlobalContext: Boolean = compilationUnit.isPreset || owner.isNoSymbol
+
+  /**
+    * Iterate this context and its enclosing (outer) contexts, innermost first
+    */
+  def outersIterator: Iterator[Context] = Iterator
+    .iterate(this)(_.outer)
+    .takeWhile(_ ne Context.NoContext)
 
   def isContextCompilationUnit: Boolean =
     !compilationUnit.isEmpty &&
@@ -131,12 +218,36 @@ case class Context(
     .sourceFile
     .sourceLocationAt(span.start)
 
-  // Get the context catalog
-  // TODO support multiple catalogs
-  def catalog: Catalog = global.defaultCatalog
-  def dbType: DBType   = catalog.dbType
+  // Get the context catalog (the active engine's catalog)
+  def catalog: Catalog = pinnedCatalog.map(_.catalog).getOrElse(global.defaultCatalog)
 
-  def defaultSchema: String = global.defaultSchema
+  // A pinned body keeps its connector's dialect when the statement around it is recompiled
+  def dbType: DBType = pinnedCatalog
+    .map(_.catalog.dbType)
+    .orElse(compilationUnit.dbTypeOverride)
+    .getOrElse(catalog.dbType)
+
+  /** A context resolving unqualified tables and functions as the given connector does */
+  def withPinnedCatalog(entry: ConnectorCatalogEntry): Context = copy(pinnedCatalog = Some(entry))
+
+  /**
+    * Find a catalog registered under the first part of a qualified table name: a connector of the
+    * active profile, or a database imported on the in-process wvlet engine
+    */
+  def connectorCatalog(connectorName: String): Option[ConnectorCatalogEntry] = global
+    .connectorCatalogs
+    .get(connectorName)
+    // Database aliases are case-insensitive, as on the engine
+    .orElse(
+      global.connectorCatalogs.get(connectorName.toLowerCase).filter(_.site == CatalogSite.Engine)
+    )
+
+  /** Whether `name` is a database imported on the in-process wvlet engine */
+  def isEngineDatabase(name: String): Boolean = connectorCatalog(name).exists(
+    _.site == CatalogSite.Engine
+  )
+
+  def defaultSchema: String = pinnedCatalog.map(_.defaultSchema).getOrElse(global.defaultSchema)
 
   def workEnv: WorkEnv = global.workEnv
 
@@ -170,7 +281,7 @@ case class Context(
   /**
     * Add a typing error
     */
-  def addTyperError(err: TyperError): Context = copy(typerState = typerState.addError(err))
+  def addTyperError(err: TyperError): Unit = typerState.addError(err)
 
   /**
     * Check if there are any typing errors
@@ -202,6 +313,15 @@ case class Context(
 
   def enter(sym: Symbol): Unit = scope.enter(sym)(using this)
 
+  /**
+    * Register a top-level symbol of the current compilation unit, making it visible to global
+    * symbol lookup from other compilation units. The symbol's name must already be recorded (via
+    * its SymbolInfo or completer), since the global index is keyed by name at registration time
+    */
+  def enterGlobalSymbol(sym: Symbol): Unit =
+    compilationUnit.enter(sym)
+    global.symbolIndex.add(compilationUnit, sym)
+
   def newContext(owner: Symbol): Context = Context(
     global = global,
     outer = this,
@@ -211,39 +331,56 @@ case class Context(
     importDefs = Nil,
     isDebugRun = isDebugRun,
     queryProgressMonitor = queryProgressMonitor,
-    typerState = typerState
+    typerState = typerState,
+    pinnedCatalog = pinnedCatalog
   )
 
   def findTermSymbolByName(name: String): Option[Symbol] = findSymbolByName(Name.termName(name))
+
+  /**
+    * All visible definitions of the given name: the current scope's symbol (if any) followed by
+    * every globally visible top-level definition in source file name order. Used for dialect-aware
+    * function resolution, where the same function name may be defined once per target engine across
+    * compilation units (e.g. per-engine standard library files)
+    */
+  def findAllSymbolsByName(name: Name): List[Symbol] =
+    val fromScope = scope.lookupSymbol(name).toList
+    val fromIndex = global
+      .symbolIndex
+      .visibleEntries(name, compilationUnit.packageName, importDefs.map(_.importRef.fullName))
+      .map(_.symbol)
+    (fromScope ++ fromIndex).distinct
 
   def findSymbolByName(name: Name): Option[Symbol] =
     // Search the current scope first
     var foundSymbol: Option[Symbol] = scope.lookupSymbol(name)
 
-    // Search the imported symbols
     if foundSymbol.isEmpty then
-      importDefs.collectFirst {
-        case i: Import if i.importRef.leafName == name.name =>
-          for
-            ctx <- global.getAllContexts
-            if foundSymbol.isEmpty
-          do
-            ctx
-              .compilationUnit
-              .knownSymbols
-              .collectFirst {
-                case s: Symbol if s.name == name =>
-                  foundSymbol = Some(s)
-              }
-      }
+      // Search the global symbols visible from this unit's package (#93). The index returns
+      // the definitions in source file name order so that a name defined in multiple files
+      // resolves deterministically
+      val entries = global
+        .symbolIndex
+        .visibleEntries(name, compilationUnit.packageName, importDefs.map(_.importRef.fullName))
+      foundSymbol = entries.headOption.map(_.symbol)
+      // A top-level name defined in multiple files still shadows the later definitions
+      // (#93). Warn once per name
+      if foundSymbol.isDefined && global.needsDuplicateCheck(name) then
+        // Preset (standard library) units define the same function name once per target
+        // engine on purpose, so they never count as user-visible duplicates
+        val definingFiles = entries.filterNot(_.unit.isPreset).map(_.fileName).distinct
+        if definingFiles.size > 1 then
+          global.addDuplicateDefinition(name, definingFiles)
+          warn(
+            s"Duplicate top-level definition of '${name}' in ${definingFiles.mkString(
+                ", "
+              )}; the definition in ${definingFiles.head} is used"
+          )
 
-    if foundSymbol.isEmpty then
-      // Search global symbols
-      for
-        ctx <- global.getAllContexts.filter(_.isGlobalContext)
-        if foundSymbol.isEmpty
-      do
-        foundSymbol = ctx.compilationUnit.knownSymbols.find(_.name == name)
+    // As a last resort, a name imported by its own name (e.g., import model1) still resolves
+    // across all packages, regardless of package visibility
+    if foundSymbol.isEmpty && importDefs.exists(_.importRef.leafName == name.name) then
+      foundSymbol = global.symbolIndex.findFirstAnywhere(name).map(_.symbol)
 
     if isContextCompilationUnit then
       trace(s"Looked up ${name} in ${compilationUnit.sourceFile.fileName} => ${foundSymbol}")
@@ -260,8 +397,12 @@ case class Context(
     .getAllCompilationUnits
     .find(_.sourceFile.fileName == path)
 
+  /**
+    * Resolve a data file path against the work environment folder. Remote URLs (`s3://...`) and
+    * absolute paths (`/...`, `C:\...`) are returned as is.
+    */
   def dataFilePath(relativePath: String): String =
-    if relativePath.startsWith("s3://") || relativePath.startsWith("https://") then
+    if DataFilePath.isRemote(relativePath) || SourceIO.isAbsolutePath(relativePath) then
       relativePath
     else
       s"${global.compilerOptions.workEnv.path}/${relativePath}"
@@ -291,3 +432,41 @@ object Context:
     // Need to initialize the global context before running the analysis phases
     global.init(using rootContext)
     global
+
+/** Where the tables of a [[ConnectorCatalogEntry]] are read */
+enum CatalogSite:
+  /** The profile connector of the entry's name */
+  case Connector
+
+  /**
+    * The in-process wvlet engine: a database imported with `import database '<path>' as <alias>`,
+    * whichever connector is active. Its scans carry no connector name
+    */
+  case Engine
+
+/**
+  * A catalog exposed under a connector name from the active profile, with the connector's
+  * configured default schema for resolving 2-part `<connector>.<table>` references. Engines that
+  * span multiple catalogs (e.g. Trino) additionally carry a catalogProvider so 4-part
+  * `<connector>.<catalog>.<schema>.<table>` references can address catalogs other than the
+  * configured one (#1867)
+  */
+case class ConnectorCatalogEntry(
+    catalog: Catalog,
+    defaultSchema: String,
+    catalogProvider: Option[String => Catalog] = None,
+    site: CatalogSite = CatalogSite.Connector
+):
+  // Non-primary catalogs are cached per name so repeated 4-part resolutions reuse one Catalog
+  // instance (and its lazily fetched metadata) instead of rebuilding it on every reference
+  private val resolvedCatalogs = ConcurrentHashMap[String, Catalog]()
+
+  /**
+    * Resolve one of this connector's catalogs by name: the primary (configured) catalog, or another
+    * catalog of the same connector when a multi-catalog provider is wired
+    */
+  def catalogFor(name: String): Option[Catalog] =
+    if name == catalog.catalogName then
+      Some(catalog)
+    else
+      catalogProvider.map(provider => resolvedCatalogs.computeIfAbsent(name, provider(_)))

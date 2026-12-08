@@ -56,7 +56,8 @@ trait FlowOp extends Relation
   * @param span
   *   Source location
   */
-case class ConfigItem(key: Identifier, value: Expression, span: Span) extends LeafExpression
+case class ConfigItem(key: Identifier, value: Expression, span: Span) extends LeafExpression:
+  override protected def structuralType: wvlet.lang.model.DataType = value.dataType
 
 /**
   * StageTrigger represents a condition that determines when a stage should run.
@@ -135,7 +136,10 @@ case class StageDef(
     trigger: Option[StageTrigger],
     config: List[ConfigItem],
     body: Option[Relation],
-    span: Span
+    span: Span,
+    // `stage <name> in <connector> = ...`: run this stage on the named profile connector
+    // instead of the flow's default engine (#1861 Phase 2)
+    engine: Option[NameExpr] = None
 ) extends FlowOp:
   override def children: List[LogicalPlan] = body.toList
   override def relationType: RelationType  = body.map(_.relationType).getOrElse(EmptyRelationType)
@@ -251,7 +255,56 @@ case class FlowFork(child: Relation, stages: List[StageDef], span: Span) extends
 case class FlowMerge(sources: List[NameExpr], joinCondition: Option[Expression], span: Span)
     extends FlowOp:
   override def children: List[LogicalPlan] = Nil // Sources are name references, not plans
-  override def relationType: RelationType = EmptyRelationType // Resolved later
+  override def relationType: RelationType  =
+    // A fan-in of multiple stages takes the relation type of its first source, which the Typer
+    // resolves from the enclosing flow's stage scope and carries in the tpe field
+    tpe match
+      case r: RelationType if r.isResolved =>
+        r
+      case _ =>
+        EmptyRelationType
+
+/**
+  * RunFlow triggers the execution of a flow definition by name, optionally binding flow parameters:
+  * `run flow F(segment = 'a')`.
+  *
+  * It is a leaf relation whose output is the flow-run summary (one row per stage), so that the
+  * result can be piped through query operators or verified with test statements:
+  * {{{
+  * run flow my_pipeline
+  * test _.columns should contain 'state'
+  * }}}
+  *
+  * @param flowName
+  *   The name of the flow to run
+  * @param args
+  *   Arguments bound to the flow parameters (positional or named)
+  * @param span
+  *   Source location
+  */
+case class RunFlow(flowName: NameExpr, args: List[FunctionArg], span: Span)
+    extends Relation
+    with LeafPlan:
+  override def children: List[LogicalPlan] = Nil
+  override def relationType: RelationType  = RunFlow.summaryType
+
+object RunFlow:
+  import wvlet.lang.compiler.Name
+  import wvlet.lang.model.DataType
+
+  /**
+    * The relation type of a flow-run summary: one row per stage with its terminal state
+    */
+  val summaryType: SchemaType = SchemaType(
+    None,
+    Name.typeName("flow_run"),
+    List(
+      NamedType(Name.termName("stage"), DataType.StringType),
+      NamedType(Name.termName("state"), DataType.StringType),
+      NamedType(Name.termName("attempts"), DataType.LongType),
+      NamedType(Name.termName("error"), DataType.StringType)
+    )
+  )
 
 /**
   * FlowWait represents a time-based delay in the flow.
@@ -261,6 +314,14 @@ case class FlowMerge(sources: List[NameExpr], joinCondition: Option[Expression],
   * Example: `wait('7 days')`
   */
 case class FlowWait(child: Relation, duration: Expression, span: Span) extends UnaryFlowOp
+
+/**
+  * FlowWaitUntil is an event sensor: it polls its input until at least one row satisfies the
+  * condition, then lets the stage proceed. `_.column` in the condition refers to the input row.
+  *
+  * Example: `from landing_files | wait until _.status = 'ready'`
+  */
+case class FlowWaitUntil(child: Relation, condition: Expression, span: Span) extends UnaryFlowOp
 
 /**
   * FlowActivate represents sending data to an external system.
@@ -326,3 +387,49 @@ case class DependsOnFlow(flowName: NameExpr, span: Span) extends FlowDependency
   */
 case class FlowStatePredicate(flowName: NameExpr, stateName: String, span: Span)
     extends FlowDependency
+
+/**
+  * FlowActivity declares a non-SQL activity invocation within a stage body. The activity type is
+  * resolved at runtime from registered [[wvlet.lang.runner.activity.ActivityExecutor]] instances.
+  *
+  * Example:
+  * {{{
+  * stage investigate = from customers
+  *   | for each _.customer_id
+  *   activity 'agent.investigate'
+  *   with { concurrency: 5, timeout: 30m }
+  * }}}
+  *
+  * Without `for each`, a bare `activity` stage runs once with the stage's input as a single
+  * invocation.
+  *
+  * @param child
+  *   The input relation (upstream data)
+  * @param activityType
+  *   The registered activity type name (string literal)
+  * @param span
+  *   Source location
+  */
+case class FlowActivity(child: Relation, activityType: Expression, span: Span) extends UnaryFlowOp
+
+/**
+  * ForEachFanOut declares a fan-out: one activity invocation per distinct value of the key
+  * expression. Items queue until a concurrency slot is available. Completed items admit the next
+  * without waiting for all siblings.
+  *
+  * Example:
+  * {{{
+  * from customers | for each _.customer_id activity 'agent.investigate'
+  * }}}
+  *
+  * @param child
+  *   The input relation
+  * @param keyExpr
+  *   The expression producing the fan-out key for each input row
+  * @param activity
+  *   The activity to invoke for each item
+  * @param span
+  *   Source location
+  */
+case class ForEachFanOut(child: Relation, keyExpr: Expression, activity: FlowActivity, span: Span)
+    extends UnaryFlowOp

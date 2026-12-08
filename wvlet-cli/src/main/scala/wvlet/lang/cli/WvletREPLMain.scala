@@ -1,29 +1,27 @@
 package wvlet.lang.cli
 
 import wvlet.uni.cli.launcher.Launcher
-import wvlet.uni.cli.launcher.argument
 import wvlet.uni.cli.launcher.command
-import wvlet.uni.cli.launcher.option
 import wvlet.uni.design.Design
-import wvlet.lang.api.StatusCode.SYNTAX_ERROR
 import wvlet.lang.api.StatusCode
 import wvlet.lang.api.WvletLangException
 import wvlet.lang.catalog.Profile
 import wvlet.lang.cli.terminal.HeadlessTerminal
-import wvlet.lang.cli.terminal.JLine3Terminal
+import wvlet.lang.cli.terminal.UniTerminal
+import wvlet.uni.cli.TerminalIO
 import wvlet.lang.cli.terminal.REPLTerminal
 import wvlet.lang.compiler.WorkEnv
+import wvlet.lang.runner.QueryExecutor
+import wvlet.lang.runner.QueryExecutorConfig
 import wvlet.lang.runner.WvletScriptRunner
 import wvlet.lang.runner.WvletScriptRunnerConfig
-import wvlet.lang.runner.connector.DBConnector
-import wvlet.lang.runner.connector.DBConnectorProvider
-import wvlet.uni.io.IO
+import wvlet.lang.runner.activity.ItemStore
+import wvlet.lang.runner.activity.ItemStores
+import wvlet.lang.runner.connector.ConnectorProvider
 import wvlet.uni.log.LogSupport
 
-import java.io.File
-
 /**
-  * REPL command launcher (wv)
+  * The `wv` launcher: an alias of `wvlet repl`, kept for existing scripts and muscle memory
   */
 object WvletREPLMain extends LogSupport:
   def launcher = Launcher.of[WvletREPLMain]
@@ -44,66 +42,67 @@ object WvletREPLMain extends LogSupport:
   def main(args: Array[String]): Unit = wrap(launcher.execute(args))
   def main(argLine: String): Unit     = wrap(launcher.execute(argLine))
 
-case class WvletREPLOption(
-    @option(prefix = "--profile", description = "Profile to use")
-    profile: Option[String] = None,
-    @option(prefix = "-c", description = "Run a command and exit")
-    commands: List[String] = Nil,
-    @option(prefix = "-f,--file", description = "Run commands in a file and exit")
-    inputFile: Option[String] = None,
-    @option(prefix = "-w", description = "Working folder")
-    workFolder: String = ".",
-    @option(prefix = "--catalog", description = "Context database catalog to use")
-    catalog: Option[String] = None,
-    @option(prefix = "--schema", description = "Context database schema to use")
-    schema: Option[String] = None
-)
-
-@command(usage = "wv [options]", description = "Wvlet REPL")
-class WvletREPLMain(cliOption: WvletGlobalOption, replOpts: WvletREPLOption) extends LogSupport:
+@command(usage = "wv [options]", description = "Wvlet REPL (an alias of wvlet repl)")
+class WvletREPLMain(cliOption: WvletCliGlobalOption, replOpts: WvletREPLOption) extends LogSupport:
 
   @command(description = "Start REPL shell", isDefault = true)
   def repl(): Unit =
-    val currentProfile: Profile = Profile.getProfile(
-      replOpts.profile,
-      replOpts.catalog,
-      replOpts.schema,
-      Profile.defaultDuckDBProfile
-    )
+    val inputScripts = replOpts.inputScripts
+    replDesign(isInteractive = inputScripts.isEmpty).build[WvletREPL] { repl =>
+      repl.start(inputScripts)
+    }
 
-    val selectedCatalog = currentProfile.catalog
-    val selectedSchema  = currentProfile.schema
+  end repl
 
-    val commandInputs = List.newBuilder[String]
-    commandInputs ++= replOpts.commands
-    replOpts
-      .inputFile
-      .foreach { file =>
-        val f = new File(replOpts.workFolder, file)
-        if f.exists() then
-          val contents = IO.readString(IO.path(f.getPath))
-          commandInputs += contents
-        else
-          throw StatusCode.FILE_NOT_FOUND.newException(s"File not found: ${f.getAbsolutePath()}")
-      }
+  /**
+    * The REPL components. Interactive sessions read from `TerminalIO`, which tests can override
+    * with `TerminalIO.inMemory(...)`.
+    */
+  private[cli] def replDesign(isInteractive: Boolean): Design =
+    val currentProfile: Profile = replOpts.resolveProfile
 
-    val inputScripts  = commandInputs.result()
-    val isInteractive = inputScripts.isEmpty
+    val selectedCatalog = currentProfile.defaultEngine.catalog
+    val selectedSchema  = currentProfile.defaultEngine.schema
 
-    val design = Design
-      .newSilentDesign
-      .bindProvider[WorkEnv, REPLTerminal] { (workEnv: WorkEnv) =>
-        if isInteractive then
-          JLine3Terminal(workEnv)
-        else
-          HeadlessTerminal()
-      }
+    // Only interactive sessions touch the native terminal, so that `-c` runs print no JVM
+    // native-access warnings
+    val terminalDesign =
+      if isInteractive then
+        Design
+          .newSilentDesign
+          .bindInstance[TerminalIO](TerminalIO.default)
+          .bindProvider[WorkEnv, TerminalIO, REPLTerminal] { (workEnv: WorkEnv, io: TerminalIO) =>
+            UniTerminal(workEnv, io)
+          }
+      else
+        Design.newSilentDesign.bindInstance[REPLTerminal](HeadlessTerminal())
+
+    terminalDesign
       .bindProvider[WvletScriptRunner, REPLTerminal, WvletREPL] {
         (runner: WvletScriptRunner, terminal: REPLTerminal) =>
           WvletREPL(runner, terminal)
       }
       .bindInstance[Profile](currentProfile)
       .bindInstance[WorkEnv](WorkEnv(path = replOpts.workFolder, logLevel = cliOption.logLevel))
+      // Explicit provider: ConnectorProvider's `factories` parameter has a default the DI layer
+      // shouldn't try to resolve
+      .bindProvider[WorkEnv, ConnectorProvider] { (workEnv: WorkEnv) =>
+        ConnectorProvider(workEnv)
+      }
+      // Activity items of `run flow` survive the REPL, so a later resume reuses finished items
+      .bindProvider[WorkEnv, ItemStore] { (workEnv: WorkEnv) =>
+        ItemStores.forWorkEnv(workEnv)
+      }
+      .onShutdown(_.close())
+      .bindProvider[ConnectorProvider, WorkEnv, ItemStore, QueryExecutor] {
+        (connectorProvider: ConnectorProvider, workEnv: WorkEnv, itemStore: ItemStore) =>
+          QueryExecutor(
+            connectorProvider,
+            currentProfile,
+            workEnv,
+            QueryExecutorConfig().withItemStore(itemStore)
+          )
+      }
       .bindInstance[WvletScriptRunnerConfig](
         WvletScriptRunnerConfig(
           interactive = isInteractive,
@@ -113,10 +112,6 @@ class WvletREPLMain(cliOption: WvletGlobalOption, replOpts: WvletREPLOption) ext
         )
       )
 
-    design.build[WvletREPL] { repl =>
-      repl.start(inputScripts)
-    }
-
-  end repl
+  end replDesign
 
 end WvletREPLMain

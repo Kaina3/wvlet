@@ -1,0 +1,494 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine
+
+import wvlet.lang.engine.runtime.PlanAccelerator
+
+import wvlet.lang.api.StatusCode
+import wvlet.lang.api.UrlRedaction
+import wvlet.lang.api.WvletLangException
+import wvlet.lang.compiler.CompilationUnit
+import wvlet.lang.compiler.Context
+import wvlet.lang.compiler.Name
+import wvlet.lang.compiler.SourceIO
+import wvlet.lang.compiler.codegen.CodeFormatterConfig
+import wvlet.lang.compiler.codegen.GenSQL
+import wvlet.lang.compiler.codegen.SqlGenerator
+import wvlet.lang.compiler.parser.SqlParser
+import wvlet.lang.compiler.remote.RemoteAccess
+import wvlet.lang.engine.catalog.*
+import wvlet.lang.engine.exec.*
+import wvlet.lang.engine.plan.*
+import wvlet.lang.engine.vector.*
+import wvlet.lang.model.DataType.NamedType
+import wvlet.lang.model.DataType.SchemaType
+import wvlet.lang.model.RelationType
+import wvlet.lang.model.plan.*
+
+import wvlet.uni.log.LogSupport
+
+import scala.collection.immutable.ListMap
+import scala.util.control.NonFatal
+
+/** Rows produced by the engine */
+case class EngineResult(
+    schema: Schema,
+    batches: Seq[Batch],
+    /** The rows the query returns, when `batches` hold only the first ones */
+    totalRows: Option[Long] = None,
+    /** The query stopped early: it has more rows than [[rowCount]] */
+    hasMoreRows: Boolean = false
+):
+  /** The rows the query returns, or a lower bound of them with `hasMoreRows` */
+  def rowCount: Long = totalRows.getOrElse(batches.iterator.map(_.size.toLong).sum)
+  def numRows: Int   = math.min(rowCount, Int.MaxValue.toLong).toInt
+
+  /** Engine values per row */
+  def rows: Iterator[IndexedSeq[Any]] = batches
+    .iterator
+    .flatMap(b => Iterator.range(0, b.size).map(i => b.columns.toIndexedSeq.map(_.get(i))))
+
+  /**
+    * Rows in the shape the runner's result printers expect: integers as Long, decimals and dates as
+    * strings
+    */
+  def toRowMaps(limit: Int = Int.MaxValue): Seq[ListMap[String, Any]] =
+    val names = schema.names
+    toExternalRows(limit).map(r => ListMap.from(names.indices.map(i => names(i) -> r(i))))
+
+  /** The same values as [[toRowMaps]], by column position */
+  def toExternalRows(limit: Int = Int.MaxValue): Seq[IndexedSeq[Any]] =
+    val types = schema.types
+    rows.take(limit).map(r => r.indices.map(i => ValueOps.toExternal(r(i), types(i)))).toSeq
+
+/**
+  * The planning stages of one query ([[WvletEngine.planStages]]). `bound` and `optimized` are empty
+  * when the query planned without a runtime plan of its own (e.g., a plan-time constant)
+  */
+case class EnginePlanStages(
+    bound: Option[wvlet.lang.engine.runtime.RuntimePlan],
+    optimized: Option[wvlet.lang.engine.runtime.RuntimePlan],
+    firedRules: Map[String, Int],
+    physical: Operator
+):
+  def close(): Unit = physical.close()
+
+/**
+  * The in-process columnar query engine: executes typed wvlet relations on vectors, reading Parquet
+  * / Iceberg through uni. Tables are registered in [[catalog]]; file paths in queries are resolved
+  * against `baseDir`. `optimizer` selects the planner optimizations to run (by default, all but
+  * those named in the `wvlet.engine.optimizer.disabled` system property). With an `accelerator`,
+  * the plan subtrees it supports run on it (e.g. a GPU), and the rest on the CPU.
+  *
+  * Each query reserves the bytes of its large structures from `memoryPool` (by default the
+  * process's, shared by the engines of a server) and fails with RESOURCE_EXHAUSTED past
+  * `queryMemoryLimit` bytes, or the pool's per-query limit (`memory_accounting`). Past
+  * `spillThreshold` bytes (by default the smaller of the limit and [[SpillCompat]]'s default, half
+  * the JVM's max heap), aggregations spill their input to files under `spillDirectory` (by default
+  * the system temp folder), deleted when the query ends (`spill_aggregation`).
+  */
+class WvletEngine(
+    val catalog: EngineCatalog = EngineCatalog(),
+    baseDir: String = ".",
+    val optimizer: OptimizerOptions = OptimizerOptions.fromSystem(),
+    val accelerator: Option[PlanAccelerator] = None,
+    val memoryPool: MemoryPool = MemoryPool.process,
+    val queryMemoryLimit: Option[Long] = None,
+    val spillThreshold: Option[Long] = None,
+    val spillDirectory: Option[String] = None,
+    val s3: S3Settings = S3Settings.default
+) extends LogSupport:
+
+  private class DefaultResolver(using ctx: Context) extends SourceResolver:
+    def tableSource(name: String, fullName: String): Option[TableSource] = catalog
+      .informationSchema(fullName)
+
+    def fileSource(path: String): Option[TableSource] = engineFileSource(path)
+
+    def parseSql(r: RawSQL): Relation =
+      val sql  = SqlGenerator(CodeFormatterConfig()).print(r.sql).stripPrefix("'").stripSuffix("'")
+      val text =
+        r.sql match
+          case s: wvlet.lang.model.expr.StringLiteral =>
+            s.unquotedValue
+          case other =>
+            sql
+      parseSqlText(text)
+
+  end DefaultResolver
+
+  /** The source that reads the file, folder, or glob `path` of a query */
+  private def engineFileSource(path: String): Option[TableSource] =
+    if RemoteAccess.isRemote(path) then
+      RemoteFiles.validate(path)
+      HeldFiles
+        .textSource(path)
+        .orElse(
+          if !HeldFiles.isKnown(path) && RemoteText.isTextFile(path) then
+            Some(RemoteText.source(RemoteFiles.baseName(path), path, s3))
+          else
+            sourceOf(path)
+        )
+    else
+      sourceOf(path)
+
+  private def sourceOf(path: String): Option[TableSource] =
+    val resolved = resolvePath(path)
+    val file     = RemoteFiles.withoutQuery(path)
+    val lower    = file.toLowerCase
+    val name     = file.split("[/\\\\]").last.takeWhile(_ != '.')
+    if lower.endsWith(".parquet") || lower.contains("*.parquet") ||
+      lower.endsWith(".metadata.json") || HeldFiles.isHeldTable(path) ||
+      IcebergUrls.isTableUrl(path) || IcebergUrls.isS3Folder(path) || SourceIO.isDirectory(resolved)
+    then
+      Some(
+        ParquetSource(name, resolved, optimizer.isEnabled(Optimization.ParquetFooterCache), s3 = s3)
+      )
+    else if lower.endsWith(".json") || lower.endsWith(".jsonl") || lower.endsWith(".ndjson") ||
+      lower.endsWith(".json.gz") || lower.endsWith(".jsonl.gz")
+    then
+      Some(JsonSource(name, resolved))
+    else if lower.endsWith(".csv") || lower.endsWith(".tsv") || lower.endsWith(".csv.gz") then
+      Some(CsvSource(name, resolved))
+    else
+      None
+
+  /**
+    * The schema of the local Parquet file, folder, or glob, or Iceberg table that a query's `path`
+    * reads, from footers and table metadata only, that of a local CSV or TSV file, from a scan of
+    * its values ([[CsvTypes]]), or that of a held file ([[HeldFiles]]). None for other formats,
+    * other remote paths, and what can't be read, which fails when a query scans it
+    */
+  def fileSchema(path: String): Option[SchemaType] =
+    def schemaType(columns: Seq[(String, wvlet.lang.model.DataType)]): SchemaType = SchemaType(
+      None,
+      Name.typeName(RelationType.newRelationTypeName),
+      columns.map((name, t) => NamedType(Name.termName(name), t)).toList
+    )
+    val isRemote = RemoteAccess.isRemote(path)
+    if isRemote && (!HeldFiles.isKnown(path) || HeldFiles.isFailed(path)) then
+      None
+    else
+      try
+        engineFileSource(path)
+          .collect {
+            case p: ParquetSource =>
+              schemaType(p.columnDataTypes)
+            case s if isRemote =>
+              schemaType(s.schema.fields.map(f => f.name -> f.ptype.toDataType))
+            case c: CsvSource =>
+              schemaType(CsvTypes.ofFile(c.path).map((name, t) => name -> t.toDataType))
+          }
+          .filter(_.fields.nonEmpty)
+      catch
+        case e: WvletLangException if e.statusCode == StatusCode.QUERY_CANCELLED =>
+          throw e
+        case NonFatal(e) =>
+          debug(UrlRedaction.redact(s"Can't read the schema of '${path}': ${e.getMessage}"))
+          None
+
+  private def parseSqlText(text: String): Relation =
+    val unit                = CompilationUnit.fromSqlString(text)
+    val plan                = Binder.parsingSqlText(SqlParser(unit).parse().markInSqlText())
+    var q: Option[Relation] = None
+    plan.traverseOnce { case r: Relation =>
+      if q.isEmpty then
+        q = Some(r)
+    }
+    q.getOrElse(throw StatusCode.SYNTAX_ERROR.newException(s"No query found in: ${text}"))
+
+  private def resolvePath(path: String): String =
+    if path.startsWith("/") || path.contains("://") || SourceIO.existsFile(path) then
+      path
+    else
+      val p = s"${baseDir.stripSuffix("/")}/${path}"
+      if SourceIO.existsFile(p) then
+        p
+      else
+        path
+
+  /** Build the physical plan of a relation (model references must already be expanded) */
+  def physicalPlan(r: Relation)(using ctx: Context): Operator = newPlanner.plan(lowerShow(r))
+
+  /** A planner for one query over this engine's catalog and options */
+  private[engine] def newPlanner(using ctx: Context): Planner = Planner(
+    catalog,
+    DefaultResolver(),
+    optimizer,
+    accelerator
+  )
+
+  /**
+    * The engine's runtime plan of a relation (model references must already be expanded), for tests
+    * and debugging
+    */
+  def runtimePlan(r: Relation)(using ctx: Context): wvlet.lang.engine.runtime.RuntimePlan =
+    newPlanner.runtimePlan(lowerShow(r))
+
+  /** SHOW statements become their SQL queries over information_schema (or a VALUES list) */
+  private def lowerShow(r: Relation)(using ctx: Context): Relation = r
+    .transformUp { case s: Show =>
+      benchmarkTables(s) match
+        case Some(names) =>
+          // The built-in tpch/tpcds schemas aren't in information_schema: any scale factor works
+          val rows = names.map(n => s"('${n}')").mkString(", ")
+          parseSqlText(s"select name from (values ${rows}) as t(name) order by name")
+        case None =>
+          // e.g., SHOW MODELS lists doc comments joined with ||
+          parseSqlText(
+            Binder.rewriteConcat(GenSQL.generateSQLFromRelation(s, addHeader = false).sql)
+          )
+    }
+    .asInstanceOf[Relation]
+
+  /**
+    * The table names `show tables` lists when it targets a built-in benchmark schema (`tpch.tiny`),
+    * given in its `in` clause or by the session's catalog and schema
+    */
+  private def benchmarkTables(s: Show)(using ctx: Context): Option[Seq[String]] =
+    import wvlet.lang.model.expr.{DotRef, Identifier}
+    if s.showType != ShowType.tables then
+      None
+    else
+      val opts              = ctx.global.compilerOptions
+      val (catalog, schema) =
+        s.inExpr match
+          case DotRef(q: Identifier, name, _, _) =>
+            (Some(q.leafName), Some(name.leafName))
+          case i: Identifier if i.nonEmpty =>
+            (opts.catalog, Some(i.leafName))
+          case _ =>
+            (opts.catalog, opts.schema)
+      for
+        c     <- catalog
+        sc    <- schema
+        names <- BenchmarkCatalogs.tableNames(c, sc)
+      yield names
+
+  private def copy(
+      catalog: EngineCatalog = catalog,
+      optimizer: OptimizerOptions = optimizer,
+      accelerator: Option[PlanAccelerator] = accelerator,
+      memoryPool: MemoryPool = memoryPool,
+      queryMemoryLimit: Option[Long] = queryMemoryLimit,
+      spillThreshold: Option[Long] = spillThreshold,
+      spillDirectory: Option[String] = spillDirectory,
+      s3: S3Settings = s3
+  ): WvletEngine = WvletEngine(
+    catalog,
+    baseDir,
+    optimizer,
+    accelerator,
+    memoryPool,
+    queryMemoryLimit,
+    spillThreshold,
+    spillDirectory,
+    s3
+  )
+
+  /** An engine running only the given planner optimizations, over the same catalog and folder */
+  def withOptimizer(o: OptimizerOptions): WvletEngine = copy(optimizer = o)
+
+  /** An engine over another catalog, resolving files against the same folder */
+  def withCatalog(c: EngineCatalog): WvletEngine = copy(catalog = c)
+
+  /** An engine running the plan subtrees `a` supports on it */
+  def withAccelerator(a: PlanAccelerator): WvletEngine = copy(accelerator = Some(a))
+
+  /** An engine running every plan on the CPU */
+  def noAccelerator(): WvletEngine = copy(accelerator = None)
+
+  /** An engine whose queries reserve memory from `pool` (e.g. one shared by a server's sessions) */
+  def withMemoryPool(pool: MemoryPool): WvletEngine = copy(memoryPool = pool)
+
+  /** An engine failing a query that reserves more than `bytes` */
+  def withQueryMemoryLimit(bytes: Long): WvletEngine = copy(queryMemoryLimit = Some(bytes))
+
+  /** An engine with no per-query memory limit */
+  def noQueryMemoryLimit(): WvletEngine = copy(queryMemoryLimit = None)
+
+  /** An engine whose queries spill past `bytes` (capped by the query's memory limit) */
+  def withSpillThreshold(bytes: Long): WvletEngine = copy(spillThreshold = Some(bytes))
+
+  /** An engine whose queries spill past the default threshold ([[SpillCompat]]) */
+  def noSpillThreshold(): WvletEngine = copy(spillThreshold = None)
+
+  /** An engine whose queries write spill files in a folder of their own under `dir` */
+  def withSpillDirectory(dir: String): WvletEngine = copy(spillDirectory = Some(dir))
+
+  /** An engine reading `s3://` paths with these settings */
+  def withS3Settings(s: S3Settings): WvletEngine = copy(s3 = s)
+
+  /** An engine whose queries spill under the system temp folder */
+  def noSpillDirectory(): WvletEngine = copy(spillDirectory = None)
+
+  /**
+    * The spill threshold without `withSpillThreshold`: with `spill_headroom`, half the max heap
+    * less an allowance per worker thread for untracked memory, else half the max heap
+    */
+  private def defaultSpillThreshold: Long =
+    if optimizer.isEnabled(Optimization.SpillHeadroom) then
+      SpillCompat.headroomThresholdBytes(TaskRunner.default.parallelism)
+    else
+      SpillCompat.defaultThresholdBytes
+
+  /** The memory context of a new query: counting nothing with `memory_accounting` off */
+  private[engine] def newQueryMemory(): MemoryContext =
+    if optimizer.isEnabled(Optimization.MemoryAccounting) then
+      val limit = queryMemoryLimit.getOrElse(memoryPool.queryLimitBytes)
+      memoryPool
+        .newQuery(limit)
+        .withSpill(
+          math.min(limit, spillThreshold.getOrElse(defaultSpillThreshold)),
+          spillDirectory.getOrElse(SpillCompat.defaultDirectory),
+          latin1Strings = optimizer.isEnabled(Optimization.Latin1SpillStrings)
+        )
+    else
+      MemoryContext.NoOp
+
+  /** Expand model references, plan, and run a query relation */
+  def execute(r: Relation)(using ctx: Context): EngineResult =
+    runQuery(r) { (op, memory) =>
+      // Printed only when the debug log or a monitor reads it
+      lazy val planText = op.explain()
+      debug(s"[physical plan]\n${planText}")
+      ctx.queryProgressMonitor.engineQueryStarted(planText, memory)
+      EngineResult(op.schema, memory.drain(op))
+    }
+
+  /**
+    * Run a query relation, holding only its first `keep` rows. The others are counted: up to
+    * `countUpTo` rows (at least `keep`), where the query stops, or all of them when None
+    */
+  def executeHead(r: Relation, keep: Int, countUpTo: Option[Long])(using
+      ctx: Context
+  ): EngineResult =
+    runQuery(r) { (op, memory) =>
+      lazy val planText = op.explain()
+      debug(s"[physical plan]\n${planText}")
+      ctx.queryProgressMonitor.engineQueryStarted(planText, memory)
+      val cap   = countUpTo.map(math.max(_, keep.toLong)).getOrElse(Long.MaxValue)
+      val head  = Seq.newBuilder[Batch]
+      var kept  = 0
+      var count = 0L
+      var b     = op.next()
+      while b != null do
+        memory.checkKilled()
+        QueryToken.check()
+        if kept < keep then
+          val n = math.min(keep - kept, b.size)
+          // A copy of these rows only, so that the batch's arrays can be collected
+          val c = b.gather(Array.tabulate(n)(identity), n)
+          memory.reserve(c)
+          head += c
+          kept += n
+        count += b.size
+        b =
+          if count > cap then
+            null
+          else
+            op.next()
+      EngineResult(op.schema, head.result(), Some(math.min(count, cap)), hasMoreRows = count > cap)
+    }
+
+  /**
+    * Plan `r` and pass its operators and memory context to `run`, as one query: what every caller
+    * that runs a query (execute, benchmarks) goes through, so that a failed query leaves nothing
+    * behind for later ones.
+    *
+    *   - The memory context opens before planning, which runs plan-time subqueries, and closes
+    *     after `run` returns: the caller owns the result batches from then on.
+    *   - On a failure, the query is marked failed before its operators close, so that its pool
+    *     tasks stop at their next check (a morsel part, a reservation) instead of running to the
+    *     end while closing waits for them ([[MemoryContext.abandon]]).
+    *   - An `OutOfMemoryError` becomes RESOURCE_EXHAUSTED: by then the query's operators and rows
+    *     are unreachable, so the heap is free again.
+    */
+  def runQuery[A](r: Relation)(run: (Operator, MemoryContext) => A)(using ctx: Context): A =
+    asQuery {
+      QueryToken.asQuery { token =>
+        val memory = newQueryMemory()
+        try
+          try
+            MemoryContext.withCurrent(memory) {
+              val op =
+                try
+                  physicalPlan(GenSQL.expand(r, ctx))
+                catch
+                  case e: Throwable =>
+                    token.abandon()
+                    memory.abandon()
+                    throw e
+              try
+                run(op, memory)
+              catch
+                case e: Throwable =>
+                  token.abandon()
+                  memory.abandon()
+                  throw e
+              finally
+                // Closing waits for the query's tasks, and runs after the token stopped them
+                QueryToken.closing(token)(op.close())
+            }
+          finally memory.close()
+        catch
+          case e: OutOfMemoryError =>
+            throw MemoryContext.outOfHeap(memory, e)
+          case e: ArithmeticException =>
+            throw NumberOutOfRange(e)
+        end try
+      }
+    }
+
+  /**
+    * Run `body` (planning and running one query) as one query of the engine's task pool: with
+    * `fair_task_scheduling`, its pool tasks form a [[TaskGroup]] scheduled fairly against other
+    * queries' tasks (and its coordinator tasks too, with `fair_coordinators`). A query run inside
+    * another one's `body` stays in its group
+    */
+  def asQuery[A](body: => A): A =
+    if optimizer.isEnabled(Optimization.FairTaskScheduling) then
+      TaskGroup.asQuery(fairCoordinators = optimizer.isEnabled(Optimization.FairCoordinators))(body)
+    else
+      body
+
+  // Planning reads remote text files
+  private def withPlanningMemory[A](body: => A): A =
+    val memory = newQueryMemory()
+    try MemoryContext.withCurrent(memory)(body)
+    finally memory.close()
+
+  def explain(r: Relation)(using ctx: Context): String = asQuery {
+    withPlanningMemory(physicalPlan(GenSQL.expand(r, ctx)).explain())
+  }
+
+  /**
+    * Plan a query and return each stage, for tools that show how the engine plans it: the runtime
+    * plan as bound, after the logical passes, the rules that fired, and the physical operators. The
+    * operators are not run; [[EnginePlanStages.close]] releases them.
+    */
+  def planStages(r: Relation)(using ctx: Context): EnginePlanStages = asQuery {
+    withPlanningMemory {
+      val planner = Planner(catalog, DefaultResolver(), optimizer, accelerator)
+      val op      = planner.plan(lowerShow(GenSQL.expand(r, ctx)))
+      EnginePlanStages(
+        bound = planner.rootPlans.map(_.bound),
+        optimized = planner.rootPlans.map(_.optimized),
+        firedRules = planner.firedRules,
+        physical = op
+      )
+    }
+  }
+
+end WvletEngine

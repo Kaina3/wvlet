@@ -2,38 +2,86 @@ import scala.scalanative.build.BuildTarget
 import scala.scalanative.build.GC
 import scala.scalanative.build.Mode
 import scala.scalanative.build.NativeConfig
+// sbt 2.x auto-caches task results. File / Seq[File] outputs need @transient task keys to opt out;
+// the keys live in project/Keys.scala so the annotation is respected by the sbt macro.
+import scala.language.implicitConversions
+import WvletBuildKeys.*
 
-val UNI_VERSION = "2026.1.11"
+val UNI_VERSION = "2026.4.6"
 
-val TRINO_VERSION          = "476"
+val TRINO_VERSION          = "484"
 val AWS_SDK_VERSION        = "2.20.146"
 val SCALAJS_DOM_VERSION    = "2.8.1"
-val DUCKDB_JDBC_VERSION    = "1.5.3.0"
-val SNOWFLAKE_JDBC_VERSION = "4.2.0"
+val DUCKDB_JDBC_VERSION    = "2.0.1.0"
+val SNOWFLAKE_JDBC_VERSION = "4.4.1"
+// SHA-256 of the driver jars on Maven Central, checked by `wvlet install`. Update with the
+// versions: JdbcDriverTest fails until they match
+val DUCKDB_JDBC_SHA256    = "3f55cea5cac918c8b4f0519be019f2323fffbdc482dfcd5f73f54189ba9ad5ce"
+val SNOWFLAKE_JDBC_SHA256 = "cb225d78ac10336669797dfef8588cffb7e3dae689f14120935831b1f6ba2709"
+val CAFFEINE_VERSION      = "3.3.1"
+val CUDF_VERSION          = "26.10.2"
+// A cudf jar to compile wvlet-engine-gpu against instead of the CUDF_CLASSIFIER build, e.g. one
+// without the native libraries (under 1 MB of 320; .github/scripts/cudf-classes.sh), as CI and the
+// release do. The CLI package includes the GPU plugin only when it is set
+val CUDF_JAR = sys.env.get("CUDF_JAR").filter(_.nonEmpty)
+// SHA-256 of each cudf build that `wvlet install gpu` downloads. Maven Central publishes only SHA-1
+// for them: download each jar, check its .sha1, and record its SHA-256 when bumping CUDF_VERSION
+val CUDF_SHA256 = Seq(
+  "cuda12"       -> "2e0cfd5bf57061c08f0b429e550a5d4a6e5149db25711860bd1d4027f94e3ed0",
+  "cuda12-arm64" -> "a64e8fe644a2f905eb7ffdff90ae84c9b3f7e858add029f4d9cadeaa7472b88b",
+  "cuda13"       -> "21e31de22eead0f4177924e985b784f5e3db77521aaa5c7da0f1d416786e8d89",
+  "cuda13-arm64" -> "46ed05ec75fc731cd1e02dea15de8aeb7ad2f92d6177ee91d1bbafa5b0a56a84"
+)
+
+val SNAPPY_JAVA_VERSION = "1.1.10.12"
 
 val SCALA_3 = IO.read(file("SCALA_VERSION")).trim
-// ThisBuild / resolvers ++= Resolver.sonatypeOssRepos("snapshots")
+// Uni releases are published to repo.wvlet.org first; Maven Central limits release frequency and size
+ThisBuild / resolvers += "wvlet" at "https://repo.wvlet.org/maven2/"
 
 Global / onChangedBuildSource := ReloadOnSourceChanges
 Global / scalaVersion         := SCALA_3
 
+// Versions are YYYY.(milestone).patch, so the first two components form the binary-compatible series
+ThisBuild / versionScheme := Some("pvp")
+// publishSigned stages releases into target/sona-staging; the Release workflow uploads that tree to
+// repo.wvlet.org (see design/releasing.md)
+ThisBuild / publishTo := localStaging.value
+
 val buildSettings = Seq[Setting[?]](
-  organization      := "wvlet.lang",
+  organization      := "org.wvlet.lang",
   description       := "wvlet: A flow-style query language",
   crossPaths        := true,
   publishMavenStyle := true,
+  licenses += ("Apache-2.0", uri("https://www.apache.org/licenses/LICENSE-2.0.html")),
+  homepage := Some(uri("https://wvlet.org/wvlet/")),
+  scmInfo  :=
+    Some(
+      ScmInfo(
+        browseUrl = uri("https://github.com/wvlet/wvlet"),
+        connection = "scm:git:git@github.com:wvlet/wvlet.git"
+      )
+    ),
+  developers :=
+    List(
+      Developer(
+        id = "leo",
+        name = "Taro L. Saito",
+        email = "leo@xerial.org",
+        url = uri("http://xerial.org/leo")
+      )
+    ),
   scalacOptions ++= Seq("-deprecation", "-feature"),
   // Tell the runtime that we are running tests in SBT
-  Test / testOptions += Tests.Setup(_ => sys.props("wvlet.sbt.testing") = "true"),
+  Test / testOptions += Tests.Setup(() => sys.props("wvlet.sbt.testing") = "true"),
   Test / javaOptions += "-Dwvlet.sbt.testing=true",
   Test / parallelExecution := false,
   Test / logBuffered       := false,
-  libraryDependencies ++=
-    Seq(
-      // https://users.scala-lang.org/t/scala-js-with-3-7-0-package-scala-contains-object-and-package-with-same-name-caps/10786/5
-      "org.scala-lang" %% "scala3-library" % scalaVersion.value,
-      "org.wvlet.uni" %%% "uni-test"       % UNI_VERSION % Test
-    ),
+  libraryDependencies +=
+    // scala3-library is not published for Scala Native 0.5 (no _native0.5_3 artifact); the
+    // Scala.js workaround in the linked thread only applies to JS/JVM, so keep it out of the
+    // shared cross-project deps.
+    "org.wvlet.uni" %% "uni-test" % UNI_VERSION % Test,
   testFrameworks += new TestFramework("wvlet.uni.test.Framework"),
   // Don't use pipelining as it tends to slowdown the build
   usePipelining := false
@@ -46,12 +94,25 @@ val buildSettings = Seq[Setting[?]](
 val scalajsJavaSecureRandom: ModuleID =
   "org.scala-js" % "scalajs-java-securerandom_sjs1_2.13" % "1.0.0"
 
+// uni-native ships `uni_curl_shim.c` in its resources, which is unconditionally compiled into
+// every downstream Scala Native binary and calls `curl_easy_setopt` / `curl_easy_getinfo`.
+// Scala Native's `@link("curl")` on `CurlBindings` only fires when the Extern object is
+// reachable through DCE — test binaries that don't touch the HTTP client would otherwise link
+// the shim without `-lcurl` and fail with `undefined reference to curl_easy_setopt`.
+val uniNativeCurlLinking =
+  nativeConfig ~= { c =>
+    c.withLinkingOptions(c.linkingOptions :+ "-lcurl")
+  }
+
 lazy val jvmProjects: Seq[ProjectReference] = Seq(
   api.jvm,
+  lstore.jvm,
   httpServer,
   server,
   lang.jvm,
-  runner,
+  engine.jvm,
+  connector,
+  runner.jvm,
   client.jvm,
   spec,
   cli,
@@ -61,21 +122,30 @@ lazy val jvmProjects: Seq[ProjectReference] = Seq(
 
 lazy val jsProjects: Seq[ProjectReference] = Seq(
   api.js,
+  lstore.js,
   client.js,
   lang.js,
+  engine.js,
+  runner.js,
   ui,
   uiMain,
   playground,
   sdkJs,
+  vscodeRunner,
   cliCore.js
 )
 
 lazy val nativeProjects: Seq[ProjectReference] = Seq(
   api.native,
+  lstore.native,
+  client.native,
   lang.native,
+  engine.native,
+  runner.native,
   cliCore.native,
-  wvc,
-  wvcLib
+  // Without wvcLib: it has no Scala sources, but its test task would link the whole library.
+  // native.yml builds it
+  wvc
 )
 
 val noPublish = Seq(
@@ -93,9 +163,27 @@ val noPublish = Seq(
 
 Global / excludeLintKeys += ideSkipProject
 
-lazy val projectJVM    = project.settings(noPublish).aggregate(jvmProjects: _*)
-lazy val projectJS     = project.settings(noPublish).aggregate(jsProjects: _*)
-lazy val projectNative = project.settings(noPublish).aggregate(nativeProjects: _*)
+lazy val projectJVM    = project.settings(noPublish).aggregate(jvmProjects*)
+lazy val projectJS     = project.settings(noPublish).aggregate(jsProjects*)
+lazy val projectNative = project.settings(noPublish).aggregate(nativeProjects*)
+
+// The library modules published to repo.wvlet.org on every v* tag (JVM only). The Release workflow
+// runs `projectPublish/publishSigned`, so only the modules listed here are ever published.
+lazy val publishedProjects: Seq[ProjectReference] = Seq(
+  api.jvm,
+  lstore.jvm,
+  lang.jvm,
+  engine.jvm,
+  client.jvm,
+  runner.jvm,
+  connector
+)
+
+lazy val projectPublish = project.settings(noPublish).aggregate(publishedProjects*)
+
+// Applications and examples that are distributed as packages (or not at all), never as Maven
+// artifacts. Unlike noPublish, this keeps the project importable in IDEs.
+val skipPublish = Seq(publishArtifact := false, publish / skip := true)
 
 lazy val api = crossProject(JVMPlatform, JSPlatform, NativePlatform)
   .crossType(CrossType.Pure)
@@ -106,30 +194,66 @@ lazy val api = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     name          := "wvlet-api",
     buildInfoKeys := Seq[BuildInfoKey](name, version, scalaVersion, sbtVersion),
     buildInfoOptions += BuildInfoOption.BuildTime,
-    buildInfoPackage                        := "wvlet.lang",
-    libraryDependencies += "org.wvlet.uni" %%% "uni" % UNI_VERSION
+    buildInfoPackage                       := "wvlet.lang",
+    libraryDependencies += "org.wvlet.uni" %% "uni" % UNI_VERSION
   )
   .jsSettings(libraryDependencies += scalajsJavaSecureRandom)
+  .nativeSettings(uniNativeCurlLinking)
 
-def generateWvletLib(path: File, packageName: String, className: String): String = {
-  val srcDir      = path
-  val wvFiles     = (srcDir ** "*.wv").get
-  val methodNames = Seq.newBuilder[String]
+// Code shared by the JVM and Native but not Scala.js (threads, blocking waits, java.nio.file), in
+// <project>/.jvm-native next to .jvm, .js, and .native
+lazy val jvmNativeSharedSources = Seq[Setting[?]](
+  Compile / unmanagedSourceDirectories +=
+    baseDirectory.value.getParentFile / ".jvm-native" / "src" / "main" / "scala",
+  Test / unmanagedSourceDirectories +=
+    baseDirectory.value.getParentFile / ".jvm-native" / "src" / "test" / "scala"
+)
 
-  def resourceDefs: String = wvFiles
+// L-Store: the log-oriented store under the log-structured catalog. It must not depend on
+// wvlet-lang, so it can move to uni as a package rename (plans/2026-12-01-log-structured-catalog.md)
+lazy val lstore = crossProject(JVMPlatform, JSPlatform, NativePlatform)
+  .crossType(CrossType.Pure)
+  .in(file("wvlet-lstore"))
+  .settings(buildSettings, name := "wvlet-lstore", description := "Log-oriented store")
+  // LocalLogStorageTest starts other JVMs from the test classpath
+  .jvmSettings(Test / fork := true, jvmNativeSharedSources)
+  .jsSettings(
+    libraryDependencies += scalajsJavaSecureRandom,
+    // NodeLocalLogStorage reaches Node's fs through @JSImport
+    scalaJSLinkerConfig ~= {
+      _.withModuleKind(ModuleKind.CommonJSModule)
+    }
+  )
+  .nativeSettings(uniNativeCurlLinking, jvmNativeSharedSources)
+  .dependsOn(api)
+
+/**
+  * Embed the query files under `path` (`.wv`, or the given extensions) as Scala strings in
+  * `<packageName>.<className>`, keyed by their relative paths in `allFiles`.
+  */
+def generateWvletLib(
+    path: File,
+    packageName: String,
+    className: String,
+    extensions: Seq[String] = Seq("wv")
+): String =
+  val srcDir = path
+  val files  = extensions.flatMap(ext => (srcDir ** s"*.${ext}").get())
+  val keys   = Seq.newBuilder[(String, String)]
+
+  def resourceDefs: String = files
     .map { f =>
       // Use replace instead of replaceAll to handle both Unix and Windows path separators
-      val name = f
-        .relativeTo(srcDir)
-        .get
-        .getPath
-        .stripSuffix(".wv")
-        .replace("/", "__")
-        .replace("\\", "__")
-
-      val methodName = name.replaceAll("-", "_")
-      methodNames += methodName
-      val content = IO
+      val key = f.relativeTo(srcDir).get.getPath.replace("\\", "/")
+      // .wv files keep their method names of before (no extension); others name theirs
+      val stem =
+        if key.endsWith(".wv") then
+          key.stripSuffix(".wv")
+        else
+          key.replace(".", "_")
+      val methodName = stem.replace("/", "__").replaceAll("-", "_")
+      keys += (key -> methodName)
+      val content    = IO
         .read(f)
         .replaceAll("""\$""", """\$\$""")
         .replaceAll("""\"\"\"""", """\${"\\"\\"\\""}""")
@@ -138,15 +262,12 @@ def generateWvletLib(path: File, packageName: String, className: String): String
     }
     .mkString("\n")
 
-  def allFiles: String = {
-    val allMethods = methodNames.result().sorted
+  def allFiles: String =
+    val all = keys.result().sortBy(_._1)
     s"""  def allFiles: ListMap[String, String] = ListMap(
-       |    ${allMethods
-        .map(m => s""""${m.replaceAll("__", "/")}.wv"-> _${m}""")
-        .mkString(",\n    ")}
+       |    ${all.map((k, m) => s""""${k}"-> _${m}""").mkString(",\n    ")}
        |  )
        |""".stripMargin
-  }
 
   def body =
     s"""package ${packageName}
@@ -159,7 +280,39 @@ def generateWvletLib(path: File, packageName: String, className: String): String
        |""".stripMargin
 
   body
-}
+
+end generateWvletLib
+
+/**
+  * Embed the Markdown files of the bundled AI-agent skill as Scala strings, so that `wvlet skill`
+  * prints the copy that matches the compiler on every platform (JVM, Scala.js, Native).
+  */
+def generateSkillBundle(skillDir: File, packageName: String, className: String): String =
+  val mdFiles = (skillDir ** "*.md").get().sortBy(_.relativeTo(skillDir).get.getPath)
+  val q3      = "\"\"\""
+  val entries = mdFiles.map { f =>
+    val name    = f.relativeTo(skillDir).get.getPath.replace("\\", "/")
+    val content = IO.read(f)
+    // Constant strings in a class file are limited to 64 KB
+    require(content.getBytes("UTF-8").length < 60000, s"${name} is too large to embed")
+    // Raw triple-quoted string; a literal triple quote is spliced in as a separate string
+    val literal = content
+      .split(q3, -1)
+      .map(part => s"${q3}${part}${q3}")
+      .mkString(" + \"\\\"\\\"\\\"\" + ")
+    s"""    "${name}" -> (${literal})"""
+  }
+  // Embedded content is appended after stripMargin, which would otherwise strip Markdown table rows
+  val header =
+    s"""package ${packageName}
+     |
+     |import scala.collection.immutable.ListMap
+     |
+     |// Generated from plugins/wvlet/skills/wvlet by the skillGen task. Do not edit.
+     |object ${className}:
+     |  val files: ListMap[String, String] = ListMap(
+     |""".stripMargin
+  header + entries.mkString(",\n") + s"\n  )\nend ${className}\n"
 
 lazy val lang = crossProject(JVMPlatform, JSPlatform, NativePlatform)
   .crossType(CrossType.Pure)
@@ -169,30 +322,61 @@ lazy val lang = crossProject(JVMPlatform, JSPlatform, NativePlatform)
     name := "wvlet-lang",
     // Embed the standard library in the jar
     Compile / unmanagedResourceDirectories += (ThisBuild / baseDirectory).value / "wvlet-stdlib",
+    libraryDependencies ++= Seq("org.wvlet.uni" %% "uni" % UNI_VERSION),
+    stdlibGen := {
+      val libDir     = (ThisBuild / baseDirectory).value / "wvlet-stdlib" / "module"
+      val targetFile = (Compile / sourceManaged).value / "stdlib.scala"
+      val body       = generateWvletLib(libDir, "wvlet.lang.stdlib", "StdLib")
+      state.value.log.debug(s"Generating stdlib.scala:\n${body}")
+      IO.write(targetFile, body)
+      Seq(targetFile)
+    },
+    Compile / sourceGenerators += stdlibGen.taskValue,
+    skillGen := {
+      val skillDir   = (ThisBuild / baseDirectory).value / "plugins" / "wvlet" / "skills" / "wvlet"
+      val targetFile = (Compile / sourceManaged).value / "BundledSkill.scala"
+      IO.write(targetFile, generateSkillBundle(skillDir, "wvlet.lang.skill", "BundledSkill"))
+      Seq(targetFile)
+    },
+    Compile / sourceGenerators += skillGen.taskValue,
+    // Re-run tests in watch mode (~test) when example .wv files change
+    Test / watchTriggers ++=
+      Seq(
+        (ThisBuild / baseDirectory).value.toGlob / "spec" / ** / "*.wv",
+        (ThisBuild / baseDirectory).value.toGlob / "wvlet-stdlib" / ** / "*.wv"
+      )
+  )
+  .jvmSettings(
+    // scala3-compiler is JVM-only; kept out of the shared crossProject deps so `%%` on
+    // Scala.js/Native doesn't try to resolve non-existent _sjs1_3 / _native0.5_3 artifacts.
     libraryDependencies ++=
       Seq(
-        "org.wvlet.uni" %%% "uni" % UNI_VERSION,
-        // For resolving parquet file schema
-        "org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION,
-        // Add a reference implementation of the compiler
-        "org.scala-lang" %% "scala3-compiler" % SCALA_3 % Test
+        "org.scala-lang" %% "scala3-compiler" % SCALA_3 % Test,
+        // DuckDB is optional at runtime: when the driver is on the classpath or installed by
+        // `wvlet install`, DuckDBCompat uses it for file schema inference. Tests use it as the
+        // conformance oracle
+        "org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION % Test
       ),
+    // The driver versions and checksums that `wvlet install` downloads
     Compile / sourceGenerators +=
       Def
         .task {
-          // Generate a Scala file containing all .wv files in wvlet-stdlib
-          val libDir     = (ThisBuild / baseDirectory).value / "wvlet-stdlib" / "module"
-          val targetFile = (Compile / sourceManaged).value / "stdlib.scala"
-          val body       = generateWvletLib(libDir, "wvlet.lang.stdlib", "StdLib")
-          state.value.log.debug(s"Generating stdlib.scala:\n${body}")
-          IO.write(targetFile, body)
+          val targetFile = (Compile / sourceManaged).value / "JdbcDriverVersions.scala"
+          IO.write(
+            targetFile,
+            s"""package wvlet.lang.compiler.connector
+             |
+             |/** Pinned JDBC driver versions and jar checksums, generated from build.sbt */
+             |object JdbcDriverVersions:
+             |  val duckdbVersion: String    = "${DUCKDB_JDBC_VERSION}"
+             |  val duckdbSha256: String     = "${DUCKDB_JDBC_SHA256}"
+             |  val snowflakeVersion: String = "${SNOWFLAKE_JDBC_VERSION}"
+             |  val snowflakeSha256: String  = "${SNOWFLAKE_JDBC_SHA256}"
+             |""".stripMargin
+          )
           Seq(targetFile)
         }
-        .taskValue,
-    // Watch changes of example .wv files upon testing
-    Test / watchSources ++=
-      ((ThisBuild / baseDirectory).value / "spec" ** "*.wv").get ++
-        ((ThisBuild / baseDirectory).value / "wvlet-stdlib" ** "*.wv").get
+        .taskValue
   )
   .jsSettings(
     libraryDependencies += scalajsJavaSecureRandom,
@@ -203,6 +387,7 @@ lazy val lang = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       _.withModuleKind(ModuleKind.CommonJSModule)
     }
   )
+  .nativeSettings(uniNativeCurlLinking)
   .dependsOn(api)
 
 val specRunnerSettings = Seq(
@@ -210,16 +395,18 @@ val specRunnerSettings = Seq(
   Test / fork := true,
   // When forking, the base directory should be set to the root directory
   Test / baseDirectory := (ThisBuild / baseDirectory).value,
-  // Watch changes of example .wv files upon testing
-  Test / watchSources ++=
-    ((ThisBuild / baseDirectory).value / "spec" ** "*.wv").get ++
-      ((ThisBuild / baseDirectory).value / "wvlet-lang" ** "*.wv").get
+  // Re-run tests in watch mode (~test) when example .wv files change
+  Test / watchTriggers ++=
+    Seq(
+      (ThisBuild / baseDirectory).value.toGlob / "spec" / ** / "*.wv",
+      (ThisBuild / baseDirectory).value.toGlob / "wvlet-lang" / ** / "*.wv"
+    )
 )
 
 lazy val wvc = project
   .enablePlugins(ScalaNativePlugin)
   .in(file("wvc"))
-  .settings(buildSettings, name := "wvc")
+  .settings(buildSettings, skipPublish, name := "wvc")
   .dependsOn(lang.native, cliCore.native)
 
 lazy val wvcLib = project
@@ -227,6 +414,7 @@ lazy val wvcLib = project
   .enablePlugins(ScalaNativePlugin)
   .settings(
     buildSettings,
+    skipPublish,
     name := "wvc-lib",
     nativeConfig ~= { c =>
       val baseConfig = c
@@ -234,15 +422,31 @@ lazy val wvcLib = project
         // Generates libwvlet.so, libwvlet.dylib, libwvlet.dll
         .withBaseName("wvlet")
         .withSourceLevelDebuggingConfig(_.enableAll) // enable generation of debug information
-        // Boehm GC's non-moving behavior helps avoid Segmentation Fault in DLLs
-        .withGC(GC.boehm)
+        // Scala Native's default Immix GC. Boehm was used from #925 to avoid a segfault in host
+        // processes, but Scala Native 0.5.13's Boehm glue fails to link on Windows against
+        // vcpkg's bdwgc; see design/platforms.md
+        .withGC(GC.immix)
+        // Start the runtime on the first API call (scala-native/wvlet_lib.c) instead of in the
+        // library constructor, whose stack walk crashes in Nix's x86_64 glibc 2.42 loader
+        .withCompileOptions(c.compileOptions :+ "-DSCALANATIVE_NO_DYLIB_CTOR")
       // Allow overriding target triple via environment variable for cross-compilation
-      sys.env.get("SCALANATIVE_TARGET_TRIPLE") match {
-        case Some(triple) =>
-          baseConfig.withTargetTriple(triple)
-        case None =>
-          baseConfig
-      }
+      val targetConfig =
+        sys.env.get("SCALANATIVE_TARGET_TRIPLE") match
+          case Some(triple) =>
+            baseConfig.withTargetTriple(triple)
+          case None =>
+            baseConfig
+      // Scala Native 0.5.13 still compiles javalib's zlib glue (z.c) but, unlike 0.5.12, leaves
+      // zlib out of wvc-lib's Windows link libraries. A Windows DLL must resolve every symbol at
+      // link time, so link zlib explicitly there (zlib.lib, prepared by native.yml)
+      val windowsTarget = targetConfig
+        .targetTriple
+        .map(_.contains("windows"))
+        .getOrElse(sys.props.getOrElse("os.name", "").startsWith("Windows"))
+      if windowsTarget then
+        targetConfig.withLinkingOptions(targetConfig.linkingOptions :+ "-lzlib")
+      else
+        targetConfig
     }
   )
   .dependsOn(wvc)
@@ -252,8 +456,9 @@ lazy val wvcLibStatic = project
   .enablePlugins(ScalaNativePlugin)
   .settings(
     buildSettings,
+    skipPublish,
     name   := "wvc-lib",
-    target := target.value / "static",
+    target := Def.uncached(target.value / "static"),
     nativeConfig ~= { c =>
       c.withBuildTarget(BuildTarget.libraryStatic).withBaseName("wvlet")
     }
@@ -271,13 +476,13 @@ def nativeCrossProject(
     llvmTriple: String,
     compileOptions: Seq[String] = Seq.empty,
     linkerOptions: Seq[String] = Seq.empty
-) = {
+) =
   val id = s"wvc-${name}"
   Project(id = id, file(s"wvlet-native-cli"))
     .enablePlugins(ScalaNativePlugin)
     .settings(noPublish)
     .settings(
-      target := (ThisBuild / baseDirectory).value / id / "target",
+      target := Def.uncached((ThisBuild / baseDirectory).value / id / "target"),
       nativeConfig ~= { c =>
         c.withTargetTriple(llvmTriple)
           .withCompileOptions(c.compileOptions ++ compileOptions)
@@ -286,87 +491,110 @@ def nativeCrossProject(
       }
     )
     .dependsOn(wvcLib)
-}
 
 // Cross compile for different platforms
 // Native libraries (include headers in C) will be necessary for nativeLink,
 // So we may need to use https://github.com/dockcross/dockcross to cross build native libraries
-lazy val nativeCliMacArm = nativeCrossProject(
-  "mac-arm64",
-  "arm64-apple-darwin",
-  // Need to use LLD linker as the default linker never understands cross-build target
-  linkerOptions = Seq("-fuse-ld=ld64.lld")
-)
-
-// Note: macOS Intel (x86_64-apple-darwin) target removed - Apple no longer sells Intel Macs
-
-lazy val nativeCliLinuxIntel = nativeCrossProject(
-  "linux-x64",
-  "x86_64-unknown-linux-gnu",
-  linkerOptions = Seq("-fuse-ld=ld.lld")
-)
-
-val commonClangOptions = Seq(
-  "--sysroot=/usr/xcc/aarch64-unknown-linux-gnu/aarch64-unknown-linux-gnu/sysroot"
-)
-
-lazy val nativeCliLinuxArm = nativeCrossProject(
-  "linux-arm64",
-  "aarch64-unknown-linux-gnu",
-  compileOptions = commonClangOptions ++ Seq("-I/usr/xcc/aarch64-unknown-linux-gnu/include/"),
-  linkerOptions =
-    commonClangOptions ++
-      Seq(
-        "-fuse-ld=/usr/xcc/aarch64-unknown-linux-gnu/bin/aarch64-unknown-linux-gnu-ld",
-        "-L/usr/xcc/aarch64-unknown-linux-gnu/lib",
-        "-L/usr/xcc/aarch64-unknown-linux-gnu/aarch64-unknown-linux-gnu/sysroot",
-        "-L/usr/lib/aarch64-linux-gnu"
-      )
-)
-
-lazy val nativeCliWindowsArm   = nativeCrossProject("windows-arm64", "arm64-w64-windows-gnu")
-lazy val nativeCliWindowsIntel = nativeCrossProject("windows-x64", "x86_64-w64-windows-gnu")
+// DEBUG: temporarily commented out for sbt 2 migration
+// lazy val nativeCliMacArm = nativeCrossProject(...)
+// lazy val nativeCliLinuxIntel = ...
+// lazy val nativeCliLinuxArm = ...
+// lazy val nativeCliWindowsArm = ...
+// lazy val nativeCliWindowsIntel = ...
 
 val packQuick = taskKey[Unit]("Run pack task quickly for faster development")
 
+// Lets the sbt-pack launchers run the Java runtime that the per-platform CLI packages bundle in
+// runtime/ (.github/scripts/add-jlink-runtime.sh). It goes right before the launcher checks
+// JAVACMD, after sbt-pack's macOS branch has set JAVACMD to the first java on PATH, so it wins
+// over JAVA_HOME and PATH without changing the PATH that child processes see.
+// See design/releasing.md
+val bundledRuntimeLauncherSnippet =
+  """# Prefer the Java runtime bundled in the per-platform packages (runtime/)
+    |if [ -x "$PROG_HOME/runtime/bin/java" ] ; then
+    |  JAVA_HOME="$PROG_HOME/runtime"
+    |  JAVACMD="$JAVA_HOME/bin/java"
+    |  export JAVA_HOME
+    |fi
+    |
+    |""".stripMargin
+
+def useBundledRuntime(packDir: File, launchers: Iterable[String]): Unit = launchers.foreach {
+  name =>
+    val script = packDir / "bin" / name
+    val text   = IO.read(script)
+    val marker = "\nif [ ! -x \"$JAVACMD\" ] ; then\n"
+    if !text.contains(bundledRuntimeLauncherSnippet) then
+      require(text.contains(marker), s"sbt-pack launcher layout changed: ${script}")
+      IO.write(script, text.replace(marker, s"\n${bundledRuntimeLauncherSnippet}${marker.drop(1)}"))
+}
+
+// The JVM CLI (wvlet-cli-<version>.tar.gz): runs on the wvlet engine, Trino, and the other built-in
+// connectors. The DuckDB and Snowflake drivers are opt-in and used only by tests here, e.g.,
+// DuckDB as the conformance oracle. See design/connectors.md
 lazy val cli = project
   .in(file("wvlet-cli"))
   .enablePlugins(PackPlugin)
   .settings(
     buildSettings,
+    skipPublish,
     name := "wvlet-cli",
+    libraryDependencies ++=
+      Seq(
+        "org.duckdb"    % "duckdb_jdbc"    % DUCKDB_JDBC_VERSION    % Test,
+        "net.snowflake" % "snowflake-jdbc" % SNOWFLAKE_JDBC_VERSION % Test
+      ),
     // Need to fork a JVM to avoid DuckDB crash while running runner/cli test simultaneously
     Test / fork          := true,
     Test / baseDirectory := (ThisBuild / baseDirectory).value,
-    packQuick            :=
-      // Run the default pack task
-      (Runtime / pack).value,
-    pack :=
-      Def
-        .sequential(
-          Def.task[Unit] {
-            // Install pnpm dependencies
-            scala
-              .sys
-              .process
-              .Process(List("pnpm", "install", "--silent"), (ThisBuild / baseDirectory).value)
-              .!
-            // Trigger compilation from Scala.js to JS
-            val assetFiles = (uiMain / Compile / fullLinkJS).value
-            // Packaging the web assets using Vite.js
-            scala
-              .sys
-              .process
-              .Process(
-                List("pnpm", "run", "--silent", "build-ui"),
-                (ThisBuild / baseDirectory).value
-              )
-              .!
-          },
-          // Run the default pack task
-          (Runtime / pack).toTask
-        )
-        .value,
+    // Build the web UI assets (pnpm + Vite) before packing. In sbt 2, sbt-pack 1.0.0's
+    // `pack` no longer lives in the `Runtime` scope, so we can't wrap it via
+    // `(Runtime / pack).toTask`. Instead, run the asset build as a `pack`-time dependency
+    // through a dedicated task key.
+    packUiAssets := {
+      // Install pnpm dependencies
+      scala
+        .sys
+        .process
+        .Process(List("pnpm", "install", "--silent"), (ThisBuild / baseDirectory).value)
+        .!
+      // Trigger compilation from Scala.js to JS
+      val _ = (uiMain / Compile / fullLinkJS).value
+      // Package the web assets using Vite.js
+      scala
+        .sys
+        .process
+        .Process(List("pnpm", "run", "--silent", "build-ui"), (ThisBuild / baseDirectory).value)
+        .!
+    },
+    // Non-UI pack for faster development iteration
+    // The GPU accelerator plugin (plugins/gpu, outside lib/): `wvlet install gpu` adds the cudf jar.
+    // Compiling it needs cudf's classes, so the package has it only when CUDF_JAR names a cudf jar
+    // (.github/scripts/cudf-classes.sh makes one without the native libraries)
+    packGpuPlugin :=
+      Def.uncached(
+        Def
+          .taskDyn {
+            if CUDF_JAR.isEmpty then
+              Def.task(Seq.empty[File])
+            else
+              Def.task {
+                val jar = (LocalProject("engineGpu") / Compile / packageBin).value
+                Seq(fileConverter.value.toPath(jar).toFile)
+              }
+          }
+          .value
+      ),
+    packQuick := Def.uncached(pack.value),
+    pack      :=
+      Def.uncached {
+        val dir     = pack.dependsOn(packUiAssets).value
+        val plugins = dir / "plugins" / "gpu"
+        IO.delete(plugins)
+        packGpuPlugin.value.foreach(f => IO.copyFile(f, plugins / "wvlet-engine-gpu.jar"))
+        useBundledRuntime(dir, packMain.value.keys)
+        dir
+      },
     packMain :=
       Map(
         // Wvlet REPL launcher
@@ -381,9 +609,9 @@ lazy val cli = project
       )
       Map("wv" -> Map(25 -> jvmOpts), "wvlet" -> Map(25 -> jvmOpts))
     },
-    packResourceDir ++= Map(file("wvlet-ui-main/dist") -> "web")
+    packResourceDir ++= Map((ThisBuild / baseDirectory).value / "wvlet-ui-main/dist" -> "web")
   )
-  .dependsOn(server)
+  .dependsOn(server, cliCore.jvm)
 
 /**
   * Shared test helpers that wrap uni-test (e.g., AirSpec-DI-style `initDesign` + per-test
@@ -400,36 +628,191 @@ lazy val testUtil = project
       Seq("org.wvlet.uni" %% "uni" % UNI_VERSION, "org.wvlet.uni" %% "uni-test" % UNI_VERSION)
   )
 
-lazy val runner = project
+// In-process, cross-platform columnar query engine that executes Wvlet logical plans directly,
+// reading Parquet / Iceberg through uni's pure-Scala readers (no JDBC, parquet-java, or Hadoop)
+lazy val engine = crossProject(JVMPlatform, JSPlatform, NativePlatform)
+  .crossType(CrossType.Pure)
+  .in(file("wvlet-engine"))
+  .settings(
+    buildSettings,
+    name        := "wvlet-engine",
+    description := "Columnar query engine for Wvlet plans",
+    // A pass over the engine's closed plan enums must handle every case
+    scalacOptions += "-Wconf:id=E029:e"
+  )
+  .jvmSettings(
+    jvmNativeSharedSources,
+    specRunnerSettings,
+    // WVLET_ENGINE_TEST_HEAP sets the test JVM's -Xmx (e.g. 32g for SF100 benchmarks); without
+    // it, the JVM default (a quarter of RAM) applies. Uncached: sbt's task cache doesn't see
+    // environment variables
+    Test / javaOptions ++=
+      Def.uncached(
+        sys.env.get("WVLET_ENGINE_TEST_HEAP").filter(_.nonEmpty).map(h => s"-Xmx${h}").toSeq
+      ),
+    libraryDependencies ++=
+      Seq(
+        // uni decodes Snappy pages with snappy-java's native library when it is on the classpath
+        // (JVM only; -Dwvlet.uni.snappy.useSnappyJava=false keeps uni's own decoder). The runner,
+        // server, and CLI packs get it through this module. It is the engine's only native library:
+        // other codecs, and JS and Native, use uni's Scala decoders
+        "org.xerial.snappy" % "snappy-java" % SNAPPY_JAVA_VERSION,
+        // DuckDB is the conformance oracle of the engine tests
+        "org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION % Test
+      )
+  )
+  .jsSettings(
+    libraryDependencies += scalajsJavaSecureRandom,
+    scalaJSLinkerConfig ~= {
+      _.withModuleKind(ModuleKind.CommonJSModule)
+    }
+  )
+  .nativeSettings(uniNativeCurlLinking, jvmNativeSharedSources)
+  .dependsOn(lang, lstore)
+
+// GPU executor for the in-process engine: runs the plan subtrees it supports on an NVIDIA GPU
+// through cudf-java. JVM only. The CLI package ships its jar as a plugin (plugins/gpu, see
+// packGpuPlugin) without cudf, which `wvlet install gpu` downloads. cudf ships its native
+// libraries per CUDA version and CPU: set CUDF_CLASSIFIER (default cuda13-arm64, e.g. for a DGX
+// Spark; cuda12 for x86_64 with CUDA 12), or CUDF_JAR (see its definition)
+
+lazy val engineGpu = project
+  .in(file("wvlet-engine-gpu"))
+  .settings(
+    buildSettings,
+    skipPublish,
+    name        := "wvlet-engine-gpu",
+    description := "Example GPU executor for the wvlet engine (cudf)",
+    libraryDependencies ++= Seq("org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION % Test) ++ (
+      if CUDF_JAR.isEmpty then
+        Seq(
+          ("ai.rapids" % "cudf" % CUDF_VERSION).classifier(
+            sys.env.getOrElse("CUDF_CLASSIFIER", "cuda13-arm64")
+          )
+        )
+      else
+        Seq("org.slf4j" % "slf4j-api" % "1.7.30") // As cudf depends on
+    ),
+    Compile / unmanagedJars ++=
+      Def.uncached {
+        val converter = fileConverter.value
+        CUDF_JAR.toSeq.map(f => Attributed.blank(converter.toVirtualFile(file(f).toPath)))
+      },
+    specRunnerSettings,
+    // The heap shares a DGX Spark's memory with the GPU pool: raise WVLET_GPU_TEST_HEAP for SF100.
+    // Uncached: sbt's task cache doesn't see environment variables
+    Test / javaOptions ++=
+      Def.uncached(
+        Seq(
+          "--enable-native-access=ALL-UNNAMED",
+          s"-Xmx${sys.env.getOrElse("WVLET_GPU_TEST_HEAP", "16g")}"
+        )
+      )
+  )
+  .dependsOn(engine.jvm % "compile->compile;test->test")
+
+// Capability-based Connector traits, the ServiceLoader-based factory registry, and the built-in
+// connectors (Trino over REST, Slack, DuckDB, Snowflake). The DuckDB and Snowflake JDBC drivers are
+// Provided: their connectors register only when users add the driver jar. See
+// design/connectors.md
+lazy val connector = project
+  .in(file("wvlet-connector"))
+  .settings(
+    buildSettings,
+    name        := "wvlet-connector",
+    description := "Connector interface and built-in engine connectors for wvlet",
+    libraryDependencies ++=
+      Seq(
+        // ConnectorCatalog's table-schema cache
+        "com.github.ben-manes.caffeine" % "caffeine"       % CAFFEINE_VERSION,
+        "org.duckdb"                    % "duckdb_jdbc"    % DUCKDB_JDBC_VERSION    % Provided,
+        "net.snowflake"                 % "snowflake-jdbc" % SNOWFLAKE_JDBC_VERSION % Provided
+      )
+  )
+  .dependsOn(lang.jvm)
+
+// Cross-platform query runner. Shared sources (wvlet-runner/src) hold the engine-agnostic
+// runtime built on SqlConnector — usable from JVM, Node.js, and Native CLIs. The JVM-only
+// runtime (QueryExecutor, flows, scheduler, run stores, JDBC connectors via wvlet-connector,
+// SQLite and PostgreSQL) lives in wvlet-runner/.jvm/src.
+lazy val runner = crossProject(JVMPlatform, JSPlatform, NativePlatform)
+  .crossType(CrossType.Pure)
   .in(file("wvlet-runner"))
   .settings(
     buildSettings,
-    specRunnerSettings,
     name        := "wvlet-runner",
-    description := "wvlet query executor using trino, duckdb, etc.",
-    Test / javaOptions ++= Seq("--enable-native-access=ALL-UNNAMED"),
+    description := "wvlet query executor using trino, duckdb, etc."
+  )
+  .jsSettings(
+    libraryDependencies += scalajsJavaSecureRandom,
+    // Node.js target, same as wvlet-lang.js — uni.io needs a real ModuleKind for @JSImport.
+    scalaJSLinkerConfig ~= {
+      _.withModuleKind(ModuleKind.CommonJSModule)
+    }
+  )
+  .nativeSettings(uniNativeCurlLinking)
+  .jvmSettings(
+    specRunnerSettings,
+    // The cudf version and jar checksums that `wvlet install gpu` downloads
+    Compile / sourceGenerators +=
+      Def
+        .task {
+          val targetFile = (Compile / sourceManaged).value / "CudfVersions.scala"
+          val entries    = CUDF_SHA256.map((c, h) => s"""    "${c}" -> "${h}"""").mkString(",\n")
+          IO.write(
+            targetFile,
+            s"""package wvlet.lang.runner.engine
+             |
+             |/** The cudf version and the SHA-256 of each of its builds, generated from build.sbt */
+             |object CudfVersions:
+             |  val version: String = "${CUDF_VERSION}"
+             |  val sha256: Map[String, String] = Map(
+             |${entries}
+             |  )
+             |""".stripMargin
+          )
+          Seq(targetFile)
+        }
+        .taskValue,
+    Test / javaOptions ++=
+      Seq(
+        "--enable-native-access=ALL-UNNAMED",
+        // TestingTrinoServer (Trino 477+) uses the Vector API for block encoding
+        "--add-modules=jdk.incubator.vector"
+      ),
     libraryDependencies ++=
       Seq(
-        "org.jline"                     % "jline"        % "4.1.3",
-        "com.github.ben-manes.caffeine" % "caffeine"     % "3.2.4",
-        "org.apache.arrow"              % "arrow-vector" % "19.0.0",
-        "org.duckdb"                    % "duckdb_jdbc"  % DUCKDB_JDBC_VERSION,
+        // SQLite-backed flow run store (cross-process cancellation and concurrency claims)
+        "org.xerial" % "sqlite-jdbc" % "3.54.1.0",
+        // Optional connector drivers: DuckDB is the conformance oracle of the tests
+        "org.duckdb"    % "duckdb_jdbc"    % DUCKDB_JDBC_VERSION    % Test,
+        "net.snowflake" % "snowflake-jdbc" % SNOWFLAKE_JDBC_VERSION % Test,
+        // Postgres-backed flow run store (shared across machines: concurrency claims,
+        // scheduler catch-up, and the web UI observe runs from any process)
+        "org.postgresql" % "postgresql" % "42.7.15",
+        // In-process real PostgreSQL for run-store tests (no Docker needed), mirroring the
+        // TestingTrinoServer pattern below. Binaries are resolved as jar dependencies per
+        // platform, so tests run offline after the first sbt update
+        "io.zonky.test"          % "embedded-postgres"                         % "2.2.3"  % Test,
+        "io.zonky.test.postgres" % "embedded-postgres-binaries-darwin-arm64v8" % "19.0.0" % Test,
+        "io.zonky.test.postgres" % "embedded-postgres-binaries-linux-amd64"    % "19.0.0" % Test,
         // trino-jdbc removed in PR-D: TrinoConnector now talks the Trino REST protocol via uni's
         // HttpSyncClient (see wvlet-lang's TrinoSqlConnector). trino-testing stays in test scope
         // for the in-process TestingTrinoServer — that artifact doesn't pull in trino-jdbc.
-        "net.snowflake" % "snowflake-jdbc" % SNOWFLAKE_JDBC_VERSION,
         // exclude() and jar() are necessary to avoid https://github.com/sbt/sbt/issues/7407
         // tpc-h connector neesd to download GB's of jar, so excluding it
-        "io.trino" % "trino-testing" % TRINO_VERSION % Test exclude ("io.trino", "trino-tpch"),
-        // Trino uses trino-plugin packaging name in pom.xml, so we need to specify jar() package explicitly
-        "io.trino" % "trino-delta-lake" % TRINO_VERSION % Test exclude
-          ("io.trino", "trino-tpch") exclude
-          ("io.trino", "trino-hive") jar
-          (),
-        // hive and hdfs are necessary for accessing delta lake tables
-        "io.trino" % "trino-hive" % TRINO_VERSION % Test exclude ("io.trino", "trino-tpch") jar (),
-        "io.trino" % "trino-hdfs" % TRINO_VERSION % Test jar (),
-        "io.trino" % "trino-memory" % TRINO_VERSION % Test exclude ("io.trino", "trino-tpch") jar ()
+        ("io.trino" % "trino-testing" % TRINO_VERSION % Test)
+          .exclude("io.trino" % "trino-tpch")
+          .exclude("io.trino" % "trino-exchange-filesystem"),
+        ("io.trino" % "trino-exchange-filesystem" % TRINO_VERSION % Test).jar(),
+        ("io.trino" % "trino-memory"              % TRINO_VERSION % Test)
+          .exclude("io.trino" % "trino-tpch")
+          .jar(),
+        // Reads L-Store Iceberg exports in LogIcebergExportTrinoTest
+        ("io.trino" % "trino-iceberg" % TRINO_VERSION % Test)
+          .exclude("io.trino" % "trino-hive")
+          .jar(),
+        ("io.trino" % "trino-hive" % TRINO_VERSION % Test).jar()
         //        // Add Spark as a reference impl (Scala 2)
         //        "org.apache.spark" %% "spark-sql" % "3.5.1" % Test excludeAll (
         //          // exclude sbt-parser-combinators as it conflicts with Scala 3
@@ -437,19 +820,46 @@ lazy val runner = project
         //        ) cross (CrossVersion.for3Use2_13)
       )
   )
-  .dependsOn(lang.jvm, testUtil % Test)
+  // `client` provides the RPC client for the remote wvlet-server backend (WvletServerClient)
+  .dependsOn(lang, engine, client)
+  // The DuckDB and Snowflake connectors are optional at runtime; tests use DuckDB as the
+  // conformance oracle
+  .jvmConfigure(_.dependsOn(connector, testUtil % Test))
 
 lazy val spec = project
   .in(file("wvlet-spec"))
-  .settings(buildSettings, specRunnerSettings, noPublish, name := "wvlet-spec")
-  .dependsOn(runner, testUtil % Test)
+  .settings(
+    buildSettings,
+    specRunnerSettings,
+    noPublish,
+    name                               := "wvlet-spec",
+    libraryDependencies += "org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION % Test
+  )
+  .dependsOn(runner.jvm, testUtil % Test)
 
+// The Scala.js linker owns its output directory and deletes unknown files on every link,
+// so the hand-written type declarations of the TypeScript SDK are kept in types/ and
+// copied back into lib/ after each link. The .link-mode marker records whether the
+// current bundle is the fast (dev) or full (optimized) output, so the npm packaging
+// guard can refuse to publish a dev bundle (#1894)
+def copySdkTypeDeclarations(baseDir: File, linkMode: String): Unit =
+  val sdkDir = baseDir / "sdks" / "typescript"
+  IO.copyFile(sdkDir / "types" / "main.d.ts", sdkDir / "lib" / "main.d.ts")
+  IO.copyFile(sdkDir / "types" / "README.md", sdkDir / "lib" / "README.md")
+  IO.write(sdkDir / "lib" / ".link-mode", linkMode)
+
+// Scala.js facade of the compiler for the TypeScript SDK. Lives inside sdks/typescript so the
+// whole SDK — Scala.js facade, hand-written .d.ts, TypeScript wrapper, tests, and npm packaging —
+// is a single directory tree; the linked bundle lands in sdks/typescript/lib next to it.
 lazy val sdkJs = project
-  .in(file("wvlet-sdk-js"))
+  .in(file("sdks/typescript/scalajs"))
   .enablePlugins(ScalaJSPlugin)
   .settings(
     buildSettings,
-    name := "wvlet-sdk-js",
+    noPublish,
+    // noPublish disables IDE import; re-enable it so WvletJS.scala stays editable in IDEs
+    ideSkipProject := false,
+    name           := "wvlet-sdk-js",
     // Configure Scala.js output as ES module
     scalaJSLinkerConfig ~= {
       _.withModuleKind(ModuleKind.ESModule)
@@ -458,18 +868,55 @@ lazy val sdkJs = project
     Compile / fastLinkJS / scalaJSLinkerOutputDirectory :=
       (ThisBuild / baseDirectory).value / "sdks" / "typescript" / "lib",
     Compile / fullLinkJS / scalaJSLinkerOutputDirectory :=
-      (ThisBuild / baseDirectory).value / "sdks" / "typescript" / "lib"
+      (ThisBuild / baseDirectory).value / "sdks" / "typescript" / "lib",
+    Compile / fastLinkJS :=
+      Def.uncached {
+        val report = (Compile / fastLinkJS).value
+        copySdkTypeDeclarations((ThisBuild / baseDirectory).value, linkMode = "fast")
+        report
+      },
+    Compile / fullLinkJS :=
+      Def.uncached {
+        val report = (Compile / fullLinkJS).value
+        copySdkTypeDeclarations((ThisBuild / baseDirectory).value, linkMode = "full")
+        report
+      }
   )
   .dependsOn(lang.js)
 
-// Cross-platform wvlet CLI surface. Same `version` / `compile` / `to_wvlet` commands across
-// JVM, Node.js, and Scala Native. Compile-only — does not pull in wvlet-runner / wvlet-server,
-// so JS and Native bundles stay slim. The full-featured `wvlet` JVM command (run / ui / REPL)
+// The VS Code extension's query runner: the in-process engine in a worker, linked apart from sdkJs
+// so that the language server doesn't load the engine
+lazy val vscodeRunner = project
+  .in(file("vscode-wvlet/scalajs"))
+  .enablePlugins(ScalaJSPlugin)
+  .settings(
+    buildSettings,
+    noPublish,
+    ideSkipProject := false,
+    name           := "wvlet-vscode-runner",
+    libraryDependencies += scalajsJavaSecureRandom,
+    scalaJSLinkerConfig ~= {
+      _.withModuleKind(ModuleKind.ESModule)
+    },
+    Compile / fastLinkJS / scalaJSLinkerOutputDirectory :=
+      (ThisBuild / baseDirectory).value / "vscode-wvlet" / "lib",
+    Compile / fullLinkJS / scalaJSLinkerOutputDirectory :=
+      (ThisBuild / baseDirectory).value / "vscode-wvlet" / "lib"
+  )
+  .dependsOn(runner.js)
+
+// Cross-platform wvlet CLI surface. Same `version` / `compile` / `to_wvlet` / `run` commands
+// across JVM, Node.js, and Scala Native. Depends on wvlet-runner's SHARED sources only
+// (SqlConnector-based execution) — the JVM-only runtime (wvlet-server, flows, JDBC connectors)
+// stays out of the JS/Native bundles. The full-featured `wvlet` JVM command (run / ui / REPL)
 // is still produced by wvlet-cli, which can layer on top of this.
 lazy val cliCore = crossProject(JVMPlatform, JSPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("wvlet-cli-core"))
   .settings(buildSettings, noPublish, name := "wvlet-cli-core")
+  // REPL hooks shared by the JVM and Native, which both have threads
+  .jvmSettings(jvmNativeSharedSources)
+  .nativeSettings(jvmNativeSharedSources)
   .jsSettings(
     libraryDependencies += scalajsJavaSecureRandom,
     scalaJSUseMainModuleInitializer := true,
@@ -487,49 +934,51 @@ lazy val cliCore = crossProject(JVMPlatform, JSPlatform, NativePlatform)
       (ThisBuild / baseDirectory).value / "sdks" / "cli-node" / "lib"
   )
   .nativeSettings(
-    // The C wrapper in `lang.native`'s `src/main/resources/scala-native/` is unconditionally
-    // compiled and linked into every downstream Native binary, so its `duckdb_*` references
-    // need `-lduckdb` available at the final link step. Scala Native's `@link("duckdb")`
-    // annotation on `DuckDBApi` only triggers when that extern object is reachable, and
-    // cli-core tests / binaries typically don't reach the DuckDB code path. Add the flag
-    // explicitly here. (Local macOS linker tolerates the missing flag because the dylib is
-    // already on the search path; GNU ld on Linux is strict.)
-    nativeConfig ~= { c =>
-      c.withLinkingOptions(c.linkingOptions :+ "-lduckdb")
-    }
+    // uni-native's resources (`uni_curl_shim.c`) are unconditionally compiled and linked into
+    // every downstream Native binary, so their `curl_easy_*` references need `-lcurl` at the final
+    // link step even when the `@link("curl")` extern object is unreachable. (libduckdb is not
+    // linked: wvlet-lang loads it at runtime, see `wvlet_duckdb_loader.c`.)
+    uniNativeCurlLinking
   )
-  .dependsOn(lang)
+  .dependsOn(lang, runner)
 
 // JVM-only host for HTTP server bits that wvlet maintains. Hosts the few pieces uni doesn't
-// ship (e.g. StaticContent) and re-exports uni-netty as a transitive runtime for downstream
-// modules.
+// ship (e.g. StaticContent).
 lazy val httpServer = project
   .in(file("wvlet-http-server"))
   .settings(
     buildSettings,
-    name := "wvlet-http-server",
-    libraryDependencies ++=
-      Seq("org.wvlet.uni" %% "uni" % UNI_VERSION, "org.wvlet.uni" %% "uni-netty" % UNI_VERSION)
+    skipPublish,
+    name                                   := "wvlet-http-server",
+    libraryDependencies += "org.wvlet.uni" %% "uni" % UNI_VERSION
   )
 
 lazy val server = project
   .in(file("wvlet-server"))
   .settings(
     buildSettings,
+    skipPublish,
     name := "wvlet-server",
     // Route SLF4J calls (e.g. from JDBC drivers) into java.util.logging so they share the
     // same handler as wvlet.uni.log.
-    libraryDependencies += "org.slf4j" % "slf4j-jdk14" % "2.0.18",
-    reStart / baseDirectory           := (ThisBuild / baseDirectory).value
+    libraryDependencies ++=
+      Seq(
+        "org.slf4j"  % "slf4j-jdk14" % "2.0.20",
+        "org.duckdb" % "duckdb_jdbc" % DUCKDB_JDBC_VERSION % Test
+      ),
+    uniRestart / baseDirectory := (ThisBuild / baseDirectory).value
   )
-  .dependsOn(api.jvm, client.jvm, runner, httpServer, testUtil % Test)
+  .dependsOn(api.jvm, client.jvm, runner.jvm, httpServer, testUtil % Test)
 
-// Hand-written uni-RPC clients live in wvlet-client/{shared,jvm,js}/src/main/scala. The
-// FrontendRPC shim aggregates the per-service clients so consumers see a single surface.
-lazy val client = crossProject(JVMPlatform, JSPlatform)
+// Hand-written uni-RPC clients live in wvlet-client/src/main/scala. The FrontendRPC shim
+// aggregates the per-service clients so consumers see a single surface. Cross-builds for all
+// three platforms so the runner's remote wvlet-server backend works from wvc and the Node CLI.
+lazy val client = crossProject(JVMPlatform, JSPlatform, NativePlatform)
+  .crossType(CrossType.Pure)
   .in(file("wvlet-client"))
-  .settings(buildSettings)
+  .settings(buildSettings, name := "wvlet-client")
   .jsSettings(libraryDependencies += scalajsJavaSecureRandom)
+  .nativeSettings(uniNativeCurlLinking)
   .dependsOn(api)
 
 import org.scalajs.linker.interface.OutputPatterns
@@ -542,68 +991,92 @@ lazy val ui = project
   .in(file("wvlet-ui"))
   .settings(
     buildSettings,
-    name         := "wvlet-ui",
-    description  := "UI components that can be testable with Node.js",
-    Test / jsEnv := new org.scalajs.jsenv.jsdomnodejs.JSDOMNodeJSEnv(),
+    skipPublish,
+    rxHtmlSettings,
+    name        := "wvlet-ui",
+    description := "The server web UI's pages and shared UI components, tested in Chromium",
+    // Run UI tests in headless Chromium via Playwright — gives real DOM APIs plus ES-module
+    // support, unlike jsdom. Def.uncached wraps the JSEnv because it isn't JSON-serializable
+    // and sbt 2 caches setting values by default.
+    Test / jsEnv :=
+      Def.uncached(
+        new wvlet.uni.jsenv.playwright.PlaywrightJSEnv(browserName = "chromium", headless = true)
+      ),
     libraryDependencies ++=
       Seq(
-        "org.wvlet.uni" %%% "uni"         % UNI_VERSION,
-        "org.scala-js"  %%% "scalajs-dom" % SCALAJS_DOM_VERSION
+        "org.wvlet.uni" %% "uni"         % UNI_VERSION,
+        "org.scala-js"  %% "scalajs-dom" % SCALAJS_DOM_VERSION
       )
   )
   .dependsOn(api.js, client.js)
 
+// The web UI app `wvlet server` serves from web/ (see the cli pack settings)
 lazy val uiMain = project
-  .enablePlugins(ScalaJSPlugin)
+  // UniPlugin copies uni-ui.css out of the uni jar to uniUiCssFile after every compile
+  .enablePlugins(ScalaJSPlugin, UniPlugin)
   .in(file("wvlet-ui-main"))
   .settings(
     buildSettings,
+    skipPublish,
     uiSettings,
     name        := "wvlet-ui-main",
-    description := "UI main code for wvlet ui command"
+    description := "The web UI app of wvlet server"
   )
-  .dependsOn(ui, lang.js)
+  .dependsOn(ui)
 
 lazy val playground = project
-  .enablePlugins(ScalaJSPlugin)
+  // UniPlugin copies uni-ui.css out of the uni jar to uniUiCssFile after every compile
+  .enablePlugins(ScalaJSPlugin, UniPlugin)
   .in(file("wvlet-ui-playground"))
   .settings(
     buildSettings,
+    skipPublish,
     uiSettings,
-    name        := "wvlet-ui-playground",
-    description := "Online playground for wvlet",
-    Compile / sourceGenerators +=
-      Def
-        .task {
-          // Generate a Scala file containing all .wv files in wvlet-stdlib
-          val libDir     = baseDirectory.value / "src/main/wvlet/Examples"
-          val targetFile = (Compile / sourceManaged).value /
-            "wvlet/lang/ui/playground/SampleQuery.scala"
-          val body = generateWvletLib(libDir, "wvlet.lang.ui.playground", "SampleQuery")
-          state.value.log.debug(s"Generating stdlib.scala:\n${body}")
-          IO.write(targetFile, body)
-          Seq(targetFile)
-        }
-        .taskValue
+    name           := "wvlet-ui-playground",
+    description    := "Online playground for wvlet",
+    sampleQueryGen := {
+      val libDir     = baseDirectory.value / "src/main/wvlet/Examples"
+      val targetFile = (Compile / sourceManaged).value /
+        "wvlet/lang/ui/playground/SampleQuery.scala"
+      val body = generateWvletLib(
+        libDir,
+        "wvlet.lang.ui.playground",
+        "SampleQuery",
+        Seq("wv", "sql")
+      )
+      state.value.log.debug(s"Generating SampleQuery.scala:\n${body}")
+      IO.write(targetFile, body)
+      Seq(targetFile)
+    },
+    Compile / sourceGenerators += sampleQueryGen.taskValue
   )
-  .dependsOn(uiMain, lang.js)
+  // Queries run on the in-process columnar engine, in the browser
+  .dependsOn(ui, lang.js, engine.js, runner.js)
 
-def uiSettings: Seq[Setting[?]] = Seq(
-  Test / jsEnv                    := new org.scalajs.jsenv.nodejs.NodeJSEnv(),
-  scalaJSUseMainModuleInitializer := true,
-  scalaJSLinkerConfig ~= {
-    linkerConfig(_)
-  }
-)
+// uni's rx-html embeds plain strings and DOM nodes as element children through `given
+// Conversion`s (wvlet.uni.dom.all.stringToDomNode etc.), which Scala 3 gates behind the
+// implicitConversions language feature. Enable it for the UI modules here rather than importing
+// scala.language.implicitConversions in every component file.
+val rxHtmlSettings: Seq[Setting[?]] = Seq(scalacOptions += "-language:implicitConversions")
 
-def linkerConfig(config: StandardConfig): StandardConfig = {
-  config
-    // Check IR works properly since Scala.js 1.21.0 https://github.com/scala-js/scala-js/pull/4867
-    .withCheckIR(true)
-    .withSourceMap(true)
-    .withModuleKind(ModuleKind.ESModule)
-    .withModuleSplitStyle(ModuleSplitStyle.SmallModulesFor(List("wvlet.lang.ui")))
-}
+def uiSettings: Seq[Setting[?]] =
+  rxHtmlSettings ++
+    Seq(
+      Test / jsEnv                    := Def.uncached(new org.scalajs.jsenv.nodejs.NodeJSEnv()),
+      scalaJSUseMainModuleInitializer := true,
+      // main.js of the Vite apps imports this path
+      uniUiCssFile := baseDirectory.value / "target" / "uni-ui.css",
+      scalaJSLinkerConfig ~= {
+        linkerConfig(_)
+      }
+    )
+
+def linkerConfig(config: StandardConfig): StandardConfig = config
+  // Check IR works properly since Scala.js 1.23.0 https://github.com/scala-js/scala-js/pull/4867
+  .withCheckIR(true)
+  .withSourceMap(true)
+  .withModuleKind(ModuleKind.ESModule)
+  .withModuleSplitStyle(ModuleSplitStyle.SmallModulesFor(List("wvlet.lang.ui")))
 
 // For experimental projects
 lazy val labs = project

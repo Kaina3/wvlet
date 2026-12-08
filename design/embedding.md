@@ -1,0 +1,34 @@
+# Embedding the engine
+
+This page owns the public API for running Wvlet queries in an application's process, and the result contract every language binding returns. The plan and order of the bindings are in [`plans/2026-11-26-embedded-engine.md`](../plans/2026-11-26-embedded-engine.md). The facade lives in `wvlet-runner`, over the CLI's session, rather than on `WvletEngine`, so that a binding runs the statements the CLI runs and returns the same rows and errors: bindings marshal arguments and results and add no query logic.
+
+## API
+
+- `wvlet.lang.embedded.WvletEmbed` (`wvlet-runner`, shared code, so it builds for JVM, Scala.js, and Scala Native) is the one entry point. It wraps a `WvletEngineSession` and a `PlanExecutor` on that session, the same path a `wvlet` connector without a host takes in the CLI.
+- Its compiler uses the session's compile-time catalog as the default catalog, so registered Parquet tables are typed at compile time on every platform. `PlanExecutor`'s `initialEngineSessions` makes the executor run on that same session.
+- Queries return every row (`rowLimit = Int.MaxValue`), not the CLI's 40-row display limit.
+- `query` throws `WvletLangException` for a compile error, a failed statement, and a failed `test`; errors nested in `PlanResult` and `QueryResultList` are found by walking the results in statement order.
+- Calls on one engine are serialized. User docs: [`website/docs/bindings/jvm.md`](../website/docs/bindings/jvm.md).
+
+## Result contract
+
+- `WvletEmbedResult` holds columns (name, Wvlet type name from `DataType.wvExpr`) and rows by position. Values are the runner's external values (`ValueOps.toExternal`): decimals, dates, and timestamps as strings.
+- `TableRows.positionalRows` carries rows by position when column names repeat, since its name-keyed maps keep only one value per name. The session fills it only then.
+- `WvletEmbedResult.toJson` is the document the C and SDK bindings return; change its shape only with a version bump of every binding.
+
+## Editor sessions
+
+- `EditorSession` (`wvlet.lang.runner.editor`) runs an editor's text for the VS Code extension (`vscode-wvlet/scalajs`). It keeps the engine session between runs, but compiles fresh units and releases them after each one, so edited definitions take effect; a unit left in the compiler would hide them.
+- The edited text replaces its saved copy, and a broken file elsewhere fails only the queries that use it.
+- It picks a statement strictly: a cursor on no statement runs nothing, unlike `QuerySelector.selectQuery`, which falls back to the whole file. `QuerySelector.runnableStatements` decides both the editor's Run links and the selection.
+- `BasePlanExecutor.onResult` reports results as they are produced, so those before a failure are shown. Cells are display strings, since JSON numbers lose the digits of large integers.
+- An error links to the file and line that caused it, also inside another file's model or def. Inlining loses a node's file, so a failing bind records its nodes on the error (`TracedError`), and `SourceLocator` looks them up by span, kind, and name in the parsed definitions that the statement reaches. A node that two files have, or that was parsed from SQL text (`isInSqlText`), has no place, and the statement is linked instead. Errors of the compiler use `SourceLocator.locationOf`, so they need a node, not only a span. Spans and nodes don't carry the file: spans are packed 64-bit values, and code that rebuilds nodes would drop a per-node field silently and link to a wrong place. A rewrite that makes a node from SQL text with `copy` or a constructor keeps the mark (`withSqlTextMarkOf`).
+- `CompilerOptions.hasOtherEngines` is false here, so that messages don't suggest running on DuckDB. A new message that suggests another engine checks it (`Planner.otherEngineHint`).
+- The engine runs in a worker thread of a process of its own (`vscode-wvlet/src/runner.ts`), which cancels a query through the `QueryCancel` flag. Only the user's Force Stop ends the process, which drops in-memory tables. `EditorResponse` and `vscode-wvlet/src/protocol.ts` mirror each other.
+
+## Gates
+
+- `./sbt "runnerJVM/testOnly *EditorSessionTest"` and `runnerJS/testOnly *EditorSessionTest`, and `node vscode-wvlet/scripts/runner-smoke.mjs vscode-wvlet/out/runner.js` after building the extension.
+
+- `./sbt "runnerJVM/testOnly wvlet.lang.embedded.*"`: the API cases, the Java usage (`.jvm/src/test/java`, mirrored in the bindings page), and DuckDB conformance over spec/tpch queries on `spec/tpch/data`.
+- A change to shared runner code compiles on `runnerJS/compile` and `runnerNative/compile`.

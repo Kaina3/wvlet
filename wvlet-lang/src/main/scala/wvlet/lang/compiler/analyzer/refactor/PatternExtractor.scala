@@ -17,7 +17,7 @@ import wvlet.lang.compiler.CompilationUnit
 import wvlet.lang.compiler.Context
 import wvlet.lang.compiler.Phase
 import wvlet.lang.model.plan.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * Configuration for the PatternExtractor phase

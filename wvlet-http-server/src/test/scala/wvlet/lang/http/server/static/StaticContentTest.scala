@@ -18,7 +18,7 @@ import wvlet.uni.test.UniTest
 
 /**
   * Smoke test for the static-content helper. Exercises the StaticContent helper directly via
-  * classpath lookup; Netty-backed integration is covered by uni-netty.
+  * classpath lookup, without an HTTP server.
   */
 class StaticContentTest extends UniTest:
 
@@ -33,6 +33,23 @@ class StaticContentTest extends UniTest:
     val body = resp.contentAsString.getOrElse("").replace("\r\n", "\n")
     body shouldBe "hello\n"
     resp.header("Content-Type") shouldBe Some("text/plain")
+  }
+
+  // Browsers never MIME-sniff SVG, so the packaged web UI's vector icon must be served with
+  // its proper content type or it renders as a broken image.
+  test("serve SVG with image/svg+xml content type") {
+    val resp = content("icon.svg")
+    resp.status shouldBe HttpStatus.Ok_200
+    resp.header("Content-Type") shouldBe Some("image/svg+xml")
+  }
+
+  // The server writes the content's own type, so it must be the file's type too: browsers refuse
+  // to run the web UI's module scripts sent as application/octet-stream
+  test("serve JavaScript as text/javascript in the header and the content") {
+    val resp = content("app.js")
+    resp.status shouldBe HttpStatus.Ok_200
+    resp.header("Content-Type") shouldBe Some("text/javascript")
+    resp.content.contentType.map(_.toString) shouldBe Some("text/javascript")
   }
 
   test("404 on missing file") {

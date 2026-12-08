@@ -34,7 +34,31 @@ trait Expression extends SyntaxTreeNode with LogSupport:
     */
   def attributeName: String = "?"
   def dataTypeName: String  = dataType.typeDescription
-  def dataType: DataType    = DataType.UnknownType
+
+  /**
+    * The data type of this expression: the type assigned to the tpe field by the Typer when
+    * resolved, or a structurally computed fallback. tpe is the single authoritative type record
+    * (issue #71 / #392); subclasses customize only the structural fallback
+    */
+  final def dataType: DataType = typedOr(structuralType)
+
+  /**
+    * The structural fallback type of this expression, used while the tpe field is not resolved yet
+    * (e.g. before or during typing)
+    */
+  protected def structuralType: DataType = DataType.UnknownType
+
+  /**
+    * Returns the resolved type assigned to the tpe field by the Typer, or the given structural
+    * fallback. dataType overrides use this so that in-place typing takes precedence over a
+    * structural computation that may be unresolved
+    */
+  protected def typedOr(fallback: => DataType): DataType =
+    tpe match
+      case dt: DataType if dt.isResolved =>
+        dt
+      case _ =>
+        fallback
 
   def isIdentifier: Boolean =
     this match
@@ -61,6 +85,33 @@ trait Expression extends SyntaxTreeNode with LogSupport:
 
     val newArgs = productIterator.map(recursiveTransform).toSeq
     copyInstance(newArgs)
+
+  /** Apply the function to the plans that are direct children of this expression */
+  def mapPlans(f: LogicalPlan => LogicalPlan): Expression =
+    var changed                = false
+    def iter(arg: Any): AnyRef =
+      arg match
+        case l: LogicalPlan =>
+          val newPlan = f(l)
+          if !newPlan.eq(l) then
+            changed = true
+          newPlan
+        case Some(x) =>
+          Some(iter(x))
+        case s: Seq[?] =>
+          s.map(iter)
+        case other: AnyRef =>
+          other
+        case null =>
+          null
+
+    val newArgs = productIterator.map(iter).toIndexedSeq
+    if changed then
+      copyInstance(newArgs)
+    else
+      this
+
+  end mapPlans
 
   def traversePlan[U](rule: PartialFunction[LogicalPlan, U]): Unit =
     def recursiveTraverse(arg: Any): Unit =
@@ -181,6 +232,47 @@ trait Expression extends SyntaxTreeNode with LogSupport:
 
   end transformUpExpression
 
+  /**
+    * Apply the function to each direct child expression (one level, no recursion into the results)
+    * and rebuild this node when any child changes. Callers drive their own recursion, which enables
+    * traversals that resolve certain parent-child pairs as a unit (e.g. a FunctionApply and its
+    * base DotRef in the Typer's function inlining). A LogicalPlan child (e.g. a subquery
+    * expression's plan) has the function applied to each of its nodes' direct expressions.
+    */
+  def mapChildExpressions(f: Expression => Expression): Expression =
+    var changed                = false
+    def iter(arg: Any): AnyRef =
+      arg match
+        case e: Expression =>
+          val newExpr = f(e)
+          if !(newExpr eq e) then
+            changed = true
+          newExpr
+        case l: LogicalPlan =>
+          val newPlan = l.transformUp { case n: LogicalPlan =>
+            n.transformChildExpressions { case e: Expression =>
+              f(e)
+            }
+          }
+          if !(newPlan eq l) then
+            changed = true
+          newPlan
+        case Some(x) =>
+          Some(iter(x))
+        case s: Seq[?] =>
+          s.map(iter)
+        case other: AnyRef =>
+          other
+        case null =>
+          null
+    val newArgs = productIterator.map(iter).toIndexedSeq
+    if changed then
+      copyInstance(newArgs)
+    else
+      this
+
+  end mapChildExpressions
+
   def transformChildExpressions(rule: PartialFunction[Expression, Expression]): this.type =
     var changed = false
 
@@ -291,7 +383,7 @@ trait BinaryExpression extends Expression:
   def right: Expression
   def operatorName: String
 
-  override def dataType: DataType = DataType.BooleanType
+  override protected def structuralType: DataType = DataType.BooleanType
 
   override def children: Seq[Expression] = Seq(left, right)
   override def toString: String = s"${getClass.getSimpleName}(left:${left}, right:${right})"

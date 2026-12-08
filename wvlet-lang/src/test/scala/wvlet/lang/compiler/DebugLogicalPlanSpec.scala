@@ -1,6 +1,6 @@
 package wvlet.lang.compiler
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.compiler.parser.ParserPhase
 import wvlet.lang.compiler.transform.RewriteExpr
 import java.io.File
@@ -10,7 +10,7 @@ import java.io.File
   * 
   * Run with: ./sbt 'langJVM/testOnly wvlet.lang.compiler.DebugLogicalPlanSpec'
   */
-class DebugLogicalPlanSpec extends AirSpec:
+class DebugLogicalPlanSpec extends UniTest:
 
   // ============================================================
   // ★★★ 見たいファイルのパスをここに指定 ★★★

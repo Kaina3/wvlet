@@ -1,12 +1,12 @@
 package wvlet.lang.compiler.codegen
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.compiler.CompilationUnit
 import wvlet.lang.compiler.parser.ParserPhase
 import wvlet.lang.compiler.transform.JoinFlattener
 import wvlet.lang.compiler.transform.RewriteExpr
 
-class JoinFlattenSpec extends AirSpec:
+class JoinFlattenSpec extends UniTest:
 
   test("Flatten parenthesized left-deep join tree") {
     val sql = """

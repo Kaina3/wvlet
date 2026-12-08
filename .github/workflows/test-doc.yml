@@ -1,7 +1,10 @@
 name: Doc
 
+# Called by test.yml (CI) on pull requests and pushes to main, so its jobs report to the single
+# required check "CI passed". No concurrency block: a called workflow shares the caller's
+# github.workflow, so the same group would cancel the caller.
 on:
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 
 jobs:
@@ -12,7 +15,7 @@ jobs:
     outputs:
       src: ${{ steps.filter.outputs.src }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
         id: filter
         with:
@@ -20,22 +23,29 @@ jobs:
             src:
               - '.github/workflows/test-doc.yml'
               - 'website/**'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              # docusaurus.config.ts imports the release version from this file
+              - 'vscode-wvlet/package.json'
   build-doc:
     name: Build doc
     needs: changes
     if: ${{ needs.changes.outputs.src == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           cache: pnpm
           cache-dependency-path: ./pnpm-lock.yaml
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+      - name: Typecheck website
+        run: pnpm --filter website run typecheck
       - name: Build website
         run: pnpm --filter website run build

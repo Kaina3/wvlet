@@ -1,5 +1,21 @@
 -- Test flow syntax parsing (design only - execution support to be added later)
 
+-- Table types referenced by the flows below, so that stage bodies type-check
+table users = {
+  user_id: string
+  name: string
+  email: string
+  region: string
+  segment_id: string
+  age: int
+  active: boolean
+}
+
+table source = {
+  id: string
+  value: string
+}
+
 -- Basic flow definition with stages
 flow SimpleFlow = {
   stage entry = from users
@@ -30,8 +46,16 @@ flow ConditionalRouteFlow = {
 flow JourneyFlow = {
   stage entry = from users | select name, email
   stage delayed = from entry | wait('7 days')
-  stage send = from delayed | activate('email')
+  stage send = from delayed | activate('email', template: 'welcome_v1')
   stage done = from send | end()
+}
+;
+
+-- Flow with an event sensor: the stage proceeds once a row satisfies the condition
+flow SensorFlow = {
+  stage landing = from source
+  stage gate with { poll_interval: 30s, timeout: 1h } = from landing | wait until _.value = 'ready'
+  stage output = from gate | select id
 }
 ;
 
@@ -57,12 +81,12 @@ flow ForkFlow = {
 -- Flow with route by (percentage-based routing with deterministic partitioning)
 flow ABTestFlow = {
   stage entry = from users
-  stage test = from entry | route by hash(user_id) {
+  stage ab_gate = from entry | route by hash(user_id) {
     case 50 -> variant_a
     case 50 -> variant_b
   }
-  stage variant_a = from test | activate('email_template_a')
-  stage variant_b = from test | activate('email_template_b')
+  stage variant_a = from ab_gate | activate('email_template_a')
+  stage variant_b = from ab_gate | activate('email_template_b')
 }
 ;
 

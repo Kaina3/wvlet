@@ -1,0 +1,11 @@
+--- a/wvlet-engine/src/main/scala/wvlet/lang/engine/exec/HashJoinOp.scala
++++ b/wvlet-engine/src/main/scala/wvlet/lang/engine/exec/HashJoinOp.scala
+@@ -1003,7 +1003,7 @@
+   var unmatchedOnly: Boolean = false
+ 
+   def withUnmatchedOnly(enabled: Boolean): this.type =
+-    unmatchedOnly = enabled && kind == JoinKind.Left && residual.isEmpty
++    unmatchedOnly = enabled && kind == JoinKind.Left
+     this
+ 
+   /** Whether a probe batch's pairs are emitted in bounded batches (`bound_hash_joins`) */

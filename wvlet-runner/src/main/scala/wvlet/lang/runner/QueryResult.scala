@@ -17,6 +17,8 @@ import wvlet.lang.api.StatusCode
 import wvlet.uni.weaver.Weaver
 import wvlet.uni.weaver.codec.PrimitiveWeaver.given
 import wvlet.lang.api.SourceLocation
+import wvlet.lang.api.v1.flow.StageState
+import wvlet.lang.compiler.Name
 import wvlet.lang.model.DataType
 import wvlet.lang.model.RelationType
 import wvlet.lang.model.plan.LogicalPlan
@@ -71,10 +73,50 @@ case class QueryResultList(list: Seq[QueryResult]) extends QueryResult:
 
 case class PlanResult(plan: LogicalPlan, result: QueryResult) extends QueryResult
 
-case class TableRows(schema: RelationType, rows: Seq[ListMap[String, Any]], totalRows: Int)
-    extends QueryResult:
-  def isTruncated: Boolean = rows.size < totalRows
-  def toJsonLines: String  =
+/** Where the values of a result come from, which decides what an exact test can compare */
+enum ValueSource:
+  /** Values of the in-process engine */
+  case Engine
+
+  /** Values read through JDBC */
+  case Jdbc
+
+  /** Values that may have become text. An exact test of them fails */
+  case Text
+
+/**
+  * Rows of a query, keyed by column name. `positionalRows` holds the same rows by column position
+  * when column names repeat (e.g. `select a, b as a`), where the maps keep only one of the values
+  */
+case class TableRows(
+    schema: RelationType,
+    rows: Seq[ListMap[String, Any]],
+    totalRows: Int,
+    positionalRows: Option[Seq[IndexedSeq[Any]]] = None,
+    /** The query stopped early: it has more than `totalRows` rows */
+    hasMoreRows: Boolean = false,
+    /** What the values of the rows still tell about the values of the query */
+    valueSource: ValueSource = ValueSource.Text
+) extends QueryResult:
+  def isTruncated: Boolean = hasMoreRows || rows.size < totalRows
+
+  /** The same result with only its first n rows */
+  def take(n: Int): TableRows =
+    if rows.size <= n then
+      this
+    else
+      copy(rows = rows.take(n), positionalRows = positionalRows.map(_.take(n)))
+
+  /** The total as text: `12 rows`, or `10,000+ rows` when the query stopped early */
+  def rowCountText: String =
+    f"${totalRows}%,d${
+        if hasMoreRows then
+          "+"
+        else
+          ""
+      } rows"
+
+  def toJsonLines: String =
     val codec     = summon[Weaver[ListMap[String, Any]]]
     val jsonLines = rows
       .map { row =>
@@ -82,6 +124,41 @@ case class TableRows(schema: RelationType, rows: Seq[ListMap[String, Any]], tota
       }
       .mkString("\n")
     jsonLines
+
+end TableRows
+
+object TableRows:
+  /**
+    * Adapt a cross-platform [[wvlet.lang.compiler.connector.QueryResult]] (from
+    * `SqlConnector.execute`) into the runner's [[TableRows]]. Rows come back as
+    * `Seq[Option[String]]`; we zip with the declared column names to build the
+    * `ListMap[String, Any]` shape downstream renderers (web UI, REPL printer) already expect.
+    * `None` cells map to `null` to match the JDBC path, where `rs.getString` + `wasNull()` produces
+    * the same effective representation.
+    */
+  def fromCrossPlatformResult(
+      r: wvlet.lang.compiler.connector.QueryResult,
+      rowLimit: Int
+  ): TableRows =
+    val outputType    = DataType.SchemaType(None, Name.NoTypeName, r.columns.toList)
+    val columnNames   = r.columns.map(_.name.name)
+    val truncatedRows =
+      r.rows
+        .iterator
+        .take(rowLimit)
+        .map { row =>
+          val pairs = columnNames
+            .iterator
+            .zip(row.values.iterator)
+            .map { case (name, value) =>
+              name -> value.orNull.asInstanceOf[Any]
+            }
+          ListMap.from(pairs)
+        }
+        .toList
+    TableRows(outputType, truncatedRows, r.rowCount)
+
+end TableRows
 
 case class WarningResult(msg: String, loc: SourceLocation) extends QueryResult:
   override def getWarning: Option[String] = Some(msg)
@@ -97,3 +174,45 @@ case class TestFailure(msg: String, loc: SourceLocation) extends QueryResult:
   override val getError: Option[Throwable]  = Some(StatusCode.TEST_FAILED.newException(msg, loc))
   override def isTest: Boolean              = true
   override def getAllErrors: Seq[Throwable] = getError.toList
+
+/**
+  * The result of executing a single flow stage
+  *
+  * @param name
+  *   The stage name
+  * @param state
+  *   The terminal state the stage reached
+  * @param attempts
+  *   The number of execution attempts made (0 for skipped/cancelled stages)
+  * @param error
+  *   The last error if the stage failed
+  * @param table
+  *   The run-scoped table holding the materialized stage result (for successful stages)
+  */
+case class StageResult(
+    name: String,
+    state: StageState,
+    attempts: Int,
+    error: Option[Throwable] = None,
+    table: Option[String] = None
+)
+
+/**
+  * The result of executing a flow with the stage execution model. The flow is considered failed
+  * when any of its stages ends in the failed state
+  *
+  * @param flowName
+  *   The name of the executed flow
+  * @param runId
+  *   A unique identifier of this flow run, used to scope stage materializations
+  * @param stageResults
+  *   Per-stage results in stage definition order
+  */
+case class FlowExecutionResult(flowName: String, runId: String, stageResults: List[StageResult])
+    extends QueryResult:
+  def stageResult(stageName: String): Option[StageResult] = stageResults.find(_.name == stageName)
+
+  override def getError: Option[Throwable]  = getAllErrors.headOption
+  override def getAllErrors: Seq[Throwable] = stageResults
+    .filter(_.state == StageState.Failed)
+    .flatMap(_.error)

@@ -1,0 +1,93 @@
+name = "wvlet-formal"
+version = "0.1.0"
+defaultTargets = ["WvletFormal", "activity-traces", "typer-traces", "model-build-traces", "sql-fold-traces", "rewrite-expr-traces", "name-lookup-traces", "operator-traces", "pushdown-filter-traces", "not-in-traces", "join-key-filter-traces", "factor-or-traces", "decorrelate-traces", "scalar-subquery-traces", "semi-reduce-traces", "left-join-commute-traces", "self-join-aggregate-traces", "aggregate-windows-traces", "semi-anti-probe-traces", "log-catalog-traces", "federation-pushdown-traces", "exchange-traces"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "WvletFormal"
+
+[[lean_exe]]
+name = "activity-traces"
+root = "Main"
+
+[[lean_exe]]
+name = "typer-traces"
+root = "TyperTraces"
+
+[[lean_exe]]
+name = "model-build-traces"
+root = "ModelBuildTraces"
+
+[[lean_exe]]
+name = "sql-fold-traces"
+root = "SqlFoldTraces"
+
+[[lean_exe]]
+name = "rewrite-expr-traces"
+root = "RewriteExprTraces"
+
+[[lean_exe]]
+name = "name-lookup-traces"
+root = "NameLookupTraces"
+
+[[lean_exe]]
+name = "operator-traces"
+root = "OperatorTraces"
+
+[[lean_exe]]
+name = "pushdown-filter-traces"
+root = "PushdownFilterTraces"
+
+[[lean_exe]]
+name = "not-in-traces"
+root = "NotInTraces"
+
+[[lean_exe]]
+name = "join-key-filter-traces"
+root = "JoinKeyFilterTraces"
+
+[[lean_exe]]
+name = "factor-or-traces"
+root = "FactorOrTraces"
+
+[[lean_exe]]
+name = "decorrelate-traces"
+root = "DecorrelateTraces"
+
+[[lean_exe]]
+name = "scalar-subquery-traces"
+root = "ScalarSubqueryTraces"
+
+[[lean_exe]]
+name = "semi-reduce-traces"
+root = "SemiReduceTraces"
+
+[[lean_exe]]
+name = "left-join-commute-traces"
+root = "LeftJoinCommuteTraces"
+
+[[lean_exe]]
+name = "self-join-aggregate-traces"
+root = "SelfJoinAggregateTraces"
+
+[[lean_exe]]
+name = "aggregate-windows-traces"
+root = "AggregateWindowsTraces"
+
+[[lean_exe]]
+name = "semi-anti-probe-traces"
+root = "SemiAntiProbeTraces"
+
+[[lean_exe]]
+name = "log-catalog-traces"
+root = "LogCatalogTraces"
+
+[[lean_exe]]
+name = "federation-pushdown-traces"
+root = "FederationPushdownTraces"
+
+[[lean_exe]]
+name = "exchange-traces"
+root = "ExchangeTraces"

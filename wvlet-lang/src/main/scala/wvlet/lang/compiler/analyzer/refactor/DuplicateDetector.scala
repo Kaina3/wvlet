@@ -14,7 +14,7 @@
 package wvlet.lang.compiler.analyzer.refactor
 
 import wvlet.lang.model.plan.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * Represents a group of duplicate subtrees

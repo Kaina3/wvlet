@@ -1,6 +1,6 @@
 package wvlet.lang.compiler.codegen
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.compiler.CompilationUnit
 import wvlet.lang.compiler.parser.ParserPhase
 import wvlet.lang.compiler.transform.JoinFlattener
@@ -11,7 +11,7 @@ import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.StandardOpenOption
 
-class TreasureDataJoinFlattenReportSpec extends AirSpec:
+class TreasureDataJoinFlattenReportSpec extends UniTest:
 
   private def maxBraceDepth(s: String): Int =
     var depth    = 0

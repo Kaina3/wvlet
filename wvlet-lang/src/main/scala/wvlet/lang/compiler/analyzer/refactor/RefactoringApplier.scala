@@ -19,7 +19,7 @@ import wvlet.lang.compiler.TermName
 import wvlet.lang.model.DataType
 import wvlet.lang.model.plan.*
 import wvlet.lang.model.expr.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * Configuration for applying refactorings
@@ -288,7 +288,7 @@ object RefactoringApplier extends LogSupport:
     val defArgs = varParams.map { param =>
       DefArg(
         name = TermName(param.id.stripPrefix("$")),
-        dataType = param.inferredType,
+        givenDataType = param.inferredType,
         defaultValue = None,
         span = NoSpan
       )

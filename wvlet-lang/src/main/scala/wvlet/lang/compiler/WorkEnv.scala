@@ -1,5 +1,7 @@
 package wvlet.lang.compiler
 
+import wvlet.lang.api.UrlRedaction
+import wvlet.uni.io.IO
 import wvlet.uni.log.LogLevel
 import wvlet.uni.log.Logger
 
@@ -22,7 +24,13 @@ case class WorkEnv(path: String = ".", logLevel: LogLevel = Logger.getDefaultLog
     if hasWvletFiles then
       s"${path}/target"
     else
-      s"${sys.props("user.home")}/.cache/wvlet/target"
+      s"${WorkEnv.homeDirectory}/.cache/wvlet/target"
+
+  /**
+    * The default folder of persistent tables of `wvlet build` and `wvlet flow` on the wvlet engine.
+    * The target folder is disposable: tables that can't be rebuilt need an explicit `warehouse`
+    */
+  def warehouseFolder: String = s"${targetFolder}/warehouse"
 
   def logFile: String   = s"${targetFolder}/wvlet-out.log"
   def errorFile: String = s"${targetFolder}/wvlet-err.log"
@@ -33,7 +41,7 @@ case class WorkEnv(path: String = ".", logLevel: LogLevel = Logger.getDefaultLog
       s"${targetFolder}/.cache/wvlet"
     else
       // Use the global folder at the user home for an arbitrary directory
-      s"${sys.props("user.home")}/.cache/wvlet"
+      s"${WorkEnv.homeDirectory}/.cache/wvlet"
 
   def saveToCache(path: String, content: String): Unit = SourceIO.writeString(
     s"${cacheFolder}/${path}",
@@ -75,7 +83,7 @@ case class WorkEnv(path: String = ".", logLevel: LogLevel = Logger.getDefaultLog
       errorLogger.warn(msg)
 
   inline def logWarn(e: Throwable): Unit =
-    val msg = e.getMessage
+    val msg = UrlRedaction.redact(e.getMessage)
     compilerLogger.warn(msg)
     if !isScalaJS then
       outLogger.warn(msg)
@@ -86,7 +94,11 @@ case class WorkEnv(path: String = ".", logLevel: LogLevel = Logger.getDefaultLog
     compilerLogger.error(msg)
     if !isScalaJS then
       outLogger.error(msg)
-      errorLogger.error(msg, e)
+      // The stack trace prints the messages as they are
+      if UrlRedaction.quotesSecret(e) then
+        errorLogger.error(msg)
+      else
+        errorLogger.error(msg, e)
 
   inline def error(msg: => Any): Unit =
     compilerLogger.error(msg)
@@ -95,3 +107,10 @@ case class WorkEnv(path: String = ".", logLevel: LogLevel = Logger.getDefaultLog
       errorLogger.error(msg)
 
 end WorkEnv
+
+object WorkEnv:
+  /**
+    * The user's home folder on every platform. `sys.props("user.home")` is unset on Node.js, where
+    * it would put caches and the REPL history under a `null` folder
+    */
+  def homeDirectory: String = IO.homeDirectory.path

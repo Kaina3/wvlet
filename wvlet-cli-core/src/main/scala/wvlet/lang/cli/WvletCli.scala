@@ -1,157 +1,186 @@
 package wvlet.lang.cli
 
+import wvlet.lang.api.StatusCode
 import wvlet.lang.catalog.Profile
-import wvlet.lang.compiler.analyzer.duckdb.DuckDB
-import wvlet.lang.compiler.analyzer.duckdb.QueryResultPrinter
-import wvlet.lang.compiler.analyzer.trino.Trino
-import wvlet.lang.compiler.analyzer.trino.TrinoConfig
-import wvlet.lang.compiler.connector.QueryResult
-import wvlet.uni.cli.launcher.argument
-import wvlet.uni.cli.launcher.command
-import wvlet.uni.cli.launcher.option
-import wvlet.uni.log.LogSupport
+import wvlet.lang.compiler.WorkEnv
+import wvlet.lang.compiler.planner.ExecutionPlanner
+import wvlet.lang.cli.terminal.HeadlessTerminal
+import wvlet.lang.cli.terminal.UniTerminal
+import wvlet.lang.runner.FlowExecutionResult
+import wvlet.lang.runner.ModelBuildPlan
+import wvlet.lang.runner.ModelBuilder
+import wvlet.lang.runner.PlanExecutor
+import wvlet.lang.runner.PlanScriptRunner
+import wvlet.lang.runner.QueryResult
+import wvlet.lang.runner.connector.SqlConnectorProvider
+import wvlet.uni.cli.TerminalIO
+import wvlet.uni.cli.launcher.Launcher
 
 /**
-  * Cross-platform wvlet CLI surface — `version`, `compile`, `to_wvlet`, `run`.
+  * The `wvlet` command of the npm and Native distributions: the shared [[WvletCliCommands]],
+  * compiled by [[WvletCliCompiler]] and run through the cross-platform `SqlConnectorProvider` (the
+  * in-process wvlet engine, DuckDB, and Trino).
   *
   * Each platform (JVM, Node.js, Native) wires its own `main` that reads argv and dispatches through
-  * `Launcher.of[WvletCli]`. The JVM `wvlet-cli` module additionally exposes `ui` and the REPL via
-  * its own entry point.
+  * `Launcher.of[WvletCli]`. The JVM CLI's `WvletMain` implements the same commands with the JVM
+  * connectors, runs the REPL and builds on them, and adds `server`, `flow`, and `catalog`.
   */
-class WvletCli(opts: WvletCliGlobalOption) extends LogSupport:
+class WvletCli(opts: WvletCliGlobalOption) extends WvletCliCommands:
 
-  @command(description = "show version", isDefault = true)
-  def version: Unit = println(s"wvlet ${wvlet.lang.BuildInfo.version}")
+  override protected def generateSQL(opt: WvletCliCompileOption): String =
+    WvletCliCompiler(opt).generateSQL
 
-  @command(description = "Compile .wv files to SQL")
-  def compile(opt: WvletCliCompileOption): Unit = println(WvletCliCompiler(opt).generateSQL)
+  override protected def generateWvlet(opt: WvletCliCompileOption): String =
+    WvletCliCompiler(opt).generateWvlet
 
-  @command(description = "Convert SQL to wvlet flow-style query")
-  def to_wvlet(opt: WvletCliCompileOption): Unit = println(WvletCliCompiler(opt).generateWvlet)
+  override protected def runLocally(
+      opt: WvletCliCompileOption,
+      profile: Profile,
+      allRows: Boolean
+  ): QueryResult =
+    // Compile with the EFFECTIVE engine's dialect: without this, `-p trino-profile` (no -t)
+    // would compile DuckDB SQL and execute it on Trino
+    val (unit, ctx) = WvletCliCompiler(opt, profile).compileForRun
+    val provider    = SqlConnectorProvider(profile)
+    try
+      val executor = PlanExecutor(
+        provider,
+        profile,
+        // WARN keeps per-statement "Executing SQL" progress logs out of the CLI output;
+        // query results and test outcomes are printed separately
+        WorkEnv(opt.workFolder, logLevel = wvlet.uni.log.LogLevel.WARN),
+        // The CLI prints every returned row (for piping); no interactive truncation
+        rowLimit = Int.MaxValue
+      )
+      val plan = ExecutionPlanner.plan(unit, ctx)
+      executor.execute(plan, ctx)
+    finally
+      provider.close()
 
-  @command(description = "Compile and execute a wvlet query against DuckDB or Trino")
-  def run(opt: WvletCliRunOption): Unit =
-    val sql    = WvletCliCompiler(opt.toCompileOption).generateSQL
-    val result = executeAgainst(sql, opt)
-    val output =
-      opt.format.toLowerCase match
-        case "csv" =>
-          QueryResultPrinter.toCsv(result)
-        case "box" | "" =>
-          QueryResultPrinter.toBox(result)
-        case other =>
-          throw new IllegalArgumentException(s"Unknown --format: ${other} (supported: box, csv)")
-    print(output)
+  /**
+    * Builds models one at a time on the caller with the cross-platform [[ModelBuilder]]
+    */
+  override protected def executeBuild(
+      opt: WvletBuildOption,
+      plan: ModelBuildPlan,
+      profile: Profile,
+      workEnv: WorkEnv
+  ): FlowExecutionResult =
+    val builder = ModelBuilder(profile, workEnv)
+    try builder.build(plan)
+    finally builder.close()
 
-  private def executeAgainst(sql: String, opt: WvletCliRunOption): QueryResult =
-    val profile = opt.profile.flatMap(Profile.getProfile)
-    // Effective backend: --target wins, then profile.type, then "duckdb".
-    val backend = opt
-      .targetDBType
-      .orElse(profile.map(_.`type`))
-      .map(_.toLowerCase)
-      .getOrElse("duckdb")
-    backend match
-      case "duckdb" =>
-        if !DuckDB.canExecute then
-          throw new UnsupportedOperationException(
-            "DuckDB execution is not available on this platform. " +
-              "Ensure libduckdb is installed and discoverable, or set WVLET_LIBDUCKDB."
-          )
-        DuckDB.execute(sql)
-      case "trino" =>
-        // CLI flags override the matching profile field; missing host is a hard error since
-        // there's no sensible default. `--https` (a Boolean flag) can't distinguish "user passed
-        // false" from "user didn't pass it", so the profile setting only applies when the flag
-        // was left at the default `false`.
-        val host = opt
-          .host
-          .orElse(profile.flatMap(_.host))
-          .getOrElse(
-            throw new IllegalArgumentException(
-              "Trino host is required — pass --host or set 'host' on the profile"
-            )
-          )
-        val useHttps =
-          if opt.useHttps then
-            true
-          else
-            profile.flatMap(_.useHttps).getOrElse(false)
-        val cfg = TrinoConfig(
-          host = host,
-          port = opt
-            .port
-            .orElse(profile.flatMap(_.port))
-            .getOrElse(
-              if useHttps then
-                443
-              else
-                8080
-            ),
-          user = opt.user.orElse(profile.flatMap(_.user)).getOrElse("wvlet"),
-          catalog = opt.catalog.orElse(profile.flatMap(_.catalog)),
-          schema = opt.schema.orElse(profile.flatMap(_.schema)),
-          useHttps = useHttps
-        )
-        Trino.execute(sql, cfg)
-      case other =>
-        throw new IllegalArgumentException(s"Unsupported --target for `run`: ${other}")
-    end match
+  // Run records are a JVM CLI feature
+  override protected def checkBuildOptions(opt: WvletBuildOption): Unit =
+    if opt.runStore.isDefined then
+      throw StatusCode
+        .INVALID_ARGUMENT
+        .newException("--run-store needs the JVM wvlet CLI, which records build runs")
 
-  end executeAgainst
+  // Without -l or --debug, keep the per-model progress logs out of the output: off the JVM they
+  // print to the console instead of a log file
+  override protected def buildLogLevel: wvlet.uni.log.LogLevel =
+    if opts.debugMode || opts.logLevelName.isDefined then
+      opts.logLevel
+    else
+      wvlet.uni.log.LogLevel.WARN
+
+  /**
+    * The REPL over the cross-platform [[PlanScriptRunner]]. On Node.js this returns while the REPL
+    * keeps reading inputs, and the REPL closes its resources when it ends
+    */
+  override protected def startREPL(opt: WvletREPLOption): Unit =
+    val scripts       = opt.inputScripts
+    val isInteractive = scripts.isEmpty
+    // Without -l or --debug, keep the per-statement "Executing ..." logs out of the REPL: off the
+    // JVM they print to the console instead of the log file
+    val logLevel =
+      if opts.debugMode || opts.logLevelName.isDefined then
+        opts.logLevel
+      else
+        wvlet.uni.log.LogLevel.WARN
+    val workEnv = WorkEnv(opt.workFolder, logLevel = logLevel)
+    val runner  = PlanScriptRunner(
+      workEnv,
+      opt.resolveProfile,
+      interactive = isInteractive,
+      // The prompt hides the temp file's name: "(END)" at the end, ":" otherwise
+      pager = text => TextCommand.run(text, "less", "-FXRSn", "-Ps?e(END):\\:.")
+    )
+    val terminal =
+      if isInteractive then
+        UniTerminal(workEnv, TerminalIO.default)
+      else
+        HeadlessTerminal()
+    val repl = WvletREPL(runner, terminal)
+    REPLCompat.runToEnd(repl.start(scripts)) {
+      try repl.close()
+      finally runner.close()
+    }
 
 end WvletCli
 
-case class WvletCliGlobalOption(
-    @option(prefix = "-l,--loglevel", description = "Log level (trace, debug, info, warn, error)")
-    logLevel: Option[String] = None
-)
+object WvletCli:
 
-case class WvletCliCompileOption(
-    @option(prefix = "-w", description = "Working folder")
-    workFolder: String = ".",
-    @option(prefix = "-f,--file", description = "Read a query from the given file")
-    file: Option[String] = None,
-    @argument(description = "query")
-    query: Option[String] = None,
-    @option(prefix = "-t,--target", description = "Target database type (duckdb, trino, ...)")
-    targetDBType: Option[String] = None
-)
+  /**
+    * The launcher of the npm and Native CLIs: the shared commands and `catalog compact` / `check`
+    */
+  def launcher: Launcher = Launcher
+    .of[WvletCli]
+    .addModule[WvletCatalogCoreCommand]("catalog", "Compact L-Store databases")
 
-case class WvletCliRunOption(
-    @option(prefix = "-w", description = "Working folder")
-    workFolder: String = ".",
-    @option(prefix = "-f,--file", description = "Read a query from the given file")
-    file: Option[String] = None,
-    @argument(description = "query")
-    query: Option[String] = None,
-    @option(prefix = "-p,--profile", description = "Profile name from ~/.wvlet/profiles.json")
-    profile: Option[String] = None,
-    @option(prefix = "-t,--target", description = "Backend: duckdb (default) or trino")
-    targetDBType: Option[String] = None,
-    @option(prefix = "--format", description = "Output format: box (default), csv")
-    format: String = "box",
-    @option(prefix = "--host", description = "Trino coordinator host (overrides profile)")
-    host: Option[String] = None,
-    @option(
-      prefix = "--port",
-      description = "Trino coordinator port (default 443 with --https, else 8080)"
-    )
-    port: Option[Int] = None,
-    @option(prefix = "--user", description = "Trino user (default 'wvlet')")
-    user: Option[String] = None,
-    @option(prefix = "--catalog", description = "Trino catalog")
-    catalog: Option[String] = None,
-    @option(prefix = "--schema", description = "Trino schema")
-    schema: Option[String] = None,
-    @option(prefix = "--https", description = "Use HTTPS to reach the Trino coordinator")
-    useHttps: Boolean = false
-):
-  def toCompileOption: WvletCliCompileOption = WvletCliCompileOption(
-    workFolder = workFolder,
-    file = file,
-    query = query,
-    targetDBType = targetDBType
-  )
+  /** Commands that only the JVM CLI (`WvletMain`) has */
+  val jvmOnlyCommands: Set[String] = Set("server", "flow")
 
-end WvletCliRunOption
+  /** Subcommands that only the JVM CLI has, by command */
+  val jvmOnlySubcommands: Map[String, Set[String]] = Map("catalog" -> Set("import", "diff"))
+
+  // The options of WvletCliGlobalOption that take a value, so their value is not taken for the
+  // command name. Update together with WvletCliGlobalOption
+  private val globalOptionsWithValue = Set("-l", "--loglevel", "-L")
+
+  /**
+    * The command name in the given argv: the first argument after the global options
+    */
+  def commandName(args: Array[String]): Option[String] =
+    val it                  = args.iterator
+    var cmd: Option[String] = None
+    while cmd.isEmpty && it.hasNext do
+      val arg = it.next()
+      if globalOptionsWithValue.contains(arg) then
+        if it.hasNext then
+          it.next()
+      else if !arg.startsWith("-") then
+        cmd = Some(arg)
+    cmd
+
+  /**
+    * Fail with a message naming the JVM CLI when argv selects one of its commands, instead of the
+    * launcher's generic unknown-command error
+    */
+  def rejectJvmOnlyCommand(args: Array[String]): Unit = commandName(args)
+    .flatMap { cmd =>
+      if jvmOnlyCommands.contains(cmd) then
+        Some(cmd)
+      else
+        jvmOnlySubcommands
+          .get(cmd)
+          .flatMap { subs =>
+            args
+              .dropWhile(_ != cmd)
+              .drop(1)
+              .find(!_.startsWith("-"))
+              .filter(subs.contains)
+              .map(sub => s"${cmd} ${sub}")
+          }
+    }
+    .foreach { cmd =>
+      throw StatusCode
+        .INVALID_ARGUMENT
+        .newException(
+          s"wvlet ${cmd} is in the JVM CLI. Install it with Homebrew or a release package: " +
+            "https://wvlet.org/wvlet/docs/usage/install#homebrew-recommended"
+        )
+    }
+
+end WvletCli

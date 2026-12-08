@@ -139,8 +139,8 @@ case class AttributeRef(attr: Attribute)(val exprId: ULID = ULID.newULID) extend
   */
 case class SingleColumn(override val nameExpr: NameExpr, expr: Expression, span: Span)
     extends Attribute:
-  override def fullName: String   = nameExpr.fullName
-  override def dataType: DataType = expr.dataType
+  override def fullName: String                   = nameExpr.fullName
+  override protected def structuralType: DataType = expr.dataType
 
   override def inputAttributes: Seq[Attribute] = Seq(this)
 
@@ -182,7 +182,7 @@ case class AllColumns(override val nameExpr: NameExpr, columns: Option[List[Attr
 
   override def outputAttributes: Seq[Attribute] = inputAttributes
 
-  override def dataType: DataType = columns
+  override protected def structuralType: DataType = columns
     .map(cols =>
       EmbeddedRecordType(cols.map(x => NamedType(Name.termName(x.nameExpr.leafName), x.dataType)))
     )
@@ -200,6 +200,35 @@ case class AllColumns(override val nameExpr: NameExpr, columns: Option[List[Attr
 
 end AllColumns
 
+/**
+  * `*` with star modifiers, for a column operator (exclude, rename, shift) whose input columns are
+  * unknown. Renders as `* exclude (a) rename (b as c)` in SQL dialects that support them
+  *
+  * @param operatorName
+  *   the Wvlet operator that needs this, for error messages
+  * @param sourceName
+  *   the relation whose columns are unknown, for error messages
+  */
+case class AllColumnsWithModifiers(
+    operatorName: String,
+    sourceName: String,
+    excludes: List[NameExpr],
+    renames: List[Alias],
+    span: Span
+) extends Attribute:
+  override def nameExpr: NameExpr = NameExpr.EmptyName
+  override def fullName: String   = "*"
+
+  override def children: Seq[Expression] = Seq.empty
+
+  override def inputAttributes: Seq[Attribute]  = Seq.empty
+  override def outputAttributes: Seq[Attribute] = Seq.empty
+
+  override protected def structuralType: DataType = DataType.UnknownType
+
+  override def toString: String =
+    s"AllColumnsWithModifiers(exclude=${excludes.mkString(", ")}, rename=${renames.mkString(", ")})"
+
 case class Alias(nameExpr: NameExpr, expr: Expression, span: Span) extends Attribute:
   override def fullName: String = nameExpr.fullName
 
@@ -210,7 +239,7 @@ case class Alias(nameExpr: NameExpr, expr: Expression, span: Span) extends Attri
 
   override def toString: String = s"<${fullName}> := ${expr}"
 
-  override def dataType: DataType = expr.dataType
+  override protected def structuralType: DataType = expr.dataType
 
 /**
   * A single column merged from multiple input expressions (e.g., union, join)
@@ -237,4 +266,4 @@ case class MultiSourceColumn(nameExpr: NameExpr, inputs: Seq[Expression], span: 
     // MultiSourceColumn is a reference to the multiple columns. Do not traverse here
     Seq.empty
 
-  override def dataType: DataType = inputs.head.dataType
+  override protected def structuralType: DataType = inputs.head.dataType

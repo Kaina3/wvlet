@@ -23,6 +23,8 @@ import wvlet.lang.model.DataType.NamedType
 import wvlet.lang.model.DataType.SchemaType
 import wvlet.lang.compiler.DBType
 import wvlet.lang.compiler.Name
+import wvlet.uni.weaver.Weaver
+import wvlet.uni.weaver.codec.PrimitiveWeaver.given
 
 import java.lang.invoke.MethodHandles.loop
 
@@ -46,6 +48,33 @@ trait Catalog extends LogSupport:
   def listTableNames(schemaName: String): Seq[String]
   def listTables(schemaName: String): Seq[Catalog.TableDef]
   def findTable(schemaName: String, tableName: String): Option[Catalog.TableDef]
+
+  /**
+    * The table a reference names, with `defaultSchema` for an unqualified name. The catalog part is
+    * ignored by default; a catalog that also serves other catalogs' tables (e.g. the wvlet engine's
+    * built-in `tpch` catalog) overrides this
+    */
+  def findTable(tableName: TableName, defaultSchema: String): Option[Catalog.TableDef] = findTable(
+    tableName.schema.getOrElse(defaultSchema),
+    tableName.name
+  )
+
+  /**
+    * The table a reference names at a pinned version (`from t at version 120`). By default, the
+    * latest shape: a catalog that keeps versions overrides this
+    */
+  def findTableAt(
+      tableName: TableName,
+      defaultSchema: String,
+      pin: wvlet.lang.model.plan.TablePin
+  ): Option[Catalog.TableDef] = findTable(tableName, defaultSchema)
+
+  /**
+    * The schema of the data file, folder, or glob that `from '<path>'` names, when the engine of
+    * this catalog reads it itself and can tell its columns without reading its rows. The default
+    * knows none
+    */
+  def findFileSchema(path: String): Option[SchemaType] = None
 
   def getTable(tableName: TableName): Option[Catalog.TableDef] =
     tableName.catalog match
@@ -185,6 +214,13 @@ object Catalog:
       }
 
   case class TableColumn(name: String, dataType: DataType, properties: Map[String, Any] = Map.empty)
+
+  /**
+    * Weavers derived where DataType's string codec is in scope, so that JSON/MessagePack
+    * serialization of table metadata preserves concrete column types (#1891)
+    */
+  given tableColumnWeaver: Weaver[TableColumn] = Weaver.of[TableColumn]
+  given tableDefWeaver: Weaver[TableDef]       = Weaver.of[TableDef]
 
   sealed trait CreateMode
 

@@ -19,7 +19,11 @@ import wvlet.uni.util.ElapsedTime
 import wvlet.uni.util.ULID
 import wvlet.lang.BuildInfo
 import wvlet.lang.api.LinePosition
+import wvlet.lang.api.v1.query.QueryDetail
+import wvlet.lang.api.v1.query.QueryDetailRequest
 import wvlet.lang.api.v1.query.QueryInfo
+import wvlet.lang.api.v1.query.QueryList
+import wvlet.lang.api.v1.query.QueryListRequest
 import wvlet.lang.api.v1.query.QueryRequest
 import wvlet.lang.api.v1.query.QuerySelection
 
@@ -42,11 +46,46 @@ trait FrontendApi:
     */
   def getQueryInfo(request: QueryInfoRequest): QueryInfo
 
+  /**
+    * Cancel a running (or queued) query. Best-effort: the terminal status transitions to CANCELED
+    * immediately and any later completion of the underlying statement is discarded. Cancelling an
+    * already-finished query is a no-op returning its final state.
+    */
+  def cancelQuery(request: QueryCancelRequest): QueryInfo
+
+  /**
+    * List running, queued, and kept finished queries, newest first. Finished queries stay listed
+    * for the server's finished-query retention
+    */
+  def listQueries(request: QueryListRequest): QueryList
+
+  /**
+    * Read what the server keeps about one query: its text, SQL, engine plans, errors, and memory.
+    * Fails with INVALID_ARGUMENT for an unknown or evicted query id
+    */
+  def getQueryDetail(request: QueryDetailRequest): QueryDetail
+
+  /** Query counts, memory pool usage, and thread load of the server */
+  def getClusterInfo: ClusterInfo
+
+end FrontendApi
+
 object FrontendApi extends RxRouterProvider:
   override def router = RxRouter.of[FrontendApi]
 
-  case class ServerStatus(version: String = BuildInfo.version, upTime: ElapsedTime)
+  /**
+    * Server status. `runningQueries` and `queuedQueries` count the queries admitted to run and the
+    * queries waiting for a slot
+    */
+  case class ServerStatus(
+      version: String = BuildInfo.version,
+      upTime: ElapsedTime,
+      runningQueries: Int = 0,
+      queuedQueries: Int = 0
+  )
 
-  case class QueryInfoRequest(queryId: ULID, pageToken: String)
+  case class QueryInfoRequest(queryId: String, pageToken: String)
 
-  case class QueryResponse(queryId: ULID, requestId: ULID)
+  case class QueryCancelRequest(queryId: String)
+
+  case class QueryResponse(queryId: String, requestId: ULID)

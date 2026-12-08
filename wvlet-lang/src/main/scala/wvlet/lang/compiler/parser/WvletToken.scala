@@ -36,7 +36,8 @@ enum WvletToken(val tokenType: TokenType, val str: String):
 
   def canStartSelectItem: Boolean =
     tokenType != Keyword || WvletToken.literalStartKeywords.contains(this) ||
-      WvletToken.nonReservedKeywords.contains(this)
+      WvletToken.nonReservedKeywords.contains(this) ||
+      WvletToken.expressionStartKeywords.contains(this)
 
   def isOperator: Boolean            = tokenType == Op
   def isRightParenOrBracket: Boolean = this == WvletToken.R_PAREN || this == WvletToken.R_BRACKET
@@ -126,6 +127,7 @@ enum WvletToken(val tokenType: TokenType, val str: String):
   case L_ARROW        extends WvletToken(Op, "<-")
   case R_ARROW        extends WvletToken(Op, "->")
   case R_DOUBLE_ARROW extends WvletToken(Op, "=>")
+  case COLON_EQ       extends WvletToken(Op, ":=")
 
   // Special keywords
   case EQ   extends WvletToken(Op, "=")
@@ -215,11 +217,11 @@ enum WvletToken(val tokenType: TokenType, val str: String):
 
   // column modification operators
   case ADD      extends WvletToken(Keyword, "add")
-  case PREPEND  extends WvletToken(Keyword, "prepend")
   case EXCLUDE  extends WvletToken(Keyword, "exclude")
   case RENAME   extends WvletToken(Keyword, "rename")
   case SHIFT    extends WvletToken(Keyword, "shift")
   case DROP     extends WvletToken(Keyword, "drop")
+  case CREATE   extends WvletToken(Keyword, "create")
   case DESCRIBE extends WvletToken(Keyword, "describe")
 
   // set operators
@@ -235,7 +237,7 @@ enum WvletToken(val tokenType: TokenType, val str: String):
   case OVER      extends WvletToken(Keyword, "over")
   case PARTITION extends WvletToken(Keyword, "partition")
   case ROWS      extends WvletToken(Keyword, "rows")
-  case RANGE     extends WvletToken(Keyword, "range")
+  // `range` is not a keyword so that the stdlib range(start, stop) function can be called
 
   // model management keywords
   case RUN     extends WvletToken(Keyword, "run")
@@ -268,6 +270,7 @@ enum WvletToken(val tokenType: TokenType, val str: String):
   case SAVE     extends WvletToken(Keyword, "save")
   case APPEND   extends WvletToken(Keyword, "append")
   case DELETE   extends WvletToken(Keyword, "delete")
+  case UPDATE   extends WvletToken(Keyword, "update")
   case TRUNCATE extends WvletToken(Keyword, "truncate")
 
   // Flow/workflow keywords
@@ -279,7 +282,12 @@ enum WvletToken(val tokenType: TokenType, val str: String):
   case DEPENDS  extends WvletToken(Keyword, "depends")
   case WAIT     extends WvletToken(Keyword, "wait")
   case ACTIVATE extends WvletToken(Keyword, "activate")
+  case ACTIVITY extends WvletToken(Keyword, "activity")
+  case EACH     extends WvletToken(Keyword, "each")
   case END      extends WvletToken(Keyword, "end")
+
+  // Connector tool invocation
+  case CALL extends WvletToken(Keyword, "call")
 
 end WvletToken
 
@@ -295,6 +303,9 @@ object WvletToken:
     WvletToken.MAP
   )
 
+  /** Reserved keywords that start an expression, so they can also start a select item */
+  val expressionStartKeywords = Set(WvletToken.EXISTS, WvletToken.NOT)
+
   val nonReservedKeywords = Set(
     WvletToken.COUNT,
     WvletToken.CONCAT,
@@ -302,12 +313,15 @@ object WvletToken:
     WvletToken.END,
     WvletToken.WAIT,
     WvletToken.ACTIVATE,
+    WvletToken.ACTIVITY,
+    WvletToken.EACH,
     WvletToken.ROUTE,
     WvletToken.FORK,
     WvletToken.MERGE,
     WvletToken.FLOW,
     WvletToken.STAGE,
-    WvletToken.DEPENDS
+    WvletToken.DEPENDS,
+    WvletToken.CALL
   )
 
   val stringStartToken = List(
@@ -362,7 +376,6 @@ object WvletToken:
     WvletToken.AGG,
     WvletToken.ADD,
     WvletToken.EXCLUDE,
-    WvletToken.PREPEND,
     WvletToken.SHIFT,
     WvletToken.RENAME,
     WvletToken.DISTINCT,

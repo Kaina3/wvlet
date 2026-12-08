@@ -13,12 +13,12 @@
  */
 package wvlet.lang.compiler.analyzer.refactor
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.api.Span.NoSpan
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.plan.*
 
-class RefactoringApplierTest extends AirSpec:
+class RefactoringApplierTest extends UniTest:
 
   test("ExpressionValueEncoder should encode basic types"):
     // String

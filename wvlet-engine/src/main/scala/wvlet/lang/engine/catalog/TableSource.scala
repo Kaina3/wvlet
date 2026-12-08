@@ -1,0 +1,2290 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine.catalog
+
+import wvlet.lang.api.StatusCode
+import wvlet.lang.compiler.remote.RemoteAccess
+import wvlet.lang.engine.exec.ScanDecodeBudget
+import wvlet.lang.engine.exec.TaskRunner
+import wvlet.lang.engine.vector.*
+import wvlet.lang.model.DataType
+import wvlet.uni.cloud.parquet.*
+import wvlet.uni.cloud.parquet.format.LogicalType
+import wvlet.uni.cloud.parquet.format.PhysicalType
+import wvlet.uni.cloud.parquet.format.RowGroupMeta
+import wvlet.uni.cloud.parquet.format.TimeUnit
+
+import scala.collection.mutable
+
+/**
+  * Scan request pushed down to a table source. `filter` is implied by the query's own filter: a
+  * source may use it to skip data that can't match (e.g. Parquet row groups by statistics), but
+  * rows it returns are still filtered by the engine. `rowFilter` is exact: the source returns only
+  * the rows it matches, and the engine doesn't evaluate it again. Only a source that
+  * [[TableSource.supportsRowFilter]] gets one; its columns may be outside `columns`. With
+  * `dictionaryCodes`, Parquet strings decoded from a dictionary carry their codes
+  * ([[StrVec.codes]]). With `dictionaryEntries`, Parquet sources read such strings as their
+  * dictionary entries only, without copying each row's bytes. With `lazyStrings` (and
+  * `dictionaryCodes`), such vectors hold only the codes and their entries' strings, building the
+  * per-row strings on first use ([[StrVec.ofEntries]]). With `decodeRunner`, a Parquet scan that
+  * reads a single row group without a row filter decodes its columns as tasks of that runner
+  * (`parallel_column_decode`); with `parallelStrings` too, the Strings of its PLAIN string columns
+  * are built by row ranges as tasks of their own (`parallel_string_decode`). With
+  * `plainStringBytes`, strings without a dictionary are held as their bytes ([[StrVec.ofBytes]]).
+  * `keyFilters` are the build keys of hash joins above, given only to a source that
+  * [[TableSource.takesKeyFilters]]: like `filter`, the source may return rows they reject, as may
+  * it for `stringKeyFilters`, the string build keys over columns it [[TableSource.takesStringKeys]]
+  */
+case class ScanSpec(
+    columns: Option[Seq[String]] = None,
+    filter: Option[ParquetFilter] = None,
+    footerCache: Boolean = false,
+    rowFilter: Option[ParquetFilter] = None,
+    dictionaryCodes: Boolean = false,
+    dictionaryEntries: Boolean = false,
+    lazyStrings: Boolean = false,
+    decodeRunner: Option[TaskRunner] = None,
+    parallelStrings: Boolean = false,
+    plainStringBytes: Boolean = false,
+    keyFilters: Seq[KeyFilter] = Nil,
+    stringKeyFilters: Seq[StringKeyFilter] = Nil
+)
+
+/**
+  * The non-NULL build keys of a hash join over an integer or date (epoch days) column of a probe
+  * scan: probe rows with other keys have no match. `keys` holds them in ascending order when the
+  * build has at most [[KeyFilter.MaxKeys]] distinct keys the filter keeps exactly; otherwise only
+  * their [min, max] range is known
+  */
+case class KeyFilter(column: String, min: Long, max: Long, keys: Option[IndexedSeq[Long]])
+
+object KeyFilter:
+  /** Up to how many build keys a remote probe query lists in `in (...)` */
+  val MaxKeys: Int = 10000
+
+  /**
+    * Up to how many bytes of UTF-8 text, counting each key's quotes and separator, a remote probe
+    * query lists as string keys: the inline limit of small-side shipping
+    */
+  val MaxStringBytes: Int = 256 * 1024
+
+/**
+  * The distinct non-NULL string build keys of a hash join over a string column of a probe scan, in
+  * ascending order: probe rows with other keys have no match. Only builds with at most
+  * [[KeyFilter.MaxKeys]] keys within [[KeyFilter.MaxStringBytes]] give one
+  */
+case class StringKeyFilter(column: String, keys: IndexedSeq[String])
+
+/** A readable table: its columns and a batch iterator over the requested columns */
+trait TableSource:
+  def name: String
+  def schema: Schema
+
+  /** Batches with exactly the requested columns (all columns when not given), in that order */
+  def scan(spec: ScanSpec): Iterator[Batch]
+
+  /** Whether `scan` uses `spec.filter` to skip data; otherwise the filter is ignored */
+  def supportsFilter: Boolean = false
+
+  /** Whether `spec.filter` may refer to this column */
+  def canFilterOn(column: String): Boolean = supportsFilter
+
+  /**
+    * Whether `scan` returns only the rows matching `spec.rowFilter`, decoding the other columns
+    * only for those rows. A source without it never gets a row filter
+    */
+  def supportsRowFilter: Boolean = false
+
+  /** Whether `spec.rowFilter` may compare this column, exactly as the engine compares its values */
+  def canRowFilterOn(column: String): Boolean = false
+
+  /**
+    * Whether `scan` uses [[ScanSpec.keyFilters]] over the columns [[canRowFilterOn]] accepts to
+    * read fewer rows (a remote query lists the keys in its SQL), so that hash joins above give
+    * their probe scans of this source their build keys (`remote_key_filters`). The engine still
+    * tests the rows it gets
+    */
+  def takesKeyFilters: Boolean = false
+
+  /**
+    * Whether `scan` reads fewer rows by [[ScanSpec.stringKeyFilters]] over this string column,
+    * comparing it with each key so that every row equal to a key is returned
+    * (`remote_string_key_filters`). Only for a source that [[takesKeyFilters]]
+    */
+  def takesStringKeys(column: String): Boolean = false
+
+  /**
+    * Whether `scan` uses `In` conjuncts of `spec.filter` over a set of keys to skip the parts (row
+    * groups, or files of other partition values) holding none of them (`key_set_row_groups`), for
+    * the columns [[canRowFilterOn]] accepts. Such conjuncts only skip parts: rows are still tested
+    * by the engine
+    */
+  def supportsKeySetRowGroups: Boolean = supportsRowFilter
+
+  /**
+    * The [min, max] range of an integer (or date, in epoch days) column's non-null values, from
+    * metadata only, for estimating how many rows a range condition keeps. None when unknown
+    */
+  def columnRange(column: String): Option[(Long, Long)] = None
+
+  /**
+    * The [min, max] range of an integer (or date) column's non-null values in each part of the
+    * source (Parquet row groups) holding any, with the part's row count, from metadata only. None
+    * when unknown
+    */
+  def partRanges(column: String): Option[IndexedSeq[ColumnPartRange]] = None
+
+  /** Row count estimate for join ordering */
+  def estimatedRows: Option[Long] = None
+
+  /**
+    * Estimate of the number of distinct non-null values of a column, for join ordering. None when
+    * unknown
+    */
+  def estimatedDistinct(column: String): Option[Double] = None
+
+  /**
+    * The distinct values of a string column in a sample of its rows, with their counts, for
+    * estimating how many rows a condition over the column keeps. None when unknown
+    */
+  def valueCounts(column: String): Option[ValueCounts] = None
+
+  /**
+    * The mean number of consecutive rows sharing a column's value (NULL counting as a value) in a
+    * sample of the rows in storage order, for estimating the groups of filtered rows: the lines of
+    * an order share its customer and date, so a filter keeps or drops them together. None when
+    * unknown
+    */
+  def keyRunLength(column: String): Option[Double] = None
+
+  /**
+    * Column sets declared unique (primary keys included), by column name: no two rows share the
+    * values of all of a set's columns, except rows with a NULL among them ([[noNulls]]). Join
+    * estimates read them, so a source that declares none of its keys is estimated as before; a
+    * source declaring some is taken to declare all of them
+    */
+  def uniqueKeys: Seq[Seq[String]] = Nil
+
+  /**
+    * Whether the column is known to hold no NULL, by the data's statistics, never by a declaration,
+    * which not every write checks. A declared unique key may hold several NULLs, as they never
+    * collide in a unique constraint
+    */
+  def noNulls(column: String): Boolean = false
+
+  /** Foreign keys declared for this source (recorded; join estimates don't read them yet) */
+  def foreignKeys: Seq[ForeignKey] = Nil
+
+  /** EXPLAIN lines of what a scan of this source reads, nested above the scan (at `indent`) */
+  def explainDetail(indent: Int): Option[String] = None
+
+  /** Whether [[scanSplits]] may cut a scan into parts */
+  def canSplit: Boolean = false
+
+  /**
+    * The scan cut into parts that can be read independently and concurrently (e.g. Parquet row
+    * groups), whose batches in part order are the batches of `scan(spec)`. None when the source
+    * can't split, or the scan has a single part
+    */
+  def scanSplits(spec: ScanSpec): Option[ScanSplits] = None
+
+  /**
+    * The scan of a source held in memory as one batch, cut into at most `parts` row ranges, for
+    * pipelines whose per-row work is large (`slice_single_batch_probes`). None for other sources
+    */
+  def sliceSplits(spec: ScanSpec, parts: Int): Option[ScanSplits] = None
+
+  /**
+    * The identity of the data this source reads: sources with equal keys read the same rows, so
+    * that plans over them can be shared. The source itself by default; sources created per
+    * reference of the same file use their path
+    */
+  def key: Any = this
+
+  /**
+    * The values from which another process of the same build re-opens a source reading the same
+    * data ([[SourceDescriptor.open]]). None for a source it can't re-open: data held in memory,
+    * remote files without a pinned version, and sources that hold more than their path
+    */
+  def descriptor: Option[SourceDescriptor] = None
+
+end TableSource
+
+/**
+  * Independently readable parts of a scan; `close` releases what the parts share. `rows` holds the
+  * row count of each part when the source knows it (e.g. from Parquet row-group metadata), and is
+  * empty otherwise. `bytes` holds the estimated bytes reading each part holds at once (a Parquet
+  * row group's decode, [[ScanDecodeBudget.rowGroupBytes]]) when the source knows them, and is empty
+  * otherwise
+  */
+case class ScanSplits(
+    parts: IndexedSeq[() => Iterator[Batch]],
+    close: () => Unit,
+    rows: IndexedSeq[Long] = IndexedSeq.empty,
+    bytes: IndexedSeq[Long] = IndexedSeq.empty
+)
+
+object ScanSplits:
+  /**
+    * One batch cut into at most `parts` row ranges of about equal size, as parts; None for a batch
+    * of fewer than two rows
+    */
+  def slices(batch: Batch, parts: Int): Option[ScanSplits] =
+    val n = math.min(parts, batch.size)
+    Option.when(n > 1) {
+      val bounds = IndexedSeq.tabulate(n + 1)(i => (batch.size.toLong * i / n).toInt)
+      ScanSplits(
+        // Positions into the batch, so that no column is copied until a range's pipeline reads it
+        IndexedSeq.tabulate(n) { i =>
+          val (from, size) = (bounds(i), bounds(i + 1) - bounds(i))
+          () => Iterator.single(batch.take(Array.tabulate(size)(from + _), size))
+        },
+        () => (),
+        IndexedSeq.tabulate(n)(i => (bounds(i + 1) - bounds(i)).toLong)
+      )
+    }
+
+/** The [min, max] range of a column's non-null values in a part of a source, holding `rows` rows */
+case class ColumnPartRange(min: Long, max: Long, rows: Long)
+
+/** An in-memory table */
+class MemTable(
+    val name: String,
+    val schema: Schema,
+    batches: Seq[Batch],
+    override val uniqueKeys: Seq[Seq[String]] = Nil
+) extends TableSource:
+  override def estimatedRows: Option[Long] = Some(batches.map(_.size.toLong).sum)
+
+  // Whether each column asked about so far holds no NULL
+  private val withoutNulls = java.util.concurrent.ConcurrentHashMap[String, Option[Boolean]]()
+
+  override def noNulls(column: String): Boolean =
+    val i = schema.names.indexOf(column)
+    i >= 0 &&
+    Option(withoutNulls.get(column))
+      .flatten
+      .getOrElse {
+        val known = batches.forall { b =>
+          val v = b.column(i)
+          v.nulls == null || !(0 until b.size).exists(v.isNull)
+        }
+        withoutNulls.put(column, Some(known))
+        known
+      }
+
+  def scan(spec: ScanSpec): Iterator[Batch] =
+    spec.columns match
+      case None =>
+        batches.iterator
+      case Some(cols) =>
+        val idx = cols.map(c => schema.names.indexOf(c)).toArray
+        batches.iterator.map(_.select(idx))
+
+end MemTable
+
+/**
+  * A Parquet file, a directory of Parquet files (Hive partitions), or an Iceberg table. With
+  * `footerCache`, planning reads (schema, row count, statistics) of a single file open it through
+  * [[ParquetFooterCache]]; scans do when their [[ScanSpec]] says so. With `folderFiles`, a folder
+  * of plain Parquet files is read as its files' single-file sources ([[ParquetFolder]],
+  * `folder_file_scans`). With `datasetFiles`, a local Iceberg table is read file by file through
+  * uni's dataset reader ([[DatasetFiles]], `dataset_file_scans`), and a folder's files may lack
+  * some of its columns (schema evolution), read as NULLs. With `partitionRowFilters`, a folder of
+  * Hive partitions read as its files takes a row filter, its partition-key conjuncts decided by
+  * each file's values (`partition_row_filters`). With `files` ([[ParquetSource.ofFiles]]), the
+  * source reads that fixed list of local files instead of what `path` lists
+  */
+class ParquetSource(
+    val name: String,
+    val path: String,
+    val footerCache: Boolean = false,
+    val declaredKeys: Seq[Seq[String]] = Nil,
+    val folderFiles: Boolean = true,
+    val datasetFiles: Boolean = true,
+    val partitionRowFilters: Boolean = true,
+    val icebergRowGroups: Boolean = true,
+    val s3: S3Settings = S3Settings.default,
+    perQuery: Boolean = false,
+    val files: Option[IndexedSeq[String]] = None
+) extends TableSource:
+  /**
+    * Whether `path` is on https or an object store, read as [[RemoteFiles]] allows. A fixed list of
+    * an L-Store database's files on an object store reads as a local list does, each file through
+    * the database's store ([[ObjectDatabases]])
+    */
+  val isRemote: Boolean =
+    RemoteAccess.isRemote(path) &&
+      !files.exists(fs => fs.nonEmpty && fs.forall(ObjectDatabases.contains))
+
+  // The version of a single remote file that this source reads, for its whole life
+  private lazy val remoteFile: RemoteFile =
+    if pinnedBy == null then
+      RemoteFiles.open(path, s3)
+    else
+      pinnedBy.remoteFile
+
+  // The source whose version this one reads, when a query reads one file under several names
+  private var pinnedBy: ParquetSource = null
+
+  // The snapshot of a remote dataset that this source reads, for its whole life
+  private lazy val queryTable: RemoteTable =
+    if pinnedBy == null then
+      RemoteTable(path, s3)
+    else
+      pinnedBy.queryTable
+
+  /** The remote dataset, of this query's snapshot when this source is the query's own */
+  private def openRemoteDataset(): ParquetDataset = ParquetSource.openRemoteDataset(
+    path,
+    if perQuery then
+      queryTable
+    else
+      RemoteTable(path, s3)
+  )
+
+  /** This source, reading the version that `other` (of the same path) does */
+  private[engine] def sharing(other: ParquetSource): ParquetSource =
+    val s = ParquetSource(name, path, other.footerCache, declaredKeys, s3 = s3, perQuery = true)
+    s.pinnedBy = other
+    s
+
+  /**
+    * Two sources of the same path and different S3 endpoints, or different versions, aren't the
+    * same data
+    */
+  override def key: Any =
+    if isRemote && isSingleFile then
+      ("parquet", remoteFile.cacheKey, remoteFile.version)
+    else if isRemote then
+      ("parquet", path, s3)
+    else if files.isDefined then
+      ("parquet", path, files.get)
+    else
+      ("parquet", path)
+
+  // Subclasses hold more than these values (a catalog version's statistics, a warehouse)
+  override def descriptor: Option[SourceDescriptor] =
+    Option.when(
+      getClass == classOf[ParquetSource] && !RemoteAccess.isRemote(path) &&
+        !files.exists(_.exists(RemoteAccess.isRemote))
+    ) {
+      SourceDescriptor.Parquet(
+        name,
+        SourceDescriptor.absolute(path),
+        files.map(_.map(SourceDescriptor.absolute)),
+        footerCache,
+        declaredKeys,
+        folderFiles,
+        datasetFiles,
+        partitionRowFilters,
+        icebergRowGroups
+      )
+    }
+
+  /**
+    * A source in a catalog outlives a query, and one of a remote file or table reads one version: a
+    * query reads it through a source of its own
+    */
+  def forQuery(cacheFooters: Boolean): ParquetSource =
+    if isRemote then
+      ParquetSource(name, path, cacheFooters, declaredKeys, s3 = s3, perQuery = true)
+    else
+      this
+
+  // Keys of a sidecar file (`<name>.keys.json`, or `_keys.json` in a folder), read when first asked
+  private lazy val sidecarKeys: TableKeys = TableKeys.forPath(path).over(schema.names)
+
+  /** The keys given at registration, or else those of the data's sidecar key file */
+  override def uniqueKeys: Seq[Seq[String]] =
+    if declaredKeys.nonEmpty then
+      declaredKeys
+    else
+      sidecarKeys.uniqueKeys
+
+  override def foreignKeys: Seq[ForeignKey] = sidecarKeys.foreignKeys
+
+  /** Whether `path` names one Parquet file, rather than a folder or a glob */
+  val isSingleFile: Boolean =
+    if files.isDefined then
+      false
+    else if isRemote then
+      RemoteFiles.isSingleFile(path)
+    else
+      path.endsWith(".parquet") && !path.exists(c => c == '*' || c == '{')
+
+  // When the folder was last listed (System.nanoTime), how long until it is listed again, its
+  // listing, its files, and the ParquetSource.folderAppends it was listed at
+  @volatile
+  private var checkedFolder: (Long, Long, Option[FolderListing], Option[FolderFiles], Long) = null
+
+  /**
+    * The files of a folder of Parquet files (plain, or Hive partitions), read as single-file
+    * sources ([[ParquetFolder]], `folder_file_scans`), or of an Iceberg table, read one by one
+    * through uni's dataset reader ([[DatasetFiles]], `dataset_file_scans`); None for a single file,
+    * or a folder that uni's dataset reader reads. An Iceberg table is reopened whenever it is
+    * listed again, since its deletes may change while its files don't. A source in a catalog
+    * outlives a query, so the folder is listed again after [[ParquetSource.VersionRecheckNanos]],
+    * or [[ParquetSource.FolderRecheckFactor]] times as long as listing it took if longer (TPC-DS
+    * store_sales in 1823 date partitions takes ~125 ms to list), and its files are reopened only
+    * when the listing changed
+    */
+  private[catalog] def folder: Option[FolderFiles] =
+    if files.isDefined then
+      checkFiles()
+      listedFiles
+    else if !mayReadAsFiles then
+      None
+    else
+      val now     = VersionClock.nanoTime()
+      val checked = checkedFolder
+      // Read before listing, so an append during the listing has the folder listed again
+      val writes = ParquetSource.folderAppends.get()
+      if checked != null && checked._5 == writes && now - checked._1 < checked._2 then
+        checked._4
+      else
+        val start              = System.nanoTime()
+        var took               = 0L
+        val (listing, current) =
+          try
+            val (l, ds) = ParquetFolder.listing(path)
+            took = System.nanoTime() - start
+            if checked != null && checked._3.contains(l) && checked._4.forall(_.reusable) then
+              ds.close()
+              (Some(l), checked._4)
+            else
+              val f =
+                try
+                  openFiles(
+                    l,
+                    ds,
+                    if checked == null then
+                      None
+                    else
+                      checked._4
+                  )
+                catch
+                  case e: Throwable =>
+                    ds.close()
+                    throw e
+              if f.isEmpty then
+                ds.close()
+              // A replaced folder's dataset only picks files, and a local dataset's per-file
+              // readers (withFiles) keep their own files open: no scan reads through it
+              if checked != null then
+                checked._4.foreach(_.close())
+              (Some(l), f)
+          catch
+            case _: Exception =>
+              (None, None)
+        checkedFolder = (
+          VersionClock.nanoTime(),
+          math.max(ParquetSource.VersionRecheckNanos, ParquetSource.FolderRecheckFactor * took),
+          listing,
+          current,
+          writes
+        )
+        current
+      end if
+
+  /**
+    * Called before a fixed file list is opened; a catalog that records its files' sizes overrides
+    * it to fail with a clear error before a footer of a truncated or missing file is read
+    */
+  protected def checkFiles(): Unit = ()
+
+  // A fixed file list is listed and its files opened once, as a folder is
+  private lazy val listedFiles: Option[FolderFiles] =
+    if !folderFiles then
+      None
+    else
+      try
+        val (l, ds) = ParquetFolder.listing(openLocalDataset())
+        val f       =
+          try
+            openListed(l, ds)
+          catch
+            case e: Throwable =>
+              ds.close()
+              throw e
+        if f.isEmpty then
+          ds.close()
+        f
+      catch
+        case _: Exception if !mustReadAsFiles =>
+          None
+
+  /**
+    * The files of a fixed file list's listing `l` as a folder's single files; a catalog that maps
+    * each file's columns to the table's overrides it
+    */
+  private[catalog] def openListed(l: FolderListing, ds: ParquetDataset): Option[FolderFiles] =
+    ParquetFolder.open(name, l, ds, footerCache, schema, columnTypes, datasetFiles)
+
+  /**
+    * Whether a fixed file list must be read file by file, failing rather than falling back to uni's
+    * dataset reader, which matches columns by name
+    */
+  private[catalog] def mustReadAsFiles: Boolean = false
+
+  /** The local dataset of the file list, or of what `path` lists */
+  private def openLocalDataset(): ParquetDataset =
+    files match
+      case Some(fs) =>
+        checkFiles()
+        ParquetSource.openFiles(fs)
+      case None =>
+        ParquetSource.openDataset(path)
+
+  // Whether `path` may be a folder or table read file by file, decided without listing it
+  private lazy val mayReadAsFiles: Boolean =
+    !isSingleFile && (
+      folderFiles && ParquetFolder.mayBePlain(path) ||
+        datasetFiles && ParquetFolder.mayReadAsFiles(path)
+    )
+
+  /**
+    * An Iceberg table's files read through `ds` file by file, or a plain or Hive-partitioned
+    * folder's files as single-file sources. An Iceberg table read as plain files reuses
+    * `previous`'s file sources (and their footers) when its listing is unchanged
+    */
+  private def openFiles(
+      l: FolderListing,
+      ds: ParquetDataset,
+      previous: Option[FolderFiles]
+  ): Option[FolderFiles] =
+    if ParquetSource.isIcebergPath(path) then
+      if !datasetFiles then
+        None
+      else
+        // With iceberg_row_groups, files that read as plain files are a folder's single files;
+        // their partition columns are in the files
+        val plain =
+          if icebergRowGroups && ds.files.nonEmpty && ds.files.forall(ds.readsAsPlainFile) then
+            val listing = FolderListing(l.files)
+            val reuse   =
+              previous match
+                case Some(p: ParquetFolder) if p.listing == listing =>
+                  p.files
+                case _ =>
+                  IndexedSeq.empty
+            // A footer the single-file reader can't open leaves the table to DatasetFiles
+            try
+              ParquetFolder.open(
+                name,
+                listing,
+                ds,
+                footerCache,
+                schema,
+                columnTypes,
+                evolved = true,
+                table = true,
+                reuse
+              )
+            catch
+              case _: Exception =>
+                None
+          else
+            None
+        plain.orElse(DatasetFiles.open(l, ds, schema))
+    else if folderFiles && ds.tableProperties.isEmpty then
+      // Files lacking some of the folder's columns only with dataset_file_scans
+      ParquetFolder.open(name, l, ds, footerCache, schema, columnTypes, evolved = datasetFiles)
+    else
+      None
+
+  /**
+    * The top-level columns' names with their Parquet physical and logical types (a nested column's
+    * engine type), which a folder's files must share to be read as single files
+    */
+  private[catalog] lazy val columnTypes: IndexedSeq[(String, Any)] =
+    parquetSchema
+      .fields
+      .map {
+        case p: ParquetField.Primitive =>
+          (p.name, (p.physicalType, p.logicalType, p.isRepeated))
+        case f =>
+          (f.name, ParquetSource.ptypeOf(f))
+      }
+      .toIndexedSeq
+
+  /** This source without `folderFiles`: a folder is read through uni's dataset reader */
+  lazy val withoutFolderFiles: ParquetSource =
+    if isSingleFile || isRemote || !folderFiles then
+      this
+    else
+      ParquetSource(
+        name,
+        path,
+        footerCache,
+        declaredKeys,
+        folderFiles = false,
+        datasetFiles,
+        partitionRowFilters,
+        icebergRowGroups,
+        s3,
+        files = files
+      )
+
+  /** This source without `datasetFiles`: an Iceberg table is read through uni's dataset reader */
+  lazy val withoutDatasetFiles: ParquetSource =
+    if isSingleFile || isRemote || !datasetFiles then
+      this
+    else
+      ParquetSource(
+        name,
+        path,
+        footerCache,
+        declaredKeys,
+        folderFiles,
+        datasetFiles = false,
+        partitionRowFilters,
+        icebergRowGroups,
+        s3,
+        files = files
+      )
+
+  /** This source without `partitionRowFilters`: a partitioned folder takes no row filter */
+  lazy val withoutPartitionRowFilters: ParquetSource =
+    if isSingleFile || isRemote || !folderFiles || !partitionRowFilters then
+      this
+    else
+      ParquetSource(
+        name,
+        path,
+        footerCache,
+        declaredKeys,
+        folderFiles,
+        datasetFiles,
+        partitionRowFilters = false,
+        icebergRowGroups,
+        s3,
+        files = files
+      )
+
+  /**
+    * This source without `icebergRowGroups`: an Iceberg table is read file by file through uni's
+    * dataset reader even when its files read as plain files
+    */
+  lazy val withoutIcebergRowGroups: ParquetSource =
+    if isSingleFile || isRemote || files.isDefined || !icebergRowGroups then
+      this
+    else
+      ParquetSource(
+        name,
+        path,
+        footerCache,
+        declaredKeys,
+        folderFiles,
+        datasetFiles,
+        partitionRowFilters,
+        icebergRowGroups = false,
+        s3,
+        files = files
+      )
+
+  /** Open the single file, through the footer cache when `cached` */
+  private def openFile(cached: Boolean): ParquetFooterCache.Opened =
+    if isRemote then
+      remoteFile.open(cached)
+    else if cached then
+      ParquetFooterCache.open(path)
+    else
+      ParquetFooterCache.Opened(Parquet.open(path), None, false)
+
+  /** The footer key-value metadata of a single file; empty for a folder */
+  private[catalog] lazy val keyValueMetadata: Map[String, String] =
+    if isSingleFile then
+      val f = openFile(footerCache).file
+      try f.keyValueMetadata
+      finally f.close()
+    else
+      Map.empty
+
+  private[catalog] lazy val parquetSchema: ParquetSchema =
+    if isSingleFile then
+      val f = openFile(footerCache).file
+      try f.schema
+      finally f.close()
+    else
+      val ds =
+        if isRemote then
+          openRemoteDataset()
+        else
+          openLocalDataset()
+      try
+        ds.schema
+      catch
+        case e: Exception if isRemote =>
+          throw RemoteFiles.datasetError(path, e)
+      finally
+        ds.close()
+
+  lazy val schema: Schema = readSchema
+
+  /** The columns, from the first file's footer */
+  protected def readSchema: Schema = Schema(
+    parquetSchema.fields.map(f => Field(f.name, ParquetSource.ptypeOf(f), List(name)))
+  )
+
+  /** The top-level columns' names and types, those of nested columns included */
+  def columnDataTypes: IndexedSeq[(String, DataType)] =
+    parquetSchema.fields.map(f => (f.name, ParquetTypes.dataTypeOf(f))).toIndexedSeq
+
+  override def supportsFilter: Boolean = true
+
+  /**
+    * UINT64 columns are read as decimals, while uni compares their statistics as signed longs, so a
+    * filter on them could skip row groups holding matching rows. UUID columns are read as their
+    * text while their statistics hold the 16 bytes
+    */
+  override def canFilterOn(column: String): Boolean = parquetSchema
+    .field(column)
+    .forall {
+      case p: ParquetField.Primitive =>
+        !ParquetSource.isUnsignedLong(p) && !ParquetSource.isUuid(p)
+      case _ =>
+        true
+    }
+
+  /**
+    * Single files, and folders read as their files but schema-evolved ones (partitioned ones with
+    * `partitionRowFilters`; an Iceberg table read file by file filters each file's rows through
+    * uni's dataset reader); otherwise uni's dataset reader still filters rows after decoding them
+    */
+  override def supportsRowFilter: Boolean =
+    isSingleFile ||
+      folder.exists {
+        case f: ParquetFolder =>
+          f.rowFilters || (partitionRowFilters && f.partitionRowFilters)
+        case f =>
+          f.rowFilters
+      }
+
+  /**
+    * A folder or Iceberg table too: uni skips each file's row groups by the row-group filter, and
+    * the files whose partition value isn't in the set
+    */
+  override def supportsKeySetRowGroups: Boolean = true
+
+  /**
+    * Top-level primitive columns that uni's row filter compares as the engine compares their
+    * values: signed integers, dates, booleans, MILLIS or MICROS timestamps (the engine floors NANOS
+    * to micros, while uni would compare the nanos), and strings
+    */
+  override def canRowFilterOn(column: String): Boolean = parquetSchema
+    .fields
+    .find(_.name == column)
+    .exists {
+      case p: ParquetField.Primitive if !p.isRepeated =>
+        (p.physicalType, p.logicalType) match
+          case (PhysicalType.BOOLEAN, None) =>
+            true
+          case (PhysicalType.INT32 | PhysicalType.INT64, None) =>
+            true
+          case (PhysicalType.INT32 | PhysicalType.INT64, Some(LogicalType.Integer(_, true))) =>
+            true
+          case (PhysicalType.INT32, Some(LogicalType.Date)) =>
+            true
+          case (PhysicalType.INT64, Some(LogicalType.Timestamp(_, unit))) =>
+            unit == TimeUnit.MILLIS || unit == TimeUnit.MICROS
+          case (PhysicalType.BYTE_ARRAY, None | Some(LogicalType.String | LogicalType.Enum)) =>
+            true
+          case _ =>
+            false
+      case _ =>
+        false
+    }
+
+  // Column statistics of the single file, summed over its row groups, read once per source
+  private lazy val fileStatistics: Map[String, ColumnStatistics] =
+    try
+      val opened = openFile(footerCache)
+      try opened.columnStatistics
+      finally opened.file.close()
+    catch
+      case _: Exception =>
+        Map.empty
+
+  /**
+    * From the file's column statistics, for signed integer and date columns (canFilterOn excludes
+    * UINT64, whose statistics are ordered unsigned)
+    */
+  override def columnRange(column: String): Option[(Long, Long)] =
+    def asLong(v: Any): Option[Long] =
+      v match
+        case i: Int =>
+          Some(i.toLong)
+        case l: Long =>
+          Some(l)
+        case d: java.time.LocalDate =>
+          Some(d.toEpochDay)
+        case _ =>
+          None
+    schema.fields.find(_.name == column).map(_.ptype) match
+      case Some(PType.Int32 | PType.Int64 | PType.Date) if isSingleFile && canFilterOn(column) =>
+        for
+          s   <- fileStatistics.get(column)
+          min <- s.min.flatMap(asLong)
+          max <- s.max.flatMap(asLong)
+        yield (min, max)
+      case Some(PType.Int32 | PType.Int64 | PType.Date) if !isSingleFile =>
+        folder.flatMap(_.columnRange(column))
+      case _ =>
+        None
+
+  // The row groups of the single file, read once per source
+  private lazy val rowGroupMeta: IndexedSeq[format.RowGroupMeta] =
+    try
+      val opened = openFile(footerCache)
+      try opened.file.rowGroups
+      finally opened.file.close()
+    catch
+      case _: Exception =>
+        IndexedSeq.empty
+
+  /**
+    * From the statistics of each row group, for the columns [[columnRange]] covers. Row groups
+    * holding only nulls are left out; None when any other row group lacks statistics
+    */
+  override def partRanges(column: String): Option[IndexedSeq[ColumnPartRange]] =
+    if columnRange(column).isEmpty then
+      return None
+    if !isSingleFile then
+      return folder.flatMap(_.partRanges(column))
+    parquetSchema.field(column) match
+      case Some(p: ParquetField.Primitive) if rowGroupMeta.nonEmpty =>
+        val n =
+          p.physicalType match
+            case PhysicalType.INT32 =>
+              4
+            case _ =>
+              8
+        val ranges = rowGroupMeta.map { rg =>
+          rg.columns
+            .lift(p.columnIndex)
+            .flatMap { c =>
+              c.statistics
+                .flatMap { s =>
+                  if s.nullCount.contains(c.numValues) then
+                    Some(None)
+                  else
+                    for
+                      min <- s.min
+                      if min.length == n
+                      max <- s.max
+                      if max.length == n
+                    yield Some(
+                      ColumnPartRange(
+                        DecimalStats.littleEndian(min, n),
+                        DecimalStats.littleEndian(max, n),
+                        rg.numRows
+                      )
+                    )
+                }
+            }
+        }
+        if ranges.exists(_.isEmpty) then
+          None
+        else
+          Some(ranges.flatMap(_.get))
+      case _ =>
+        None
+    end match
+
+  end partRanges
+
+  /** By the null counts of every row group of the single file, or of every file of the folder */
+  override def noNulls(column: String): Boolean =
+    if isSingleFile then
+      fileHasNoNulls(column)
+    else
+      folder.exists(_.noNulls(column))
+
+  // From the footer of a local file as it is now, not as this source first read it: the file may
+  // have been rewritten since
+  private def fileHasNoNulls(column: String): Boolean =
+    if isRemote then
+      remoteNoNulls(column)
+    else
+      try
+        val f = ParquetFooterCache.open(path).file
+        try ParquetSource.hasNoNulls(f, column)
+        finally f.close()
+      catch
+        case _: Exception =>
+          false
+
+  // From the footer of the one version this source reads, opened once. A failure or a cancel is the
+  // query's, and the next call reads again
+  private lazy val remoteNoNulls: Set[String] =
+    val f = openFile(footerCache).file
+    try schema.names.filter(ParquetSource.hasNoNulls(f, _)).toSet
+    finally f.close()
+
+  override def estimatedRows: Option[Long] =
+    if isSingleFile then
+      fileRows
+    else
+      folder.flatMap(_.estimatedRows)
+
+  private lazy val fileRows: Option[Long] =
+    try
+      if isSingleFile then
+        val f = openFile(footerCache).file
+        try Some(f.numRows)
+        finally f.close()
+      else
+        None
+    catch
+      case _: Exception =>
+        None
+
+  /**
+    * Integer and date columns: the width of the [min, max] range in the file statistics, at most
+    * the non-null count. Strings of files up to [[ParquetSource.DistinctScanLimit]] rows: counted
+    * by reading the column once, as DuckDB keeps distinct-count statistics for join ordering.
+    * Estimates are cached per file version (see [[ParquetSource.MaxDistinctEntries]]); a file
+    * [[ParquetFooterCache]] wouldn't cache is estimated once per source (a source lives for one
+    * query)
+    */
+  override def estimatedDistinct(column: String): Option[Double] =
+    cachedPerVersion(column, ParquetSource.DistinctStat)(computeDistinct(column))
+
+  /**
+    * Strings of a single file: counted in up to [[ParquetSource.ValueSampleRowGroups]] row groups
+    * spread over the file, until [[ParquetSource.ValueSampleRows]] rows, and per Parquet dictionary
+    * code where the pages are dictionary-encoded. None for a column with more than
+    * [[ParquetSource.MaxSampleValues]] distinct values in the sample. Cached per file version as
+    * [[estimatedDistinct]] is
+    */
+  override def valueCounts(column: String): Option[ValueCounts] =
+    if !schema.fields.exists(f => f.name == column && f.ptype == PType.Str) then
+      None
+    else
+      cachedPerVersion(column, ParquetSource.ValueCountsStat)(computeValueCounts(column))
+
+  /**
+    * Integer, date and string columns of a single file: measured in the row groups that
+    * [[valueCounts]] samples. Cached per file version as [[estimatedDistinct]] is
+    */
+  override def keyRunLength(column: String): Option[Double] =
+    if !schema
+        .fields
+        .exists(f =>
+          f.name == column && (
+            f.ptype == PType.Int32 || f.ptype == PType.Int64 || f.ptype == PType.Date ||
+              f.ptype == PType.Str
+          )
+        )
+    then
+      None
+    else
+      cachedPerVersion(column, ParquetSource.RunLengthStat)(computeRunLength(column))
+
+  /**
+    * A statistic `stat` of `column`, computed once per file version and shared by the sources of
+    * the file (an LRU per statistic, [[ParquetSource.MaxDistinctEntries]] distinct estimates and
+    * [[ParquetSource.MaxValueCountsEntries]] value samples); a file [[ParquetFooterCache]] wouldn't
+    * cache is computed once per source (a source lives for one query)
+    */
+  private def cachedPerVersion[A](column: String, stat: String)(compute: => Option[A]): Option[A] =
+    if !isSingleFile then
+      // A folder read as its files: once per listing
+      folder.flatMap(_.cached(column, stat)(compute))
+    else
+      fileVersion() match
+        case None =>
+          // A file whose rewrites can't be told apart: not shared with other queries
+          localStats
+            .synchronized(localStats.getOrElseUpdate((column, stat), compute))
+            .asInstanceOf[Option[A]]
+        case Some(v) =>
+          ParquetSource.cachedStat(statPath, column, stat, v) match
+            case Some(d) =>
+              d.asInstanceOf[Option[A]]
+            case None =>
+              // Computed outside the lock, so that a scan doesn't block other planners
+              val d = compute
+              ParquetSource.putStat(statPath, column, stat, v, d)
+              d
+
+  // What the statistics of this file are cached under: a remote file's version is its ETag
+  private lazy val statPath: String =
+    if isRemote then
+      s"${remoteFile.cacheKey} ${remoteFile.version.etag.getOrElse("")}"
+    else
+      path
+
+  // The file version (None: not trusted) and when it was read (VersionClock)
+  @volatile
+  private var checkedVersion: (Long, Option[(Long, Long)]) = null
+
+  /**
+    * The version (size, last-modified) of the file, read again at most every
+    * [[ParquetSource.VersionRecheckNanos]]: join ordering asks for estimates thousands of times per
+    * query (TPC-DS q64, 18 joins), and a stat each time took most of the planning time. Read before
+    * computing an estimate, so that the entry describes the file read or an older version
+    */
+  private def fileVersion(): Option[(Long, Long)] =
+    val now     = VersionClock.nanoTime()
+    val checked = checkedVersion
+    if isRemote then
+      val v = remoteFile.version
+      v.strongETag.map(_ => (v.size, 0L))
+    else if checked != null && now - checked._1 < ParquetSource.VersionRecheckNanos then
+      checked._2
+    else
+      val v = ParquetFooterCache
+        .fileVersion(path)
+        .filterNot((_, mtime) => ParquetFooterCache.isRecentWrite(mtime))
+      checkedVersion = (now, v)
+      v
+
+  // Estimates of a file without a trusted version, kept for this source only
+  private val localStats = scala.collection.mutable.HashMap.empty[(String, String), Option[Any]]
+
+  private def computeValueCounts(column: String): Option[ValueCounts] =
+    try
+      ValueCounts.count(
+        sampleColumn(column, ParquetSource.ValueSampleRowGroups),
+        ParquetSource.MaxSampleValues
+      )
+    catch
+      case _: Exception =>
+        None
+
+  private def computeRunLength(column: String): Option[Double] =
+    try
+      var rows = 0L
+      var runs = 0L
+      sampleColumn(column, ParquetSource.ValueSampleRowGroups).foreach { b =>
+        if b.size > 0 then
+          // A run starts at each row group's first row: the sampled groups aren't adjacent
+          val v = b.column(0)
+          rows += b.size
+          runs += 1
+          var i = 1
+          while i < b.size do
+            if v.isNull(i) != v.isNull(i - 1) || !v.isNull(i) && v.get(i) != v.get(i - 1) then
+              runs += 1
+            i += 1
+      }
+      Option.when(runs > 0)(rows.toDouble / runs)
+    catch
+      case _: Exception =>
+        None
+
+  /**
+    * Column `column` of up to `samples` row groups spread over the file (or over a folder's files,
+    * [[ParquetFolder.sampleColumn]]), as [[sampleBatches]] reads them
+    */
+  private[catalog] def sampleColumn(column: String, samples: Int): Iterator[Batch] =
+    folder match
+      case Some(d) =>
+        d.sampleColumn(column, samples)
+      case None =>
+        val f = openFile(footerCache).file
+        try sampleBatches(f, column, samples).toVector.iterator
+        finally f.close()
+
+  /** The single file's row group count */
+  private[catalog] def rowGroupCount: Int = rowGroupMeta.size
+
+  /** Column `column` of the single file's row groups `groups`, read for sampling */
+  private[catalog] def sampleRowGroups(column: String, groups: Seq[Int]): Iterator[Batch] =
+    val f = openFile(footerCache).file
+    try
+      val (cols, types, options) = readOptions(ScanSpec(Some(Seq(column))))
+      groups
+        .map(g =>
+          ParquetSource.toBatch(f.readRowGroup(g, options), cols, types, dictionaryCodes = true)
+        )
+        .iterator
+    finally
+      f.close()
+
+  /**
+    * Column `column` of up to `samples` row groups spread over the file, until
+    * [[ParquetSource.ValueSampleRows]] rows, string pages as dictionary codes where they are
+    * dictionary-encoded
+    */
+  private def sampleBatches(f: ParquetFile, column: String, samples: Int): Iterator[Batch] =
+    val groups = f.rowGroups
+    val n      = groups.size
+    val picks  = math.min(n, samples)
+    // Spread over the file: generated and appended data is often ordered by a key
+    val picked                 = (0 until picks).map(i => (i.toLong * n / picks).toInt).distinct
+    val (cols, types, options) = readOptions(ScanSpec(Some(Seq(column))))
+    var sampled                = 0L
+    picked
+      .iterator
+      .takeWhile(_ => sampled < ParquetSource.ValueSampleRows)
+      .map { g =>
+        sampled += groups(g).numRows
+        ParquetSource.toBatch(f.readRowGroup(g, options), cols, types, dictionaryCodes = true)
+      }
+
+  private def computeDistinct(column: String): Option[Double] =
+    try
+      if !isSingleFile then
+        // A folder read as its files: their null counts aren't summed, so every row counts
+        folder
+          .flatMap(_.partitionDistinct(column))
+          .orElse(estimatedRows.flatMap(rows => distinctOf(column, rows, rows.toDouble)))
+      else
+        val opened = openFile(footerCache)
+        val f      = opened.file
+        try
+          val rows    = f.numRows
+          val stats   = opened.columnStatistics.get(column)
+          val nonNull = stats.flatMap(_.numNulls).map(n => rows - n).getOrElse(rows).toDouble
+          distinctOf(column, rows, nonNull)
+        finally
+          f.close()
+    catch
+      case _: Exception =>
+        None
+
+  /** [[estimatedDistinct]] of a column of `rows` rows, `nonNull` of them not null */
+  private def distinctOf(column: String, rows: Long, nonNull: Double): Option[Double] =
+    schema.fields.find(_.name == column).map(_.ptype) match
+      case Some(PType.Int32 | PType.Int64 | PType.Date) =>
+        columnRange(column).map((min, max) => math.min(nonNull, max.toDouble - min.toDouble + 1))
+      case Some(PType.Str) if rows <= ParquetSource.DistinctScanLimit =>
+        val seen = scala.collection.mutable.HashSet.empty[Any]
+        scan(ScanSpec(Some(Seq(column)), footerCache = footerCache)).foreach { b =>
+          val v = b.columns(0)
+          var i = 0
+          while i < b.size do
+            val x = v.get(i)
+            if x != null then
+              seen += x
+            i += 1
+        }
+        Some(math.max(1.0, seen.size.toDouble))
+      case _ =>
+        None
+
+  private def readOptions(spec: ScanSpec): (Seq[String], Seq[PType], ParquetReadOptions) =
+    ParquetSource.readOptions(schema, spec)
+
+  override def canSplit: Boolean = isSingleFile || folder.isDefined
+
+  /** One part per row group the filter doesn't skip (in every file of a [[folder]]) */
+  override def scanSplits(spec: ScanSpec): Option[ScanSplits] =
+    if !isSingleFile then
+      folder.flatMap(_.scanSplits(spec))
+    else
+      val (cols, types, options) = readOptions(spec)
+      val f                      = openFile(spec.footerCache).file
+      val groups                 =
+        try
+          ParquetSource.selectRowGroups(f, spec, options)
+        catch
+          case e: Throwable =>
+            f.close()
+            throw e
+      if groups.size <= 1 then
+        f.close()
+        None
+      else
+        val parts = groups.map { g => () =>
+          Iterator.single(
+            ParquetSource.toBatch(
+              f.readRowGroup(g, options),
+              cols,
+              types,
+              spec.dictionaryCodes,
+              spec.lazyStrings,
+              spec.plainStringBytes
+            )
+          )
+        }
+        val meta = f.rowGroups
+        val read = cols.toSet
+        Some(
+          ScanSplits(
+            parts,
+            () => f.close(),
+            groups.map(g => meta(g).numRows),
+            groups.map(g => ParquetSource.decodeBytes(meta(g), read))
+          )
+        )
+
+  /**
+    * The single file's row groups that `spec` doesn't skip, with their row counts and estimated
+    * decode bytes ([[ParquetSource.decodeBytes]])
+    */
+  private[catalog] def selectedRowGroups(spec: ScanSpec): IndexedSeq[(Int, Long, Long)] =
+    val f = openForScan(spec)
+    try
+      val meta              = f.rowGroups
+      val (cols, _, option) = readOptions(spec)
+      val read              = cols.toSet
+      ParquetSource
+        .selectRowGroups(f, spec, option)
+        .map(g => (g, meta(g).numRows, ParquetSource.decodeBytes(meta(g), read)))
+    finally
+      f.close()
+
+  /** The single file, opened for a scan with `spec` */
+  def openForScan(spec: ScanSpec): ParquetFile = openFile(spec.footerCache).file
+
+  /** Row group `g` of `f` (this single file), read with `spec` */
+  def readRowGroup(f: ParquetFile, g: Int, spec: ScanSpec): Batch =
+    val (cols, types, options) = readOptions(spec)
+    ParquetSource.toBatch(
+      f.readRowGroup(g, options),
+      cols,
+      types,
+      spec.dictionaryCodes,
+      spec.lazyStrings,
+      spec.plainStringBytes
+    )
+
+  def scan(spec: ScanSpec): Iterator[Batch] =
+    val (cols, types, options)       = readOptions(spec)
+    def batch(b: ColumnBatch): Batch = ParquetSource.toBatch(
+      b,
+      cols,
+      types,
+      spec.dictionaryCodes,
+      spec.lazyStrings,
+      spec.plainStringBytes
+    )
+    if isSingleFile then
+      val f                   = openFile(spec.footerCache).file
+      val it: Iterator[Batch] =
+        try
+          parallelDecode(f, spec, cols, options) match
+            case Some(b) =>
+              Iterator.single(b)
+            case None if spec.filter.exists(DecimalStats.hasDecimalCompare(_, f.schema)) =>
+              // Read only the row groups the decimal statistics don't skip either
+              ParquetSource
+                .selectRowGroups(f, spec, options)
+                .iterator
+                .map(g => batch(f.readRowGroup(g, options)))
+            case None =>
+              f.readBatches(options).map(batch)
+        catch
+          case e: Throwable =>
+            f.close()
+            throw e
+      ParquetSource.closing(it, () => f.close())
+    else
+      // A partitioned folder's files lack its partition columns: uni's dataset reader adds them
+      folder.flatMap(_.scanFiles(spec)) match
+        case Some(it) =>
+          it
+        case None =>
+          val ds =
+            if isRemote then
+              openRemoteDataset()
+            else
+              openLocalDataset()
+          val batches = ds.readBatches(options).map(batch)
+          ParquetSource.closing(
+            if isRemote then
+              RemoteFiles.guarded(path, batches)
+            else
+              batches
+            ,
+            () => ds.close()
+          )
+    end if
+
+  end scan
+
+  /**
+    * The only row group `f` reads for `spec`, decoded by tasks of `spec.decodeRunner`
+    * (`parallel_column_decode`) when there is no row filter and its columns make more than one task
+    * ([[ParquetSource.decodeTasks]]); None to read it as before
+    */
+  private def parallelDecode(
+      f: ParquetFile,
+      spec: ScanSpec,
+      cols: Seq[String],
+      options: ParquetReadOptions
+  ): Option[Batch] = spec
+    .decodeRunner
+    .filter(r => r.parallelism > 1 && cols.size > 1 && spec.rowFilter.isEmpty)
+    .flatMap { runner =>
+      val groups = ParquetSource.selectRowGroups(f, spec, options)
+      if groups.size == 1 then
+        val tasks = ParquetSource.decodeTasks(f.rowGroups(groups.head), cols)
+        Option.when(tasks.size > 1)(
+          readColumnsInParallel(f, groups.head, spec, cols, tasks, runner)
+        )
+      else
+        None
+    }
+
+  /**
+    * Row group `g` of `f` read with one task of `runner` per group of column positions in `tasks`
+    * ([[ParquetSource.decodeTasks]], `parallel_column_decode`): each task decompresses and decodes
+    * its column chunks and builds their engine vectors, the calling thread taking the first. Only
+    * for a read without a row filter, so that every column holds the same rows
+    */
+  private def readColumnsInParallel(
+      f: ParquetFile,
+      g: Int,
+      spec: ScanSpec,
+      cols: Seq[String],
+      tasks: IndexedSeq[IndexedSeq[Int]],
+      runner: TaskRunner
+  ): Batch =
+    val vecs = new Array[Vec](cols.size)
+    // PLAIN string columns whose Strings are built afterwards by row ranges
+    val plain = new Array[ColumnVector.BinaryColumn](cols.size)
+    TaskRunner.inParallel(runner, tasks.size) { t =>
+      val positions          = tasks(t)
+      val (names, types, op) = readOptions(spec.copy(columns = Some(positions.map(cols))))
+      val b                  = f.readRowGroup(g, op)
+      positions
+        .indices
+        .foreach { k =>
+          b.column(names(k)) match
+            case x: ColumnVector.BinaryColumn
+                if spec.parallelStrings && !spec.plainStringBytes && types(k) == PType.Str &&
+                  x.dictionarySize == 0 && x.size >= 2 * ParquetSource.StringRangeRows &&
+                  !ParquetSource.isUuid(x.field) =>
+              plain(positions(k)) = x
+            case c =>
+              vecs(positions(k)) = ParquetSource.toVec(
+                c,
+                types(k),
+                spec.dictionaryCodes,
+                spec.lazyStrings,
+                spec.plainStringBytes
+              )
+        }
+    }
+    ParquetSource.buildStrings(plain, vecs, runner)
+    Batch(vecs, f.rowGroups(g).numRows.toInt)
+
+  end readColumnsInParallel
+
+end ParquetSource
+
+object ParquetSource:
+  /** Whether the null counts of every row group say that `column` holds no NULL */
+  private def hasNoNulls(f: ParquetFile, column: String): Boolean =
+    f.schema.field(column) match
+      case Some(p: ParquetField.Primitive) if !p.isRepeated =>
+        f.rowGroups.nonEmpty &&
+        f.rowGroups
+          .forall(
+            _.columns.lift(p.columnIndex).flatMap(_.statistics).exists(_.nullCount.contains(0L))
+          )
+      case _ =>
+        false
+
+  /**
+    * At least how many uncompressed bytes of column chunks a task decoding part of a single row
+    * group takes (`parallel_column_decode`): a smaller task costs more than it saves. TPC-DS q06
+    * read item's three small columns (~1.5 MB at SF10) with 8% more CPU as one task per column
+    */
+  val ParallelDecodeMinBytes: Long = 2L * 1024 * 1024
+
+  /** The rows of a range of a PLAIN string column whose Strings one task builds */
+  val StringRangeRows: Int = 16384
+
+  /**
+    * Set `vecs(i)` to the strings of each non-null `plain(i)`, PLAIN binary columns, built by
+    * ranges of [[StringRangeRows]] rows as tasks of `runner` (`parallel_string_decode`): the UTF-8
+    * decoding of one long string column otherwise runs on one thread after the other columns
+    */
+  def buildStrings(
+      plain: Array[ColumnVector.BinaryColumn],
+      vecs: Array[Vec],
+      runner: TaskRunner
+  ): Unit =
+    val cols = plain.indices.filter(plain(_) != null)
+    if cols.nonEmpty then
+      val out    = cols.map(i => new Array[String](plain(i).size))
+      val ranges =
+        for
+          j    <- cols.indices
+          from <- 0 until plain(cols(j)).size by StringRangeRows
+        yield (j, from)
+      TaskRunner.inParallel(runner, ranges.size) { r =>
+        val (j, from) = ranges(r)
+        val x         = plain(cols(j))
+        val nulls     = x.nullFlags
+        val to        = math.min(x.size, from + StringRangeRows)
+        val strs      = out(j)
+        var i         = from
+        while i < to do
+          if nulls == null || !nulls(i) then
+            strs(i) = x.getString(i)
+          i += 1
+      }
+      cols.indices.foreach(j => vecs(cols(j)) = StrVec(out(j), plain(cols(j)).nullFlags))
+
+  /**
+    * The estimated bytes of decoding the column chunks of `cols` in row group `meta`
+    * ([[ScanDecodeBudget.rowGroupBytes]]); a nested column counts all its leaves
+    */
+  def decodeBytes(meta: RowGroupMeta, read: Set[String]): Long =
+    var c = 0L
+    var u = 0L
+    var n = 0
+    meta
+      .columns
+      .foreach { x =>
+        if read(x.path.head) then
+          c += x.totalCompressedSize
+          u += x.totalUncompressedSize
+          n += 1
+      }
+    ScanDecodeBudget.rowGroupBytes(c, u, meta.numRows, n)
+
+  /**
+    * The positions of `cols` grouped into the tasks decoding row group `meta` in parallel, largest
+    * first: a column of at least [[ParallelDecodeMinBytes]] (uncompressed) is a task of its own,
+    * and smaller ones share tasks of about that size, the last joining the one before when it is
+    * smaller. One task (or none) means decoding on one thread
+    */
+  def decodeTasks(meta: RowGroupMeta, cols: Seq[String]): IndexedSeq[IndexedSeq[Int]] =
+    // A nested column's leaves all count toward its top-level name
+    val sizes = meta.columns.groupMapReduce(_.path.head)(_.totalUncompressedSize)(_ + _)
+    val bytes = cols.map(c => sizes.getOrElse(c, 0L))
+    val tasks = IndexedSeq.newBuilder[IndexedSeq[Int]]
+    var cur   = IndexedSeq.empty[Int]
+    var size  = 0L
+    cols
+      .indices
+      .sortBy(i => -bytes(i))
+      .foreach { i =>
+        cur :+= i
+        size += bytes(i)
+        if size >= ParallelDecodeMinBytes then
+          tasks += cur
+          cur = IndexedSeq.empty
+          size = 0L
+      }
+    val full = tasks.result()
+    if cur.isEmpty then
+      full
+    else if full.isEmpty then
+      IndexedSeq(cur)
+    else
+      full.init :+ (full.last ++ cur)
+
+  /** Up to how many rows a string column is read to count its distinct values */
+  val DistinctScanLimit: Long = 1000000
+
+  /**
+    * How long a source reuses the file version it read for its distinct-count estimates: a source
+    * registered in a catalog, which outlives a query, sees a rewrite after at most this long
+    */
+  val VersionRecheckNanos: Long = 1000000000L
+
+  /**
+    * A folder read as its files ([[ParquetFolder]]) is listed again after at least this many times
+    * as long as its last listing took, so that listing a large folder costs at most ~2% of the time
+    * between listings
+    */
+  val FolderRecheckFactor: Long = 50
+
+  /**
+    * Counts the appends to Iceberg table folders by path in this process. A write by name registers
+    * a new source, but an append by path doesn't know the sources reading the folder: each lists
+    * its folder again when this count has changed. An append keeps the columns and keys a source
+    * read
+    */
+  private[catalog] val folderAppends = java.util.concurrent.atomic.AtomicLong()
+
+  /** Up to how many (file, column) distinct-count estimates are kept */
+  val MaxDistinctEntries: Int = 4096
+
+  private[catalog] val DistinctStat    = "distinct"
+  private[catalog] val ValueCountsStat = "values"
+  private[catalog] val RunLengthStat   = "runs"
+
+  /** Up to how many row groups a string column's values are counted in, for [[ValueCounts]] */
+  val ValueSampleRowGroups: Int = 4
+
+  /** After how many sampled rows no further row group is read for [[ValueCounts]] */
+  val ValueSampleRows: Long = 250000
+
+  /** Up to how many distinct strings a [[ValueCounts]] sample holds */
+  val MaxSampleValues: Int = 4096
+
+  /**
+    * Up to how many (file, column) [[ValueCounts]] samples are kept, apart from the distinct-count
+    * estimates: each holds up to [[MaxSampleValues]] strings
+    */
+  val MaxValueCountsEntries: Int = 512
+
+  /** A statistic and the file version (size, last-modified) it was computed from */
+  private case class StatEntry(version: (Long, Long), value: Option[Any])
+
+  // Statistics per (file path, column, statistic), shared by the sources of the same file, in
+  // one LRU per statistic (access-ordered, so that the eldest entry is the least recently used)
+  private def lru(max: Int) =
+    new java.util.LinkedHashMap[(String, String, String), StatEntry](16, 0.75f, true):
+      override def removeEldestEntry(
+          e: java.util.Map.Entry[(String, String, String), StatEntry]
+      ): Boolean = size() > max
+
+  private val distinctCache    = lru(MaxDistinctEntries)
+  private val valueCountsCache = lru(MaxValueCountsEntries)
+
+  private def statCache(stat: String) =
+    if stat == ValueCountsStat then
+      valueCountsCache
+    else
+      distinctCache
+
+  /** The cached `stat` of `column` in `path`, when it was computed from file version `version` */
+  private def cachedStat(
+      path: String,
+      column: String,
+      stat: String,
+      version: (Long, Long)
+  ): Option[Option[Any]] =
+    val cache = statCache(stat)
+    cache.synchronized {
+      Option(cache.get((path, column, stat))).filter(_.version == version).map(_.value)
+    }
+
+  private def putStat(
+      path: String,
+      column: String,
+      stat: String,
+      version: (Long, Long),
+      value: Option[Any]
+  ): Unit =
+    val cache = statCache(stat)
+    cache.synchronized {
+      cache.put((path, column, stat), StatEntry(version, value))
+    }
+
+  /**
+    * Forget every cached statistic (distinct-count estimates, value samples, run lengths) and
+    * inferred partition types, so that the next query computes them again: for benchmarks that time
+    * a query without what earlier queries learned about the files
+    */
+  private[engine] def clearCachedStatistics(): Unit =
+    Seq(distinctCache, valueCountsCache).foreach(c => c.synchronized(c.clear()))
+    partitionTypeCache.synchronized(partitionTypeCache.clear())
+
+  /** The file version the cached estimate of `column` in `path` was computed from (for tests) */
+  def cachedDistinctVersion(path: String, column: String): Option[(Long, Long)] = distinctCache
+    .synchronized {
+      Option(distinctCache.get((path, column, DistinctStat))).map(_.version)
+    }
+
+  /**
+    * The row groups of `f` that neither uni's row-group filter nor the decimal statistics
+    * ([[DecimalStats]]) of `spec.filter` skip
+    */
+  def selectRowGroups(
+      f: ParquetFile,
+      spec: ScanSpec,
+      options: ParquetReadOptions
+  ): IndexedSeq[Int] =
+    val groups = f.selectRowGroups(options)
+    spec.filter match
+      case Some(filter) if DecimalStats.hasDecimalCompare(filter, f.schema) =>
+        val meta = f.rowGroups
+        groups.filter(g => DecimalStats.mayMatch(filter, f.schema, meta(g)))
+      case _ =>
+        groups
+
+  /** The columns, their engine types, and uni read options of a scan over `schema` */
+  def readOptions(schema: Schema, spec: ScanSpec): (Seq[String], Seq[PType], ParquetReadOptions) =
+    val cols  = spec.columns.getOrElse(schema.names)
+    val types = cols.map(c => schema.fields.find(_.name == c).map(_.ptype).getOrElse(PType.AnyT))
+    // Decimals are unscaled Long values in the engine: INT32 decimals are read as such directly
+    var options = ParquetReadOptions
+      .default
+      .withColumns(cols*)
+      .withBinaryAsString(true)
+      .withInt32DecimalAsLong(true)
+    spec.filter.foreach(f => options = options.withRowGroupFilter(f))
+    spec.rowFilter.foreach(f => options = options.withFilter(f))
+    if spec.dictionaryEntries then
+      // Each row's String is its entry's one String: uni need not copy the entry's bytes per row.
+      // uni reads the columns its row filter tests as before
+      val strings = cols
+        .zip(types)
+        .collect { case (c, PType.Str) =>
+          c
+        }
+      if strings.nonEmpty then
+        options = options.withDictionaryCodesOnly(strings*)
+    (cols, types, options)
+
+  /**
+    * A table of the local Parquet files `files`, read as a folder of them is: split into every
+    * file's row groups, with source row filters and the files' statistics, and a file's missing
+    * columns read as NULLs. Unlike a folder, the list is never listed again: a new list is a new
+    * source. `path` names the table (its key, and where a sidecar key file is looked up)
+    */
+  def ofFiles(
+      name: String,
+      path: String,
+      files: IndexedSeq[String],
+      footerCache: Boolean = false,
+      declaredKeys: Seq[Seq[String]] = Nil
+  ): ParquetSource =
+    if files.isEmpty then
+      throw StatusCode.INVALID_ARGUMENT.newException(s"No data file is given for ${name}")
+    (path +: files).find(RemoteAccess.isRemote) match
+      case Some(p) =>
+        throw StatusCode
+          .NOT_IMPLEMENTED
+          .newException(s"A list of data files must be local: ${RemoteFiles.display(p)}")
+      case None =>
+        ParquetSource(name, path, footerCache, declaredKeys, files = Some(files))
+
+  /**
+    * The local Parquet files `files` as one dataset, with Hive partition keys typed as a folder's
+    * are ([[typedPartitions]])
+    */
+  private[catalog] def openFiles(files: Seq[String]): ParquetDataset =
+    // The files of a database on an object store, read through its store
+    val store                          = files.headOption.flatMap(ObjectDatabases.storeOf).map(_._1)
+    def open(o: ParquetDatasetOptions) =
+      store.fold(Parquet.dataset(files, o))(Parquet.dataset(_, files, o))
+    val ds    = open(ParquetDatasetOptions.default)
+    val types = stringKeyTypes(ds)
+    if types.isEmpty then
+      ds
+    else
+      ds.close()
+      open(partitionOptions(types))
+
+  /**
+    * A Parquet dataset (a folder of Parquet files, a Delta table, or an Iceberg table). What uni
+    * refuses to read of an Iceberg table (ORC data files, encryption) is a NOT_IMPLEMENTED error
+    * naming the table
+    */
+  def openDataset(path: String, s3: S3Settings = S3Settings.default): ParquetDataset =
+    if RemoteAccess.isRemote(path) then
+      openRemoteDataset(path, RemoteTable(path, s3))
+    else
+      openLocalDataset(path)
+
+  private def openRemoteDataset(path: String, table: => RemoteTable): ParquetDataset =
+    try
+      RemoteFiles.openDataset(path, table)
+    catch
+      case e: Exception =>
+        throw RemoteFiles.datasetError(path, e)
+
+  private def unreadableTable(path: String, e: ParquetException) = StatusCode
+    .NOT_IMPLEMENTED
+    .newException(
+      s"The wvlet engine can't read the Iceberg table ${RemoteFiles.display(path)}: ${e
+          .getMessage}",
+      e
+    )
+
+  private def openLocalDataset(path: String): ParquetDataset =
+    cachedPartitionTypes(path) match
+      case Some(types) =>
+        // Listed once with the types inferred before. A value that no longer parses, or a key
+        // that is gone, infers them again; a new string key is inferred too
+        try
+          typedPartitions(path, Parquet.dataset(path, partitionOptions(types)), types)
+        catch
+          case _: ParquetException | _: IllegalArgumentException =>
+            partitionTypeCache.synchronized(partitionTypeCache.remove(path))
+            typedPartitions(path, openUntyped(path))
+      case None =>
+        typedPartitions(path, openUntyped(path))
+
+  /**
+    * Up to how many folders' inferred partition types are kept, so that each opens with one listing
+    */
+  val MaxPartitionTypeEntries: Int = 256
+
+  private val partitionTypeCache =
+    new java.util.LinkedHashMap[String, Seq[(String, ParquetType.Primitive)]](16, 0.75f, true):
+      override def removeEldestEntry(
+          e: java.util.Map.Entry[String, Seq[(String, ParquetType.Primitive)]]
+      ): Boolean = size() > MaxPartitionTypeEntries
+
+  private def cachedPartitionTypes(path: String): Option[Seq[(String, ParquetType.Primitive)]] =
+    partitionTypeCache.synchronized(Option(partitionTypeCache.get(path)))
+
+  private def partitionOptions(types: Seq[(String, ParquetType.Primitive)]): ParquetDatasetOptions =
+    types.foldLeft(ParquetDatasetOptions.default)((o, t) => o.withPartitionType(t._1, t._2))
+
+  /**
+    * `ds`, reopened with the types of its Hive partition keys that uni read as strings, inferred
+    * from their values ([[ParquetFolder.partitionType]]), as DuckDB types them. Only for local
+    * folders of files: a table format records its partition types
+    */
+  private def typedPartitions(
+      path: String,
+      ds: ParquetDataset,
+      known: Seq[(String, ParquetType.Primitive)] = Nil
+  ): ParquetDataset =
+    val types =
+      if !ParquetFolder.mayBePlain(path) then
+        Nil
+      else
+        stringKeyTypes(ds)
+    if types.isEmpty then
+      ds
+    else
+      ds.close()
+      val all = known ++ types
+      partitionTypeCache.synchronized(partitionTypeCache.put(path, all))
+      Parquet.dataset(path, partitionOptions(all))
+
+  /** The types of `ds`'s Hive partition keys read as strings, inferred from their values */
+  private def stringKeyTypes(ds: ParquetDataset): Seq[(String, ParquetType.Primitive)] =
+    if ds.partitionColumns.isEmpty || ds.tableProperties.nonEmpty then
+      Nil
+    else
+      ds.partitionColumns
+        .filter(_.physicalType == format.PhysicalType.BYTE_ARRAY)
+        .flatMap(c =>
+          ParquetFolder
+            .partitionType(ds.files.map(_.partitions.getOrElse(c.name, null)))
+            .map(c.name -> _)
+        )
+
+  private def openUntyped(path: String): ParquetDataset =
+    try
+      Parquet.dataset(path)
+    catch
+      case e: ParquetException if isIcebergPath(path) =>
+        throw unreadableTable(path, e)
+
+  private[catalog] def isIcebergPath(path: String): Boolean =
+    path.endsWith(".metadata.json") || IcebergWriter.isTable(path)
+
+  def closing[A](it: Iterator[A], close: () => Unit): Iterator[A] =
+    new Iterator[A]:
+      private var closed   = false
+      def hasNext: Boolean =
+        val h = it.hasNext
+        if !h && !closed then
+          closed = true
+          close()
+        h
+      def next(): A = it.next()
+
+  def ptypeOf(f: ParquetField): PType =
+    f match
+      case p: ParquetField.Primitive =>
+        (p.physicalType, p.logicalType) match
+          case (_, Some(LogicalType.Decimal(scale, precision))) =>
+            PType.decimal(precision, scale)
+          case (PhysicalType.BOOLEAN, _) =>
+            PType.Bool
+          case (PhysicalType.INT32, Some(LogicalType.Date)) =>
+            PType.Date
+          case (PhysicalType.INT32, Some(LogicalType.Integer(32, false))) =>
+            PType.Int64
+          case (PhysicalType.INT32, Some(LogicalType.Time(_, _))) =>
+            PType.AnyT
+          case (PhysicalType.INT32, _) =>
+            PType.Int32
+          // Adjusted to UTC: an instant (TIMESTAMPTZ), as DuckDB reads it
+          case (PhysicalType.INT64, Some(LogicalType.Timestamp(true, _))) =>
+            PType.TimestampTz
+          case (PhysicalType.INT64, Some(LogicalType.Timestamp(_, _))) =>
+            PType.Timestamp
+          case (PhysicalType.INT64, Some(LogicalType.Time(_, _))) =>
+            PType.AnyT
+          // UINT64: a Long can't hold its upper half. DuckDB's UBIGINT, as casts type it
+          case (PhysicalType.INT64, Some(LogicalType.Integer(64, false))) =>
+            PType.UInt64
+          case (PhysicalType.INT64, _) =>
+            PType.Int64
+          case (PhysicalType.INT96, _) =>
+            PType.Timestamp
+          case (PhysicalType.FLOAT, _) | (PhysicalType.DOUBLE, _) =>
+            PType.Float64
+          case (
+                PhysicalType.BYTE_ARRAY,
+                Some(LogicalType.String | LogicalType.Enum | LogicalType.Json)
+              ) =>
+            PType.Str
+          case (PhysicalType.BYTE_ARRAY, None) =>
+            PType.Str
+          case (PhysicalType.FIXED_LEN_BYTE_ARRAY, Some(LogicalType.Uuid)) =>
+            PType.Str
+          case _ =>
+            PType.AnyT
+      case g: ParquetField.Group =>
+        PType.AnyT
+
+  /** The reader's null flags, shared without copying (vectors are immutable) */
+  private def nullsOf(c: ColumnVector): Array[Boolean] = c.nullFlags
+
+  /** Convert uni column vectors into engine vectors, mostly without copying the value arrays */
+  def toBatch(
+      b: ColumnBatch,
+      cols: Seq[String],
+      types: Seq[PType],
+      dictionaryCodes: Boolean = false,
+      lazyStrings: Boolean = false,
+      plainBytes: Boolean = false
+  ): Batch =
+    val vecs = cols
+      .indices
+      .map { k =>
+        val c = b.column(cols(k))
+        toVec(c, types(k), dictionaryCodes, lazyStrings, plainBytes)
+      }
+    Batch(vecs.toArray, b.numRows)
+
+  /**
+    * The engine vector of a uni column. With `dictionaryCodes`, strings decoded from a dictionary
+    * page carry their dictionary codes ([[StrVec.codes]]); with `lazyStrings` too, the vector holds
+    * only the codes and the entries' strings when every non-NULL row has a code. With `plainBytes`,
+    * strings without a dictionary share the column's bytes ([[StrVec.ofBytes]])
+    */
+  def toVec(
+      c: ColumnVector,
+      ptype: PType,
+      dictionaryCodes: Boolean = false,
+      lazyStrings: Boolean = false,
+      plainBytes: Boolean = false
+  ): Vec =
+    val nulls = nullsOf(c)
+    (c, ptype) match
+      case (x: ColumnVector.BooleanColumn, PType.Bool) =>
+        BoolVec(x.values, nulls)
+      case (x: ColumnVector.IntColumn, PType.Int32 | PType.Date) =>
+        IntVec(ptype, x.values, nulls)
+      case (x: ColumnVector.IntColumn, PType.Int64) =>
+        // unsigned int32
+        LongVec(PType.Int64, Vec.mapIntToLong(x.values)(Integer.toUnsignedLong), nulls)
+      case (x: ColumnVector.IntColumn, d: PType.Decimal) =>
+        LongVec(d, Vec.mapIntToLong(x.values)(_.toLong), nulls)
+      case (x: ColumnVector.LongColumn, PType.Int64) =>
+        LongVec(PType.Int64, x.values, nulls)
+      case (x: ColumnVector.LongColumn, d: PType.Decimal) if isUnsignedLong(x.field) =>
+        unsignedLongs(x, d, nulls)
+      case (x: ColumnVector.LongColumn, d: PType.Decimal) =>
+        LongVec(d, x.values, nulls)
+      case (x: ColumnVector.LongColumn, t) if t.isTimestamp =>
+        val unit =
+          x.field.logicalType match
+            case Some(LogicalType.Timestamp(_, u)) =>
+              u
+            case _ =>
+              TimeUnit.MICROS
+        unit match
+          case TimeUnit.MICROS =>
+            LongVec(t, x.values, nulls)
+          case TimeUnit.MILLIS =>
+            LongVec(t, Vec.mapLong(x.values)(_ * 1000L), nulls)
+          case TimeUnit.NANOS =>
+            LongVec(t, Vec.mapLong(x.values)(Math.floorDiv(_, 1000L)), nulls)
+      case (x: ColumnVector.FloatColumn, PType.Float64) =>
+        DoubleVec(Vec.mapFloatToDouble(x.values), nulls)
+      case (x: ColumnVector.DoubleColumn, PType.Float64) =>
+        DoubleVec(x.values, nulls)
+      case (x: ColumnVector.BinaryColumn, PType.Str) if isUuid(x.field) =>
+        uuidStrings(x, nulls)
+      case (x: ColumnVector.BinaryColumn, PType.Str) if dictionaryCodes && x.dictionarySize > 0 =>
+        // A dictionary larger than the batch would cost more to hold than the rows' strings
+        if lazyStrings && x.dictionarySize <= x.size then
+          entryStrings(x, nulls)
+        else
+          stringsWithCodes(x, nulls)
+      case (x: ColumnVector.BinaryColumn, PType.Str) if plainBytes && x.dictionarySize == 0 =>
+        // Without a dictionary every row holds its own bytes in `data`
+        StrVec.ofBytes(x.data, x.offsets, nulls, x.size)
+      case (x: ColumnVector.BinaryColumn, PType.Str) =>
+        val n   = x.size
+        val out = new Array[String](n)
+        var i   = 0
+        while i < n do
+          if nulls == null || !nulls(i) then
+            out(i) = x.getString(i)
+          i += 1
+        StrVec(out, nulls)
+      case (_, t) if t.isTimestamp =>
+        val b = VecBuilder(t, c.size)
+        var i = 0
+        while i < c.size do
+          c.getValue(i) match
+            case null =>
+              b.addNull()
+            case t: java.time.Instant =>
+              b.add(t.getEpochSecond * ValueOps.MicrosPerSecond + t.getNano / 1000)
+            case other =>
+              b.add(ValueOps.parseTimestamp(other.toString))
+          i += 1
+        b.result()
+      case _ =>
+        val b = VecBuilder(ptype, c.size)
+        var i = 0
+        while i < c.size do
+          b.add(normalize(c.getValue(i)))
+          i += 1
+        b.result()
+    end match
+
+  end toVec
+
+  /** A column of 16-byte UUIDs, which the engine reads as their canonical text */
+  private[catalog] def isUuid(f: ParquetField): Boolean =
+    f match
+      case p: ParquetField.Primitive =>
+        p.physicalType == PhysicalType.FIXED_LEN_BYTE_ARRAY &&
+        p.logicalType.contains(LogicalType.Uuid)
+      case _ =>
+        false
+
+  /** A UINT64 column, whose values past `Long.MaxValue` are stored as negative longs */
+  private[catalog] def isUnsignedLong(f: ParquetField): Boolean =
+    f match
+      case p: ParquetField.Primitive =>
+        p.physicalType == PhysicalType.INT64 &&
+        p.logicalType.contains(LogicalType.Integer(64, false))
+      case _ =>
+        false
+
+  private def unsignedLongs(
+      x: ColumnVector.LongColumn,
+      d: PType.Decimal,
+      nulls: Array[Boolean]
+  ): Vec =
+    val values = x.values
+    var i      = 0
+    while i < x.size && (values(i) >= 0 || (nulls != null && nulls(i))) do
+      i += 1
+    if i == x.size then
+      LongVec(d, values, nulls)
+    else
+      val out = new Array[AnyRef](x.size)
+      i = 0
+      while i < out.length do
+        if nulls == null || !nulls(i) then
+          out(i) = java.math.BigDecimal(java.lang.Long.toUnsignedString(values(i)))
+        i += 1
+      ObjVec(d, out, nulls)
+
+  private def uuidStrings(x: ColumnVector.BinaryColumn, nulls: Array[Boolean]): StrVec =
+    val out = new Array[String](x.size)
+    var i   = 0
+    while i < out.length do
+      if nulls == null || !nulls(i) then
+        val at = x.offsets(i)
+        out(i) = java.util.UUID(bigEndianLong(x.data, at), bigEndianLong(x.data, at + 8)).toString
+      i += 1
+    StrVec(out, nulls)
+
+  private def bigEndianLong(bytes: Array[Byte], from: Int): Long =
+    var v = 0L
+    var i = from
+    while i < from + 8 do
+      v = (v << 8) | (bytes(i) & 0xffL)
+      i += 1
+    v
+
+  /** The strings of a dictionary-encoded column with the dictionary entry of each row */
+  private def stringsWithCodes(x: ColumnVector.BinaryColumn, nulls: Array[Boolean]): StrVec =
+    val n     = x.size
+    val out   = new Array[String](n)
+    val codes = new Array[Int](n)
+    var i     = 0
+    while i < n do
+      if nulls == null || !nulls(i) then
+        out(i) = x.getString(i)
+        codes(i) = x.dictionaryIndex(i)
+      else
+        codes(i) = -1
+      i += 1
+    StrVec(out, nulls, codes, x.dictionarySize)
+
+  /**
+    * The codes of a dictionary-encoded column with the strings of the entries its rows use
+    * ([[StrVec.ofEntries]]), or [[stringsWithCodes]] when a non-NULL row has no entry (a PLAIN
+    * value after a dictionary fallback)
+    */
+  private def entryStrings(x: ColumnVector.BinaryColumn, nulls: Array[Boolean]): StrVec =
+    val n       = x.size
+    val entries = new Array[String](x.dictionarySize)
+    val codes   = new Array[Int](n)
+    var i       = 0
+    while i < n do
+      val k = x.dictionaryIndex(i)
+      if k >= 0 then
+        if entries(k) == null then
+          entries(k) = x.getString(i)
+        codes(i) = k
+      else if nulls == null || !nulls(i) then
+        return stringsWithCodes(x, nulls)
+      else
+        codes(i) = -1
+      i += 1
+    StrVec.ofEntries(entries, codes, nulls, n)
+
+  /** Nested Parquet values into engine values (Seq / Map / numbers / strings) */
+  private def normalize(v: Any): Any =
+    v match
+      case null =>
+        null
+      case b: scala.math.BigDecimal =>
+        b.bigDecimal
+      case s: Seq[?] =>
+        s.map(normalize)
+      case m: Map[?, ?] =>
+        m.map((k, x) => normalize(k) -> normalize(x))
+      case d: java.time.LocalDate =>
+        d.toString
+      case t: java.time.Instant =>
+        ValueOps.formatTimestamp(t.getEpochSecond * ValueOps.MicrosPerSecond + t.getNano / 1000)
+      case b: Array[Byte] =>
+        String(b, "UTF-8")
+      case u: java.util.UUID =>
+        u.toString
+      case other =>
+        other
+
+end ParquetSource
+
+/** Named tables visible to queries */
+class EngineCatalog:
+  private val tables = mutable.LinkedHashMap.empty[String, TableSource]
+
+  def register(source: TableSource): Unit = tables.synchronized {
+    tables(source.name.toLowerCase) = source
+  }
+
+  /** Register a Parquet file or folder as table `name`, with the column sets declared unique */
+  def registerParquet(name: String, path: String, uniqueKeys: Seq[Seq[String]] = Nil): Unit =
+    register(ParquetSource(name, path, declaredKeys = uniqueKeys))
+
+  def drop(name: String): Unit = tables.synchronized {
+    tables.remove(name.toLowerCase)
+  }
+
+  def find(name: String): Option[TableSource] = tables
+    .synchronized(tables.get(name.toLowerCase))
+    .orElse(fallback.flatMap(_(name)))
+    .map {
+      // Whoever reads the table (a query, or a statement that rewrites it) reads its version of now
+      case p: ParquetSource =>
+        p.forQuery(cacheFooters = true)
+      case t =>
+        t
+    }
+
+  def tableNames: Seq[String] = tables.synchronized(tables.values.map(_.name).toSeq)
+
+  // Maps a (possibly qualified) table reference to its catalog key, when the owner of this
+  // catalog names tables by a scheme of its own (e.g. relative to a default schema)
+  private var nameKey: Option[String => String] = None
+
+  // Tables made on demand for keys that aren't registered, e.g. a table at a catalog version
+  private var fallback: Option[String => Option[TableSource]] = None
+
+  /**
+    * Resolve keys that aren't registered with `f`, e.g. a table at a catalog version or a catalog's
+    * own relations, which change with every commit and so aren't registered
+    */
+  def withFallback(f: String => Option[TableSource]): EngineCatalog =
+    fallback = Some(f)
+    this
+
+  /**
+    * Name tables by `key`: a reference resolves to exactly the table `key(fullName)`, with no
+    * fallback to the bare table name, so `s.t` never silently reads another schema's `t`
+    */
+  def withNameKey(key: String => String): EngineCatalog =
+    nameKey = Some(key)
+    this
+
+  /**
+    * A copy of this catalog, with the same naming, where `source` replaces the table of its name:
+    * for running a query over one part of a table
+    */
+  def overlay(source: TableSource): EngineCatalog =
+    val c = EngineCatalog()
+    tables.synchronized(c.tables ++= tables)
+    c.nameKey = nameKey
+    c.fallback = fallback
+    c.register(source)
+    c
+
+  /**
+    * The table a reference (`name`, qualified as `fullName`) points to. A registered table comes
+    * first, then a built-in benchmark table (`tpch.sf1.lineitem`, see [[BenchmarkCatalogs]])
+    */
+  def lookup(name: String, fullName: String): Option[TableSource] =
+    nameKey match
+      case Some(key) =>
+        find(key(fullName)).orElse(BenchmarkCatalogs.find(fullName))
+      case None =>
+        // A qualified reference names its table exactly; the bare name is the fallback
+        find(fullName).orElse(BenchmarkCatalogs.find(fullName)).orElse(find(name))
+
+  /**
+    * information_schema views of this catalog. Tables live in the `main` schema of the `memory`
+    * catalog, the names DuckDB uses for an in-memory database
+    */
+  def informationSchema(name: String): Option[TableSource] =
+    def strTable(n: String, cols: Seq[String], rows: Seq[Seq[String]]): TableSource =
+      val schema = Schema(cols.map(c => Field(c, PType.Str)).toIndexedSeq)
+      val batch  = Batch(
+        cols.indices.map(i => Vec.fromValues(PType.Str, rows.map(_(i)))).toArray,
+        rows.size
+      )
+      MemTable(n, schema, Seq(batch))
+    name.toLowerCase.split("\\.").takeRight(2) match
+      case Array("information_schema", "schemata") =>
+        Some(
+          strTable(
+            "schemata",
+            Seq("catalog_name", "schema_name"),
+            Seq(Seq(EngineCatalog.CatalogName, EngineCatalog.SchemaName))
+          )
+        )
+      case Array("information_schema", "tables") =>
+        Some(
+          strTable(
+            "tables",
+            Seq("table_catalog", "table_schema", "table_name", "table_type"),
+            tableNames.map(t =>
+              Seq(EngineCatalog.CatalogName, EngineCatalog.SchemaName, t, "BASE TABLE")
+            )
+          )
+        )
+      case _ =>
+        None
+
+  def get(name: String): TableSource = find(name).getOrElse {
+    throw StatusCode.TABLE_NOT_FOUND.newException(s"Table not found: ${name}")
+  }
+
+end EngineCatalog
+
+object EngineCatalog:
+  val CatalogName = "memory"
+  val SchemaName  = "main"
+
+  /**
+    * An empty compile-time catalog named `catalogName` that also resolves the built-in benchmark
+    * tables (`tpch.sf1.lineitem`, see [[BenchmarkCatalogs]]), so the typer knows their columns, and
+    * those of data files through `fileSchema` (see [[WvletEngine.fileSchema]])
+    */
+  def compileCatalog(
+      catalogName: String,
+      dbType: wvlet.lang.compiler.DBType = wvlet.lang.compiler.DBType.Wvlet,
+      fileSchema: String => Option[DataType.SchemaType] = _ => None,
+      extra: CompileTables = CompileTables.none
+  ): wvlet.lang.catalog.InMemoryCatalog =
+    import wvlet.lang.catalog.Catalog
+    new wvlet.lang.catalog.InMemoryCatalog(catalogName, Nil, dbType):
+      override def findFileSchema(path: String): Option[DataType.SchemaType] = fileSchema(path)
+
+      override def findTable(
+          tableName: Catalog.TableName,
+          defaultSchema: String
+      ): Option[Catalog.TableDef] = extra
+        .find(tableName, defaultSchema, None)
+        .orElse {
+          tableName.catalog match
+            // Registered tables come first, as in EngineCatalog.lookup. The default lookup
+            // ignores the catalog part, so another catalog's name reaches it only after the
+            // benchmarks
+            // `<alias>.<table>` names a table of an imported database, which has only `main`
+            case None if tableName.schema.exists(extra.isAttached) =>
+              super.findTable(s"${tableName.schema.get}.main", tableName.name)
+            // The current database (`use <alias>`) holds names without a catalog part
+            case None
+                if extra.current.nonEmpty && tableName.schema.forall(_.equalsIgnoreCase("main")) =>
+              super.findTable(s"${extra.current.get}.main", tableName.name)
+            case None =>
+              super.findTable(tableName, defaultSchema)
+            case Some(c) if c.equalsIgnoreCase(this.catalogName) =>
+              super.findTable(tableName, defaultSchema)
+            // An attached database's tables are registered under schema `<alias>.<schema>`
+            case Some(c) if extra.isAttached(c) =>
+              super.findTable(s"${c}.${tableName.schema.getOrElse(defaultSchema)}", tableName.name)
+            // Another catalog's name never falls back to this catalog's tables
+            case Some(_) =>
+              BenchmarkCatalogs.tableDef(tableName)
+        }
+
+      override def findTableAt(
+          tableName: Catalog.TableName,
+          defaultSchema: String,
+          pin: wvlet.lang.model.plan.TablePin
+      ): Option[Catalog.TableDef] = extra.find(tableName, defaultSchema, Some(pin))
+    end new
+
+  end compileCatalog
+
+  /** Tables that the compile-time catalog resolves besides its registered ones */
+  trait CompileTables:
+    /** Whether catalog `name` is a database attached by alias, whose names never fall back */
+    def isAttached(name: String): Boolean
+
+    /** The imported database that names without a catalog part resolve in, if any */
+    def current: Option[String] = None
+
+    /**
+      * A table at a pinned version, or a relation computed for each statement such as
+      * `system.tables`; None leaves the name to the registered tables
+      */
+    def find(
+        name: wvlet.lang.catalog.Catalog.TableName,
+        defaultSchema: String,
+        pin: Option[wvlet.lang.model.plan.TablePin]
+    ): Option[wvlet.lang.catalog.Catalog.TableDef]
+
+  object CompileTables:
+    val none: CompileTables =
+      new CompileTables:
+        override def isAttached(name: String): Boolean = false
+        override def find(
+            name: wvlet.lang.catalog.Catalog.TableName,
+            defaultSchema: String,
+            pin: Option[wvlet.lang.model.plan.TablePin]
+        ): Option[wvlet.lang.catalog.Catalog.TableDef] = None
+
+  /**
+    * A compile-time catalog with the columns of `tables` in the `main` schema, for the `wvlet`
+    * dialect: with it, the typer knows each column's type, so stdlib methods such as
+    * `o_comment.like(...)` resolve. Pass it to `Compiler.setDefaultCatalog`. `dbType` is the SQL
+    * dialect the compiler targets (the catalog decides `Context.dbType`).
+    */
+  def toCompileCatalog(
+      tables: Seq[TableSource],
+      dbType: wvlet.lang.compiler.DBType = wvlet.lang.compiler.DBType.Wvlet,
+      fileSchema: String => Option[DataType.SchemaType] = _ => None
+  ): wvlet.lang.catalog.InMemoryCatalog =
+    import wvlet.lang.catalog.Catalog
+    val c = compileCatalog(CatalogName, dbType, fileSchema)
+    c.createSchema(
+      Catalog.TableSchema(Some(CatalogName), SchemaName),
+      Catalog.CreateMode.CREATE_IF_NOT_EXISTS
+    )
+    tables.foreach { t =>
+      val columns = t.schema.fields.map(f => Catalog.TableColumn(f.name, f.ptype.toDataType))
+      c.createTable(
+        Catalog.TableDef(Catalog.TableName(Some(CatalogName), Some(SchemaName), t.name), columns),
+        Catalog.CreateMode.CREATE_IF_NOT_EXISTS
+      )
+    }
+    c
+
+end EngineCatalog

@@ -20,9 +20,12 @@ import wvlet.lang.compiler
 import wvlet.lang.compiler.SourceFile.NoSourceFile
 import wvlet.lang.compiler.analyzer.DependencyDAG
 import wvlet.lang.model.plan.ExecutionPlan
+import wvlet.lang.model.plan.FlowDef
 import wvlet.lang.model.plan.LogicalPlan
+import wvlet.lang.model.plan.ModelDef
 import wvlet.lang.model.plan.NamedRelation
 import wvlet.lang.model.plan.Relation
+import wvlet.lang.model.plan.TypeDef
 import wvlet.lang.stdlib.StdLib
 import wvlet.uni.log.LogSupport
 
@@ -44,6 +47,63 @@ case class CompilationUnit(sourceFile: SourceFile, isPreset: Boolean = false)
 
   // Untyped plan tree
   var unresolvedPlan: LogicalPlan = LogicalPlan.empty
+
+  /**
+    * The SQL dialect to compile this unit for instead of the active catalog's, e.g. the wvlet
+    * engine's dialect for a statement that spans connectors. Set before compiling the unit
+    */
+  var dbTypeOverride: Option[DBType] = None
+
+  // Cached after parsing; symbol lookup reads this on a hot path
+  private var cachedPackageName: String = null
+
+  /**
+    * The package this unit belongs to, or an empty string when the unit has no package declaration
+    * (the shared default package)
+    */
+  def packageName: String =
+    if cachedPackageName != null then
+      cachedPackageName
+    else
+      unresolvedPlan match
+        case p: wvlet.lang.model.plan.PackageDef =>
+          val name =
+            if p.name.nonEmpty then
+              p.name.fullName
+            else
+              ""
+          cachedPackageName = name
+          name
+        case _ =>
+          // The unit is not parsed yet, so do not cache
+          ""
+
+  // The last answer of hasDefinitions, with the plan it is of
+  private var cachedDefinitions: Option[(LogicalPlan, Boolean)] = None
+
+  /**
+    * Whether the unit defines a type, a model, or a flow, which other units may use. Every
+    * compilation asks this of every unit, the standard library's too, so the answer is kept until
+    * the unit has another plan
+    */
+  private[compiler] def hasDefinitions: Boolean =
+    val plan = unresolvedPlan
+    cachedDefinitions match
+      case Some((p, found)) if p eq plan =>
+        found
+      case _ =>
+        var found = false
+        plan.traverse {
+          case _: TypeDef | _: ModelDef =>
+            found = true
+          case _: FlowDef =>
+            // Flow definitions must remain compilable so they can be run by name
+            // (run flow <name> statements or the wvlet flow CLI)
+            found = true
+        }
+        cachedDefinitions = Some((plan, found))
+        found
+
   // Fully-typed plan tree
   var resolvedPlan: LogicalPlan        = LogicalPlan.empty
   var modelDependencies: DependencyDAG = DependencyDAG.empty
@@ -52,6 +112,9 @@ case class CompilationUnit(sourceFile: SourceFile, isPreset: Boolean = false)
   var knownSymbols: List[Symbol] = List.empty
 
   var lastError: Option[Throwable] = None
+
+  // Type errors collected by the Typer phase (reported as diagnostics, not compile failures)
+  var typerErrors: List[wvlet.lang.compiler.typer.TyperError] = Nil
 
   // Plans generated for subscriptions
   var subscriptionPlans: List[LogicalPlan] = List.empty[LogicalPlan]
@@ -78,13 +141,30 @@ case class CompilationUnit(sourceFile: SourceFile, isPreset: Boolean = false)
     finishedPhases = Set.empty
     lastError = None
     lastCompiledAt = None
+    // Reset all state derived from the previous compilation. In particular, knownSymbols
+    // accumulates via enter(), so keeping it would duplicate symbols across incremental
+    // compilation runs
+    unresolvedPlan = LogicalPlan.empty
+    resolvedPlan = LogicalPlan.empty
+    modelDependencies = DependencyDAG.empty
+    executionPlan = ExecutionPlan.empty
+    knownSymbols = List.empty
+    typerErrors = Nil
+    subscriptionPlans = List.empty
+    // The unit will be re-parsed, so the package declaration may change
+    cachedPackageName = null
+    cachedDefinitions = None
     this
 
   def text(span: Span): String =
     // Extract the text in the span range
     sourceFile.getContent.slice(span.start, span.end).mkString
 
-  def enter(symbol: Symbol): Unit = knownSymbols = symbol :: knownSymbols
+  /**
+    * Record a top-level symbol of this unit. Use [[Context.enterGlobalSymbol]] instead when a
+    * Context is available, so the symbol is also registered to the global symbol index
+    */
+  private[compiler] def enter(symbol: Symbol): Unit = knownSymbols = symbol :: knownSymbols
 
   def toSourceLocation(nodeLocation: LinePosition) =
     val codeLineAt: String = nodeLocation
@@ -130,7 +210,19 @@ object CompilationUnit extends LogSupport:
       cache: CompilationUnitCache = CompilationUnitCache()
   ): List[CompilationUnit] =
     // List all *.wv and .sql files under the path
-    val files = SourceIO.listSourceFiles(path)
+    toUnits(SourceIO.listSourceFiles(path), cache)
+
+  /**
+    * Load all source files of a `catalog/` folder (#1881). Unlike [[fromPath]], every subfolder is
+    * scanned, since the catalog layout (`catalog/<name>/<schema>.wv`) has no source files at the
+    * intermediate levels
+    */
+  def fromCatalogPath(
+      path: String,
+      cache: CompilationUnitCache = CompilationUnitCache()
+  ): List[CompilationUnit] = toUnits(SourceIO.listSourceFilesRecursively(path), cache)
+
+  private def toUnits(files: Seq[VirtualFile], cache: CompilationUnitCache): List[CompilationUnit] =
     val units =
       files
         .map { file =>

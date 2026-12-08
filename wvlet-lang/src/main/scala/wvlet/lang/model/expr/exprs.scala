@@ -31,19 +31,18 @@ import wvlet.lang.model.plan.*
   */
 case class NativeExpression(name: String, retType: Option[DataType], span: Span)
     extends LeafExpression:
-  override def dataType: DataType = retType.getOrElse(DataType.UnknownType)
+  override protected def structuralType: DataType = retType.getOrElse(DataType.UnknownType)
 
 /**
   */
 case class ParenthesizedExpression(child: Expression, span: Span) extends UnaryExpression:
-  override def dataType: DataType = child.dataType
+  override protected def structuralType: DataType = child.dataType
 
 case class TypedExpression(child: Expression, targetType: DataType, span: Span)
     extends UnaryExpression:
-  override def dataType: DataType = targetType
+  override protected def structuralType: DataType = targetType
 
-case class TableAlias(name: NameExpr, alias: NameExpr, span: Span) extends LeafExpression:
-  override def dataType: DataType = DataType.UnknownType
+case class TableAlias(name: NameExpr, alias: NameExpr, span: Span) extends LeafExpression
 
 /**
   * variable name, function name, type name, etc. The name might have a qualifier.
@@ -77,7 +76,8 @@ sealed trait NameExpr extends Expression:
       if s.startsWith("\"") && s.endsWith("\"") then
         s
       else if requiresQuotation(s) then
-        s""""${s}""""
+        // Escape embedded double quotes by doubling them, as in `my"col` -> "my""col" (#1697)
+        s""""${s.replace("\"", "\"\"")}""""
       else
         s
     }
@@ -100,7 +100,13 @@ object NameExpr:
   val EmptyName: Identifier                                = UnquotedIdentifier("<empty>", NoSpan)
   def fromString(s: String, span: Span = NoSpan): NameExpr = UnquotedIdentifier(s, span)
 
-  private val sqlKeywords = SqlToken.keywords.map(_.str).toSet
+  // Grouping-operation names must stay unquoted: engines recognize grouping(...) or
+  // rollup(...) only as bare keywords, and a quoted "grouping"(...) is looked up (and fails)
+  // as a regular scalar function. Other non-reserved keywords keep their quotes, as engines
+  // like Trino still reject them as bare identifiers in expressions (e.g. a column named
+  // `table`)
+  private val groupingOperationNames = Set("grouping", "rollup", "cube")
+  private val sqlKeywords            = SqlToken.keywords.map(_.str).toSet -- groupingOperationNames
 
   def requiresQuotation(s: String): Boolean =
     !s.matches("^[\\*_a-zA-Z][_a-zA-Z0-9\\*\\.]*$") || sqlKeywords.contains(s)
@@ -116,10 +122,11 @@ case class Wildcard(span: Span) extends LeafExpression with Identifier:
   * @param dataType
   * @param nodeLocation
   */
-case class ContextInputRef(override val dataType: DataType, span: Span)
+case class ContextInputRef(givenDataType: DataType, span: Span)
     extends LeafExpression
     with Identifier:
-  override def unquotedValue: String = "_"
+  override protected def structuralType: DataType = givenDataType
+  override def unquotedValue: String              = "_"
 
 /**
   * Name with qualifier
@@ -134,12 +141,10 @@ abstract trait QualifiedName extends NameExpr:
   * @param dataType
   * @param nodeLocation
   */
-case class DotRef(
-    qualifier: Expression,
-    name: NameExpr,
-    override val dataType: DataType,
-    span: Span
-) extends QualifiedName:
+case class DotRef(qualifier: Expression, name: NameExpr, givenDataType: DataType, span: Span)
+    extends QualifiedName:
+  override protected def structuralType: DataType = givenDataType
+
   override def nameParts: List[String] =
     qualifier match
       case q: NameExpr =>
@@ -168,14 +173,16 @@ sealed trait Identifier extends QualifiedName with LeafExpression:
 
 case class ResolvedIdentifier(
     override val unquotedValue: String,
-    override val dataType: DataType,
+    givenDataType: DataType,
     span: Span
 ) extends Identifier:
+  override protected def structuralType: DataType = givenDataType
+
   override def toResolved(dataType: DataType) =
     if this.dataType == dataType then
       this
     else
-      this.copy(dataType = dataType)
+      this.copy(givenDataType = dataType)
 
   override lazy val resolved: Boolean = dataType.isResolved
 
@@ -198,22 +205,26 @@ case class DoubleQuotedIdentifier(override val unquotedValue: String, span: Span
   */
 case class BackQuotedIdentifier(
     override val unquotedValue: String,
-    override val dataType: DataType,
+    givenDataType: DataType,
     span: Span
 ) extends Identifier:
+  override protected def structuralType: DataType                   = givenDataType
   override def leafName: String                                     = unquotedValue
   override def fullName: String                                     = unquotedValue
-  override def toResolved(dataType: DataType): BackQuotedIdentifier = this.copy(dataType = dataType)
+  override def toResolved(dataType: DataType): BackQuotedIdentifier = this.copy(givenDataType =
+    dataType
+  )
 
 case class BackquoteInterpolatedIdentifier(
     prefix: NameExpr,
     parts: List[Expression],
-    override val dataType: DataType,
+    givenDataType: DataType,
     span: Span
 ) extends Identifier:
-  override def children: Seq[Expression] = parts
-  override def fullName: String          = "<backquote interpolation>"
-  override def unquotedValue: String     = "<backquote interpolation>"
+  override protected def structuralType: DataType = givenDataType
+  override def children: Seq[Expression]          = parts
+  override def fullName: String                   = "<backquote interpolation>"
+  override def unquotedValue: String              = "<backquote interpolation>"
 
 sealed trait JoinCriteria  extends Expression
 case object NoJoinCriteria extends JoinCriteria with LeafExpression:
@@ -256,8 +267,8 @@ case class SortItem(
     span: Span
 ) extends Expression
     with UnaryExpression:
-  override def dataType: DataType = sortKey.dataType
-  override def child: Expression  = sortKey
+  override protected def structuralType: DataType = sortKey.dataType
+  override def child: Expression                  = sortKey
 
 // Sort ordering
 enum SortOrdering(val expr: String):
@@ -318,7 +329,7 @@ case class FunctionApply(
   override def children: Seq[Expression] =
     Seq(base) ++ args ++ window.toSeq ++ filter.toSeq ++ columnAliases.getOrElse(Nil)
 
-  override def dataType: DataType = base.dataType
+  override protected def structuralType: DataType = base.dataType
 
 case class WindowApply(
     base: Expression,
@@ -326,18 +337,52 @@ case class WindowApply(
     nullTreatment: Option[NullTreatment] = None,
     span: Span
 ) extends Expression:
-  override def children: Seq[Expression] = Seq(base, window)
-  override def dataType: DataType        = base.dataType
+  override def children: Seq[Expression]          = Seq(base, window)
+  override protected def structuralType: DataType = base.dataType
 
+/**
+  * An argument of a call.
+  *
+  * @param name
+  *   the name of the argument, when the syntax makes it one (e.g. table functions, `run flow`)
+  * @param paramName
+  *   set for `x = v` in a call that may or may not declare a parameter x. The value is the
+  *   comparison `x = v`, and only the code that binds arguments to declared parameters reads this,
+  *   through [[bindTo]]
+  */
 case class FunctionArg(
     name: Option[TermName] = None,
     value: Expression,
     isDistinct: Boolean = false,
     orderBy: List[SortItem] = Nil,
-    span: Span
+    span: Span,
+    paramName: Option[TermName] = None
 ) extends Expression:
-  override def children: Seq[Expression] = value +: orderBy
-  override def dataType: DataType        = value.dataType
+  /**
+    * This argument for a definition with the given parameters: `x = v` names the argument if x is a
+    * parameter, and is a comparison otherwise
+    */
+  def bindTo(params: Seq[TermName]): FunctionArg =
+    (paramName, value) match
+      case (Some(n), eq: Eq) if params.contains(n) =>
+        copy(name = paramName, value = eq.right, paramName = None)
+      case _ =>
+        this
+
+  /** The argument as a positional one */
+  def withoutName: FunctionArg =
+    if name.isEmpty then
+      this
+    else
+      copy(name = None)
+
+  /** True when the argument is a bare value: no name, no DISTINCT and no ORDER BY */
+  def isPlainArg: Boolean = name.isEmpty && !isDistinct && orderBy.isEmpty
+
+  override def children: Seq[Expression]          = value +: orderBy
+  override protected def structuralType: DataType = value.dataType
+
+end FunctionArg
 
 case class ArrayAccess(arrayExpr: Expression, index: Expression, span: Span) extends Expression:
   override def children: Seq[Expression] = Seq(arrayExpr, index)
@@ -354,7 +399,8 @@ case class ListExpr(exprs: List[Expression], span: Span) extends Expression:
 
 // Conditional expression
 sealed trait ConditionalExpression extends Expression:
-  override def dataType: DataType = DataType.BooleanType
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.BooleanType
 
 case class NoOp(span: Span) extends ConditionalExpression with LeafExpression
 
@@ -487,8 +533,8 @@ case class NotDistinctFrom(left: Expression, right: Expression, span: Span)
   override def operatorName: String = "is not distinct from"
 
 case class AtTimeZone(expr: Expression, timezone: Expression, span: Span) extends Expression:
-  override def children: Seq[Expression] = Seq(expr, timezone)
-  override def dataType: DataType        = DataType.TimestampType(
+  override def children: Seq[Expression]          = Seq(expr, timezone)
+  override protected def structuralType: DataType = DataType.TimestampType(
     DataType.TimestampField.TIMESTAMP,
     withTimeZone = true
   )
@@ -514,17 +560,29 @@ case class CaseExpr(
 case class WhenClause(condition: Expression, result: Expression, span: Span) extends Expression:
   override def children: Seq[Expression] = Seq(condition, result)
 
-case class Exists(child: Expression, span: Span) extends Expression with UnaryExpression
+case class Exists(child: Expression, span: Span) extends Expression with UnaryExpression:
+  // Statically known type, assigned at construction (issue #71): EXISTS is never NULL
+  this.tpe = DataType.BooleanType
 
 enum TestType(val expr: String):
-  case ShouldBe         extends TestType("should be")
-  case ShouldNotBe      extends TestType("should not be")
-  case ShouldContain    extends TestType("should contain")
-  case ShouldNotContain extends TestType("should not contain")
+  case ShouldBe           extends TestType("should be")
+  case ShouldNotBe        extends TestType("should not be")
+  case ShouldBeExactly    extends TestType("should be exactly")
+  case ShouldNotBeExactly extends TestType("should not be exactly")
+  case ShouldContain      extends TestType("should contain")
+  case ShouldNotContain   extends TestType("should not contain")
+
+/**
+  * The rows that a test expects in any order, `{[1, 'a'], [2, 'b']}`. Duplicates count. It appears
+  * only on the right side of `should be` and its variants
+  */
+case class RowBag(rows: List[ArrayConstructor], span: Span) extends Expression:
+  override def children: Seq[Expression] = rows
 
 case class ShouldExpr(testType: TestType, left: Expression, right: Expression, span: Span)
     extends Expression:
-  override def dataType: DataType        = DataType.BooleanType
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.BooleanType
   override def children: Seq[Expression] = Seq(left, right)
 
 // Arithmetic expr
@@ -546,7 +604,7 @@ case class ArithmeticBinaryExpr(
 ) extends ArithmeticExpression
     with BinaryExpression:
 
-  override def dataType: DataType =
+  override protected def structuralType: DataType =
     left.dataType match
       case l if l == right.dataType =>
         l
@@ -654,7 +712,8 @@ case class DistinctSet(span: Span) extends SetQuantifier:
   override def toString: String    = "DISTINCT"
   override def isDistinct: Boolean = true
 
-case class This(override val dataType: DataType, span: Span) extends LeafExpression
+case class This(givenDataType: DataType, span: Span) extends LeafExpression:
+  override protected def structuralType: DataType = givenDataType
 
 // Literal
 sealed trait Literal extends Expression:
@@ -674,11 +733,13 @@ sealed trait Literal extends Expression:
   def unquotedValue: String = stringValue
 
 case class NullLiteral(span: Span) extends Literal with LeafExpression:
-  override def dataType: DataType  = DataType.NullType
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.NullType
   override def stringValue: String = "null"
 
 sealed trait BooleanLiteral extends Literal:
-  override def dataType: DataType = DataType.BooleanType
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.BooleanType
   def booleanValue: Boolean
 
 case class TrueLiteral(span: Span) extends BooleanLiteral with LeafExpression:
@@ -690,7 +751,8 @@ case class FalseLiteral(span: Span) extends BooleanLiteral with LeafExpression:
   override def booleanValue: Boolean = false
 
 sealed trait StringLiteral extends Literal with LeafExpression:
-  override def dataType: DataType = DataType.StringType
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.StringType
 
 object StringLiteral:
   def fromString(s: String, span: Span = NoSpan): StringLiteral =
@@ -718,37 +780,51 @@ case class DoubleQuoteString(override val unquotedValue: String, span: Span) ext
 case class TripleQuoteString(override val unquotedValue: String, span: Span) extends StringLiteral:
   override def stringValue: String = s"\"\"\"${unquotedValue}\"\"\""
   override def sqlExpr: String     =
-    // SQL doesn't support multi-line triple quotes,
-    // So split the string into multiple lines
-    val lines               = unquotedValue.split("\n")
+    // SQL doesn't support multi-line triple quotes, so split the string into one literal per
+    // line, gluing them with chr(10) so the newlines survive in the result (#1698).
+    // The -1 limit keeps trailing empty lines, preserving trailing newlines too
+    val lines               = unquotedValue.split("\n", -1)
     val parts: List[String] =
       lines
         .map { line =>
           StringLiteral.fromString(line, span).sqlExpr
         }
         .toList
-    parts.mkString(" || ")
+    parts.mkString(" || chr(10) || ")
 
 case class StringPart(value: String, span: Span) extends Literal with LeafExpression:
-  override def dataType: DataType  = DataType.StringType
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.StringType
   override def stringValue: String = value
 
 case class JsonLiteral(value: String, span: Span) extends Literal with LeafExpression:
-  override def dataType: DataType  = DataType.JsonType
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.JsonType
   override def stringValue: String = value
 
 case class TimeLiteral(value: String, span: Span) extends Literal with LeafExpression:
-  override def dataType: DataType  = DataType.TimestampType(TimestampField.TIME, false)
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.TimestampType(TimestampField.TIME, false)
   override def stringValue: String = value
 
 case class TimestampLiteral(value: String, span: Span) extends Literal with LeafExpression:
-  override def dataType: DataType  = DataType.TimestampType(TimestampField.TIMESTAMP, false)
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.TimestampType(TimestampField.TIMESTAMP, false)
   override def stringValue: String = value
+
+object Literal:
+  /** An integer literal: a long, or a decimal when its digits don't fit in 64 bits */
+  def ofInteger(digits: String, stringValue: String, span: Span): Literal =
+    digits.toLongOption match
+      case None if digits.forall(_.isDigit) =>
+        DecimalLiteral(digits, digits, span)
+      case _ =>
+        LongLiteral(digits.toLong, stringValue, span)
 
 case class DecimalLiteral(value: String, override val stringValue: String, span: Span)
     extends Literal
     with LeafExpression:
-  override lazy val dataType: DataType =
+  override protected lazy val structuralType: DataType =
     value.split("\\.") match
       case Array(decimal, frac) =>
         val p = decimal.length + frac.length
@@ -763,27 +839,36 @@ case class DecimalLiteral(value: String, override val stringValue: String, span:
         )
 
 case class CharLiteral(value: String, span: Span) extends Literal with LeafExpression:
-  override def dataType: DataType  = DataType.CharType(None)
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.CharType(None)
   override def stringValue: String = value
 
 case class DoubleLiteral(value: Double, override val stringValue: String, span: Span)
     extends Literal
     with LeafExpression:
-  override def dataType: DataType = DataType.DoubleType
-  override def sqlExpr: String    = value.toString
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.DoubleType
+  override def sqlExpr: String = value.toString
 
 case class LongLiteral(value: Long, override val stringValue: String, span: Span)
     extends Literal
     with LeafExpression:
-  override def dataType: DataType = DataType.LongType
-  override def sqlExpr: String    = value.toString
+  // Statically known type, assigned at construction (issue #71)
+  this.tpe = DataType.LongType
+  override def sqlExpr: String = value.toString
 
 case class GenericLiteral(literalType: DataType, value: Literal, span: Span)
     extends Literal
     with LeafExpression:
   override def stringValue: String = value.stringValue
-  override def sqlExpr             = s"${literalType.typeName} ${value.sqlExpr}"
-  override def dataType: DataType  = literalType
+  override def sqlExpr             =
+    literalType match
+      case DataType.DurationType =>
+        s"${DataType.DurationType.sqlExpr} ${value.sqlExpr}"
+      case _ =>
+        s"${literalType.typeName} ${value.sqlExpr}"
+
+  override protected def structuralType: DataType = literalType
 
 case class BinaryLiteral(binary: String, span: Span) extends Literal with LeafExpression:
   override def stringValue: String = binary
@@ -864,23 +949,31 @@ enum IntervalField(val name: String):
   case TimezoneHour   extends IntervalField("timezone_hour")
   case TimezoneMinute extends IntervalField("timezone_minute")
 
+private object ValueTypes:
+  /** The type of values of an array or a map: their only type, or any. A uuid is a string */
+  def merge(types: List[DataType]): DataType =
+    types.distinct match
+      case t :: Nil =>
+        t
+      case ts
+          if ts.contains(DataType.StringType) &&
+            ts.forall(t => t == DataType.StringType || t.typeName.name == "uuid") =>
+        DataType.StringType
+      case _ =>
+        AnyType
+
 // Value constructor
 case class ArrayConstructor(values: List[Expression], span: Span) extends Expression:
 
-  def elementType: DataType =
-    val elemTypes = values.map(_.dataType).distinct
-    if elemTypes.size == 1 then
-      elemTypes.head
-    else
-      AnyType
+  def elementType: DataType = ValueTypes.merge(values.map(_.dataType))
 
-  override def dataType: DataType        = ArrayType(elementType)
-  override def children: Seq[Expression] = values
+  override protected def structuralType: DataType = ArrayType(elementType)
+  override def children: Seq[Expression]          = values
 
 case class RowConstructor(values: List[Expression], span: Span) extends Expression:
-  override def dataType: DataType        = EmbeddedRecordType(values.map(_.dataType))
-  override def children: Seq[Expression] = values
-  override def toString: String          = s"Row(${values.mkString(", ")})"
+  override protected def structuralType: DataType = EmbeddedRecordType(values.map(_.dataType))
+  override def children: Seq[Expression]          = values
+  override def toString: String                   = s"Row(${values.mkString(", ")})"
 
 case class StructValue(fields: List[StructField], span: Span) extends Expression:
   override def children: Seq[Expression] = fields
@@ -889,6 +982,24 @@ case class StructField(name: String, value: Expression, span: Span) extends Expr
   override def children: Seq[Expression] = Seq(value)
 
 case class MapValue(entries: List[MapEntry], span: Span) extends Expression:
+  private def mergedType(types: List[DataType]): DataType =
+    // Map literal keys may parse as plain identifiers without a resolved type; `any` keeps the
+    // map type itself resolved so that map functions can be looked up
+    ValueTypes.merge(
+      types.map(t =>
+        if t.isResolved then
+          t
+        else
+          AnyType
+      )
+    )
+
+  override protected def structuralType: DataType =
+    if entries.isEmpty then
+      MapType(AnyType, AnyType)
+    else
+      MapType(mergedType(entries.map(_.key.dataType)), mergedType(entries.map(_.value.dataType)))
+
   override def children: Seq[Expression] = entries
 
 case class MapEntry(key: Expression, value: Expression, span: Span) extends Expression:
@@ -941,8 +1052,8 @@ case class SubQueryExpression(query: Relation, span: Span) extends Expression:
 
 case class Cast(expr: Expression, castType: DataType, tryCast: Boolean = false, span: Span)
     extends UnaryExpression:
-  override def child: Expression  = expr
-  override def dataType: DataType = castType
+  override def child: Expression                  = expr
+  override protected def structuralType: DataType = castType
 
 case class SchemaProperty(key: NameExpr, value: Expression, span: Span) extends Expression:
   override def children: Seq[Expression] = Seq(key, value)
@@ -957,12 +1068,15 @@ case class ColumnDef(
     comment: Option[String] = None,
     defaultValue: Option[Expression] = None,
     properties: List[(NameExpr, Expression)] = Nil,
-    position: Option[String] = None // FIRST, LAST, or AFTER column_name
+    position: Option[String] = None, // FIRST, LAST, or AFTER column_name
+    // Key constraints (#1997), declared as soft words in table-declaration field position
+    primaryKey: Boolean = false,
+    unique: Boolean = false
 ) extends TableElement
     with UnaryExpression:
-  override def toString: String   = s"${columnName.leafName}:${columnType.wvExpr}"
-  override def child: Expression  = columnName
-  override def dataType: DataType = columnType
+  override def toString: String                   = s"${columnName.leafName}:${columnType.wvExpr}"
+  override def child: Expression                  = columnName
+  override protected def structuralType: DataType = columnType
 
 //
 //case class ColumnType(tpe: NameExpr, span: Span) extends LeafExpression
@@ -979,8 +1093,8 @@ trait GroupingKey extends UnaryExpression:
   override def child: Expression
 
 case class UnresolvedGroupingKey(name: NameExpr, child: Expression, span: Span) extends GroupingKey:
-  override def dataType: DataType = child.dataType
-  override def index: Option[Int] = None
+  override protected def structuralType: DataType = child.dataType
+  override def index: Option[Int]                 = None
   override def toString: String = s"GroupingKey(${index.map(i => s"${i}:").getOrElse("")}${child})"
   override lazy val resolved: Boolean = child.dataType.isResolved
 
@@ -992,8 +1106,7 @@ case class GroupingSets(groupingSets: List[List[GroupingKey]], span: Span) exten
     .flatMap(_.headOption)
     .getOrElse(NameExpr.EmptyName)
 
-  override def dataType: DataType = DataType.UnknownType
-  override def toString: String   =
+  override def toString: String =
     s"GROUPING SETS(${groupingSets.map(set => s"(${set.mkString(",")})").mkString(",")})"
 
   override lazy val resolved: Boolean    = groupingSets.forall(_.forall(_.resolved))
@@ -1003,7 +1116,6 @@ case class Cube(groupingKeys: List[GroupingKey], span: Span) extends GroupingKey
   override def name: NameExpr            = NameExpr.EmptyName
   override def index: Option[Int]        = None
   override def child: Expression         = groupingKeys.headOption.getOrElse(NameExpr.EmptyName)
-  override def dataType: DataType        = DataType.UnknownType
   override def toString: String          = s"CUBE(${groupingKeys.mkString(",")})"
   override lazy val resolved: Boolean    = groupingKeys.forall(_.resolved)
   override def children: Seq[Expression] = groupingKeys
@@ -1012,7 +1124,6 @@ case class Rollup(groupingKeys: List[GroupingKey], span: Span) extends GroupingK
   override def name: NameExpr            = NameExpr.EmptyName
   override def index: Option[Int]        = None
   override def child: Expression         = groupingKeys.headOption.getOrElse(NameExpr.EmptyName)
-  override def dataType: DataType        = DataType.UnknownType
   override def toString: String          = s"ROLLUP(${groupingKeys.mkString(",")})"
   override lazy val resolved: Boolean    = groupingKeys.forall(_.resolved)
   override def children: Seq[Expression] = groupingKeys
@@ -1023,8 +1134,9 @@ case class Extract(interval: IntervalField, expr: Expression, span: Span) extend
 case class InterpolatedString(
     prefix: NameExpr,
     parts: List[Expression],
-    override val dataType: DataType,
+    givenDataType: DataType,
     isTripleQuote: Boolean,
     span: Span
 ) extends Expression:
-  override def children: Seq[Expression] = parts
+  override protected def structuralType: DataType = givenDataType
+  override def children: Seq[Expression]          = parts

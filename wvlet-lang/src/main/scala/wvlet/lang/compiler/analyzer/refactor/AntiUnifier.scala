@@ -18,7 +18,7 @@ import wvlet.lang.api.Span.NoSpan
 import wvlet.lang.model.DataType
 import wvlet.lang.model.plan.*
 import wvlet.lang.model.expr.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import scala.collection.mutable
 import java.util.concurrent.atomic.AtomicInteger
@@ -421,7 +421,7 @@ object AntiUnifier extends LogSupport:
     BackquoteInterpolatedIdentifier(
       prefix = NameExpr.EmptyName,
       parts = List(NamedParameter(paramName, NoSpan)),
-      dataType = DataType.UnknownType,
+      givenDataType = DataType.UnknownType,
       span = NoSpan
     )
 

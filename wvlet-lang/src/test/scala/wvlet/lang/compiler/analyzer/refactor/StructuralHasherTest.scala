@@ -13,13 +13,13 @@
  */
 package wvlet.lang.compiler.analyzer.refactor
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.api.Span.NoSpan
 import wvlet.lang.model.plan.*
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.DataType
 
-class StructuralHasherTest extends AirSpec:
+class StructuralHasherTest extends UniTest:
 
   private def createTableRef(name: String): TableRef =
     TableRef(UnquotedIdentifier(name, NoSpan), NoSpan)

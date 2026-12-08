@@ -13,7 +13,7 @@
  */
 package wvlet.lang.compiler.analyzer.refactor
 
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * Score weights for the four components of the ranking formula.

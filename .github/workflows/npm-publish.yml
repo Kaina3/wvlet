@@ -32,34 +32,38 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
-          cache: sbt
+      - uses: ./.github/actions/sbt-cache
 
       - uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
           cache: 'pnpm'
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: Build Scala.js SDK
+      - name: Build Scala.js SDK (optimized)
         run: ./sbt "sdkJs/fullLinkJS"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # build:ts only — `run build` would re-link with fastLinkJS and overwrite the
+      # optimized bundle (#1894). prepublishOnly verifies the package contents.
       - name: Build TypeScript
-        run: pnpm --filter @wvlet/wvlet run build
+        run: pnpm --filter @wvlet/wvlet run build:ts
 
+      # The tests import lib/main.js, so this exercises the optimized bundle that ships
       - name: Run tests
         run: pnpm --filter @wvlet/wvlet run test:ci
 
@@ -76,14 +80,24 @@ jobs:
         run: |
           pnpm version ${{ inputs.version }} --no-git-tag-version
 
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
       - name: Publish to NPM
         working-directory: sdks/typescript
-        run: pnpm publish --no-git-checks --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+  # Install the packed @wvlet/cli on Linux, macOS, and Windows and run it before publishing
+  smoke-cli-node:
+    name: Smoke-test @wvlet/cli
+    if: |
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.package == 'cli-node')
+    uses: ./.github/workflows/cli-node.yml
 
   publish-cli-node:
     name: Publish @wvlet/cli (Node.js) to NPM
+    needs: smoke-cli-node
     if: |
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.package == 'cli-node')
@@ -93,21 +107,22 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
-          cache: sbt
+      - uses: ./.github/actions/sbt-cache
 
       - uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
           cache: 'pnpm'
           cache-dependency-path: pnpm-lock.yaml
@@ -131,11 +146,12 @@ jobs:
         run: |
           pnpm version ${{ inputs.version }} --no-git-tag-version
 
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
       - name: Publish to NPM
         working-directory: sdks/cli-node
-        run: pnpm publish --no-git-checks --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
 
   publish-prismjs:
     name: Publish Prism.js Wvlet extension to NPM
@@ -148,14 +164,15 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
           cache: 'pnpm'
           cache-dependency-path: pnpm-lock.yaml
@@ -182,11 +199,12 @@ jobs:
         run: |
           pnpm version ${{ inputs.version }} --no-git-tag-version
 
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
       - name: Publish to NPM
         working-directory: prismjs-wvlet
-        run: pnpm publish --no-git-checks --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
 
   publish-highlightjs:
     name: Publish highlight.js extension to NPM
@@ -199,14 +217,15 @@ jobs:
       id-token: write
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: pnpm/action-setup@v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
           cache: 'pnpm'
           cache-dependency-path: pnpm-lock.yaml
@@ -236,8 +255,9 @@ jobs:
         run: |
           pnpm version ${{ inputs.version }} --no-git-tag-version
 
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
       - name: Publish to NPM
         working-directory: highlightjs-wvlet
-        run: pnpm publish --no-git-checks --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public

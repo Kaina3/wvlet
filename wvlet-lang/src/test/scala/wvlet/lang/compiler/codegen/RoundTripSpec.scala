@@ -54,6 +54,7 @@ end RoundTripSpec
 
 class RoundTripSpecBasic extends RoundTripSpec("spec/basic")
 class RoundTripSpecTPCH  extends RoundTripSpec("spec/tpch")
+class RoundTripSpecTPCDS extends RoundTripSpec("spec/tpcds")
 //class WvletRoundTripSpecSqlBasic
 //    extends RoundTripSpec(
 //      "spec/sql/basic",
@@ -66,7 +67,10 @@ class RoundTripSpecTPCH  extends RoundTripSpec("spec/tpch")
 class RoundTripSpecSqlBasic
     extends RoundTripSpec(
       "spec/sql/basic",
-      ignoredSpec = Map("row-map-types.sql" -> "Need to parse `type_name`[]")
+      ignoredSpec = Map(
+        "row-map-types.sql"           -> "Need to parse `type_name`[]",
+        "tablesample-unsupported.sql" -> "Sampling forms that are not parsed yet"
+      )
     )
 
 class RoundTripSpecSqlTPCH extends RoundTripSpec("spec/sql/tpc-h")
