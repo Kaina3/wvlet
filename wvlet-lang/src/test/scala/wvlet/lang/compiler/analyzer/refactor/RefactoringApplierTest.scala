@@ -88,10 +88,8 @@ class RefactoringApplierTest extends UniTest:
       AppliedRefactoring("model1", null, 3, 100),
       AppliedRefactoring("model2", null, 2, 50)
     )
-    val skipped = List(
-      SkippedRefactoring("model3", "No params")
-    )
-    val result = ApplyResult(EmptyRelation(NoSpan), applied, skipped)
+    val skipped = List(SkippedRefactoring("model3", "No params"))
+    val result  = ApplyResult(EmptyRelation(NoSpan), applied, skipped)
 
     result.hasChanges shouldBe true
     result.totalOccurrencesReplaced shouldBe 5

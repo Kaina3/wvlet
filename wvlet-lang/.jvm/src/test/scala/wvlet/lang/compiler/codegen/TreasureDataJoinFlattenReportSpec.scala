@@ -19,25 +19,30 @@ class TreasureDataJoinFlattenReportSpec extends UniTest:
     s.foreach { ch =>
       if ch == '{' then
         depth += 1
-        if depth > maxDepth then maxDepth = depth
+        if depth > maxDepth then
+          maxDepth = depth
       else if ch == '}' then
         depth = math.max(0, depth - 1)
     }
     maxDepth
 
   private def planNodeCount(p: LogicalPlan)(pf: PartialFunction[LogicalPlan, Boolean]): Int =
-    var n = 0
+    var n                          = 0
     def loop(x: LogicalPlan): Unit =
-      if pf.applyOrElse(x, (_: LogicalPlan) => false) then n += 1
+      if pf.applyOrElse(x, (_: LogicalPlan) => false) then
+        n += 1
       x.children.foreach(loop)
     loop(p)
     n
 
   private def maxBracedDepthInPlan(p: LogicalPlan): Int =
     def loop(x: LogicalPlan, depth: Int): Int =
-      val d = x match
-        case _: BracedRelation => depth + 1
-        case _                 => depth
+      val d =
+        x match
+          case _: BracedRelation =>
+            depth + 1
+          case _ =>
+            depth
 
       val childMax = x.children.map(c => loop(c, d)).foldLeft(0)(_ max _)
       d max childMax
@@ -46,18 +51,22 @@ class TreasureDataJoinFlattenReportSpec extends UniTest:
   private def leftDeepJoinDepth(r: Relation): Int =
     def stripBraces(x: Relation): Relation =
       x match
-        case b: BracedRelation => stripBraces(b.child)
-        case other             => other
+        case b: BracedRelation =>
+          stripBraces(b.child)
+        case other =>
+          other
 
     def depth(x: Relation): Int =
       stripBraces(x) match
-        case j: Join => 1 + depth(j.left)
-        case _       => 1
+        case j: Join =>
+          1 + depth(j.left)
+        case _ =>
+          1
 
     depth(r)
 
   private def maxLeftDeepJoinDepthInPlan(p: LogicalPlan): Int =
-    var maxD = 0
+    var maxD                       = 0
     def loop(x: LogicalPlan): Unit =
       x match
         case r: Relation =>
@@ -86,8 +95,14 @@ class TreasureDataJoinFlattenReportSpec extends UniTest:
     val before = rewritten
     val after  = JoinFlattener.rewriteOnly(rewritten)
 
-    val beforeBraced = planNodeCount(before) { case _: BracedRelation => true }
-    val afterBraced  = planNodeCount(after) { case _: BracedRelation => true }
+    val beforeBraced =
+      planNodeCount(before) { case _: BracedRelation =>
+        true
+      }
+    val afterBraced =
+      planNodeCount(after) { case _: BracedRelation =>
+        true
+      }
 
     val beforeBracedDepth = maxBracedDepthInPlan(before)
     val afterBracedDepth  = maxBracedDepthInPlan(after)
@@ -100,7 +115,7 @@ class TreasureDataJoinFlattenReportSpec extends UniTest:
     val wvletAfter  = g.print(after)
 
     // Write the flattened output for inspection
-    val outDir  = Paths.get("..", "Output", "flatten").normalize
+    val outDir = Paths.get("..", "Output", "flatten").normalize
     Files.createDirectories(outDir)
     val outFile = outDir.resolve("query_43519.wv")
     Files.writeString(

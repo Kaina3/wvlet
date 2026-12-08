@@ -173,13 +173,16 @@ class WvletMain(opts: WvletCliGlobalOption) extends WvletCliCommands:
   override protected def buildLogLevel: LogLevel = opts.logLevel
 
   @command(description = "Convert SQL files in a directory to .wv files")
-  def to_wvlet_dir(compilerOption: WvletCliCompileOption, opt: SqlToWvletDirOption): Unit = handleError {
-    withCompiler(compilerOption, compileProfile(compilerOption)) { compiler =>
-      compiler.convertSqlDirectoryToWvlet(opt)
+  def to_wvlet_dir(compilerOption: WvletCliCompileOption, opt: SqlToWvletDirOption): Unit =
+    handleError {
+      withCompiler(compilerOption, compileProfile(compilerOption)) { compiler =>
+        compiler.convertSqlDirectoryToWvlet(opt)
+      }
     }
-  }
 
-  @command(description = "Export readability metrics (DRY/SN/PR/JI) as jsonl for query files in a directory")
+  @command(description =
+    "Export readability metrics (DRY/SN/PR/JI) as jsonl for query files in a directory"
+  )
   def export_readability_metrics(
       compilerOption: WvletCliCompileOption,
       opt: ReadabilityMetricsDirOption
@@ -201,16 +204,25 @@ class WvletMain(opts: WvletCliGlobalOption) extends WvletCliCommands:
   @command(description = "Show DRY debug details (node counts, repeats) for a query")
   def show_dry_debug(compilerOption: WvletCliCompileOption, top_k: Int = 10): Unit = handleError {
     withCompiler(compilerOption, compileProfile(compilerOption)) { compiler =>
-      val d = compiler.showDRYDebug(topK = top_k)
-      val top = d.top_repeated.map { case (k, c) => s"{\"sig\":\"${k}\",\"count\":${c}}" }.mkString("[", ",", "]")
+      val d   = compiler.showDRYDebug(topK = top_k)
+      val top = d
+        .top_repeated
+        .map { case (k, c) =>
+          s"{\"sig\":\"${k}\",\"count\":${c}}"
+        }
+        .mkString("[", ",", "]")
       println(
-        s"{\"DRY\":${d.DRY},\"total_nodes\":${d.total_nodes},\"duplicate_nodes\":${d.duplicate_nodes},\"distinct_subplans\":${d.distinct_subplans},\"top_repeated\":${top}}"
+        s"{\"DRY\":${d.DRY},\"total_nodes\":${d.total_nodes},\"duplicate_nodes\":${d
+            .duplicate_nodes},\"distinct_subplans\":${d.distinct_subplans},\"top_repeated\":${top}}"
       )
     }
   }
 
   @command(description = "Analyze query for refactoring opportunities")
-  def analyze_patterns(compilerOption: WvletCliCompileOption, patternOption: PatternAnalysisOption): Unit = handleError {
+  def analyze_patterns(
+      compilerOption: WvletCliCompileOption,
+      patternOption: PatternAnalysisOption
+  ): Unit = handleError {
     withCompiler(compilerOption, compileProfile(compilerOption)) { compiler =>
       compiler.analyzePatterns(patternOption)
     }

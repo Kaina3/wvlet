@@ -988,9 +988,9 @@ class SqlGenerator(config: CodeFormatterConfig)(using ctx: Context = Context.NoC
         unsupportedNode(s"Update ${u.nodeName}", u.span)
 
   /**
-    * Generate a flat JOIN chain SQL without wrapping each join in select * from.
-    * This walks the left spine of the join tree, collecting all joins, then generates
-    * a flat: t1 join t2 on ... join t3 on ... structure.
+    * Generate a flat JOIN chain SQL without wrapping each join in select * from. This walks the
+    * left spine of the join tree, collecting all joins, then generates a flat: t1 join t2 on ...
+    * join t3 on ... structure.
     */
   private def flatJoinChain(j: Join)(using sc: SyntaxContext): Doc =
     // Collect all joins in left-deep order: [(relation, joinType, condition)]
@@ -1054,6 +1054,8 @@ class SqlGenerator(config: CodeFormatterConfig)(using ctx: Context = Context.NoC
 
     // Combine: leftDoc join t2 on ... join t3 on ...
     group(leftDoc + joinDocs.foldLeft(empty)(_ + _))
+
+  end flatJoinChain
 
   /**
     * Print Relation nodes while tracking the parent nodes (e.g., filter, sort) for merging them

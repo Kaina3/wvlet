@@ -7,7 +7,7 @@ import java.io.File
 
 /**
   * A test to debug and print the logical plan of a specific query.
-  * 
+  *
   * Run with: ./sbt 'langJVM/testOnly wvlet.lang.compiler.DebugLogicalPlanSpec'
   */
 class DebugLogicalPlanSpec extends UniTest:
@@ -15,24 +15,26 @@ class DebugLogicalPlanSpec extends UniTest:
   // ============================================================
   // ★★★ 見たいファイルのパスをここに指定 ★★★
   // ============================================================
-  val targetFile = "/Users/andersonkaina/Desktop/rs_system/QueryReadability/query_readability_analyze/data/treasuredata/sql/query_43519.sql"
+  // Relative to the wvlet submodule inside query_readability_analyze
+  val targetFile = "../data/treasuredata/sql/query_43519.sql"
   // ============================================================
 
   test("Show logical plan from file") {
     val file = new File(targetFile)
-    require(file.exists(), s"File not found: $targetFile")
+    if !file.exists() then
+      ignore(s"File not found: ${file.getAbsolutePath}")
 
     val content = scala.io.Source.fromFile(file).mkString
-    
+
     // Determine if SQL or Wvlet based on extension
-    val unit = 
+    val unit =
       if targetFile.endsWith(".sql") then
         CompilationUnit.fromSqlString(content)
       else
         CompilationUnit.fromWvletString(content)
 
     val unresolvedPlan = ParserPhase.parseOnly(unit)
-    val rewrittenPlan = RewriteExpr.rewriteOnly(unresolvedPlan)
+    val rewrittenPlan  = RewriteExpr.rewriteOnly(unresolvedPlan)
 
     println("=" * 80)
     println(s"FILE: $targetFile")
@@ -52,16 +54,17 @@ class DebugLogicalPlanSpec extends UniTest:
     // ============================================
     // インラインでクエリを指定する場合はこちら
     // ============================================
-    val wvletQuery = """
+    val wvletQuery =
+      """
       |from orders
       |join customers on orders.customer_id = customers.id
       |where orders.status = 'active'
       |select orders.id, customers.name
     """.stripMargin.trim
 
-    val unit = CompilationUnit.fromWvletString(wvletQuery)
+    val unit           = CompilationUnit.fromWvletString(wvletQuery)
     val unresolvedPlan = ParserPhase.parseOnly(unit)
-    val rewrittenPlan = RewriteExpr.rewriteOnly(unresolvedPlan)
+    val rewrittenPlan  = RewriteExpr.rewriteOnly(unresolvedPlan)
 
     println("=" * 80)
     println("INLINE WVLET QUERY:")
@@ -79,16 +82,17 @@ class DebugLogicalPlanSpec extends UniTest:
     // ============================================
     // SQLクエリを指定する場合はこちら
     // ============================================
-    val sqlQuery = """
+    val sqlQuery =
+      """
       |SELECT o.id, c.name
       |FROM orders o
       |JOIN customers c ON o.customer_id = c.id
       |WHERE o.status = 'active'
     """.stripMargin.trim
 
-    val unit = CompilationUnit.fromSqlString(sqlQuery)
+    val unit           = CompilationUnit.fromSqlString(sqlQuery)
     val unresolvedPlan = ParserPhase.parseOnly(unit)
-    val rewrittenPlan = RewriteExpr.rewriteOnly(unresolvedPlan)
+    val rewrittenPlan  = RewriteExpr.rewriteOnly(unresolvedPlan)
 
     println("=" * 80)
     println("INLINE SQL QUERY:")

@@ -445,7 +445,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         // ModelScan: reference to a defined model with arguments
         code(m) {
           val modelName = text(m.name.fullName)
-          val args =
+          val args      =
             if m.modelArgs.isEmpty then
               empty
             else
@@ -523,7 +523,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
               other
 
         def collectLeftDeepJoinChain(rel: Relation): Option[(Relation, List[JoinItem])] =
-          val items = scala.collection.mutable.ListBuffer.empty[JoinItem]
+          val items         = scala.collection.mutable.ListBuffer.empty[JoinItem]
           var cur: Relation = stripJoinBraces(rel)
 
           var joinType0: Option[JoinType] = None
@@ -558,9 +558,14 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             Some((cur, items.toList))
           else
             None
+        end collectLeftDeepJoinChain
 
         def joinKeyword(joinType: JoinType, asof: Boolean): Doc =
-          val asofDoc: Option[Doc] = if asof then Some(text("asof") + ws) else None
+          val asofDoc: Option[Doc] =
+            if asof then
+              Some(text("asof") + ws)
+            else
+              None
           joinType match
             case JoinType.InnerJoin =>
               empty + asofDoc + text("join")
@@ -594,7 +599,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
 
         collectLeftDeepJoinChain(j) match
           case Some((base, joinItems)) =>
-            val baseDoc = relation(base)
+            val baseDoc   = relation(base)
             val joinLines = joinItems.map { it =>
               val rightDoc = relation(it.right)(using InFromClause)
               val condDoc  = joinCond(it.cond)
@@ -639,6 +644,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             code(j) {
               group(left + joinType + ws + right + nest(wsOrNL + cond))
             }
+        end match
       case u: Union if u.isDistinct =>
         // union is not supported in Wvlet, so rewrite it to dedup(concat)
         code(u) {
@@ -1424,7 +1430,11 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
           text(l.stringValue)
         case bq: BackquoteInterpolatedIdentifier =>
           // Only output prefix if it's not empty
-          val prefixDoc = if bq.prefix.isEmpty then text("") else expr(bq.prefix)
+          val prefixDoc =
+            if bq.prefix.isEmpty then
+              text("")
+            else
+              expr(bq.prefix)
           val body = bq
             .parts
             .map {

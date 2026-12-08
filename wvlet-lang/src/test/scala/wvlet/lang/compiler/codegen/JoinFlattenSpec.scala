@@ -9,7 +9,8 @@ import wvlet.lang.compiler.transform.RewriteExpr
 class JoinFlattenSpec extends UniTest:
 
   test("Flatten parenthesized left-deep join tree") {
-    val sql = """
+    val sql =
+      """
       |SELECT *
       |FROM (((orders o
       |  JOIN customers c ON o.customer_id = c.id)

@@ -58,20 +58,20 @@ case class CollectedSubtree(
 end CollectedSubtree
 
 /**
-  * Lightweight metadata for a subtree occurrence.
-  * Unlike CollectedSubtree, this does NOT hold a reference to the LogicalPlan root,
-  * allowing the original AST to be garbage-collected immediately after traversal.
-  * Used for memory-efficient global pattern extraction (streaming mode).
+  * Lightweight metadata for a subtree occurrence. Unlike CollectedSubtree, this does NOT hold a
+  * reference to the LogicalPlan root, allowing the original AST to be garbage-collected immediately
+  * after traversal. Used for memory-efficient global pattern extraction (streaming mode).
   */
 case class SubtreeMetadata(
     structuralHash: Int,
-    nodeType:       String,
-    nodeCount:      Int,
-    path:           List[Int],
-    sourceId:       Option[String] = None
+    nodeType: String,
+    nodeCount: Int,
+    path: List[Int],
+    sourceId: Option[String] = None
 ):
   def isDescendantOf(other: SubtreeMetadata): Boolean =
     path.length > other.path.length && path.startsWith(other.path)
+
 end SubtreeMetadata
 
 /**
@@ -116,8 +116,8 @@ object SubtreeCollector extends LogSupport:
     *
     * This supports fast "isDescendantOf" checks:
     *   - Insert ancestor paths
-    *   - For a candidate path, if we encounter a terminal node while traversing,
-    *     then the candidate has an ancestor in the set.
+    *   - For a candidate path, if we encounter a terminal node while traversing, then the candidate
+    *     has an ancestor in the set.
     */
   private class PathTrie:
     private class Node:
@@ -178,10 +178,9 @@ object SubtreeCollector extends LogSupport:
   def collectFromMultiple(
       plans: List[(String, LogicalPlan)],
       config: CollectorConfig = CollectorConfig.default
-  ): List[CollectedSubtree] =
-    plans.flatMap { case (sourceId, plan) =>
-      collect(plan, config, Some(sourceId))
-    }
+  ): List[CollectedSubtree] = plans.flatMap { case (sourceId, plan) =>
+    collect(plan, config, Some(sourceId))
+  }
 
   private def traverse(
       node: LogicalPlan,
@@ -196,44 +195,55 @@ object SubtreeCollector extends LogSupport:
       return (0, 0)
 
     // Calculate depth and node count for this subtree
-    val childResults = node.children.zipWithIndex.map { case (child, idx) =>
-      traverse(child, currentDepth + 1, path :+ idx, config, sourceId, result)
-    }
+    val childResults = node
+      .children
+      .zipWithIndex
+      .map { case (child, idx) =>
+        traverse(child, currentDepth + 1, path :+ idx, config, sourceId, result)
+      }
 
     // Also traverse SubQueryExpression's inner queries (e.g., HAVING subqueries)
     // These are separate logical plans embedded in expressions, not in node.children
     val subQueryExprs = collectSubQueryExpressions(node)
-    subQueryExprs.zipWithIndex.foreach { case (sq, sqIdx) =>
-      // Use offset 1000 to avoid path collision with regular child indices
-      traverse(sq.query, currentDepth + 1, path :+ (1000 + sqIdx), config, sourceId, result)
-    }
+    subQueryExprs
+      .zipWithIndex
+      .foreach { case (sq, sqIdx) =>
+        // Use offset 1000 to avoid path collision with regular child indices
+        traverse(sq.query, currentDepth + 1, path :+ (1000 + sqIdx), config, sourceId, result)
+      }
 
     val depth =
-      if childResults.isEmpty then 1
-      else childResults.map(_._1).max + 1
+      if childResults.isEmpty then
+        1
+      else
+        childResults.map(_._1).max + 1
 
     val nodeCount =
-      if childResults.isEmpty then 1
-      else childResults.map(_._2).sum + 1
+      if childResults.isEmpty then
+        1
+      else
+        childResults.map(_._2).sum + 1
 
     // Decide whether to collect this subtree
     val shouldCollect =
-      isRefactorableNode(node, config) &&
-        depth >= config.minDepth &&
+      isRefactorableNode(node, config) && depth >= config.minDepth &&
         nodeCount >= config.minNodeCount
 
     if shouldCollect then
       val hash = StructuralHasher.hash(node, config.hashConfig)
-      result += CollectedSubtree(
-        root = node,
-        depth = depth,
-        nodeCount = nodeCount,
-        structuralHash = hash,
-        path = path,
-        sourceId = sourceId
-      )
+      result +=
+        CollectedSubtree(
+          root = node,
+          depth = depth,
+          nodeCount = nodeCount,
+          structuralHash = hash,
+          path = path,
+          sourceId = sourceId
+        )
 
     (depth, nodeCount)
+
+  end traverse
 
   /**
     * Determine if a node is a candidate for refactoring
@@ -256,7 +266,7 @@ object SubtreeCollector extends LogSupport:
       // Model references and CTE/WithQuery
       case _: ModelScan | _: WithQuery =>
         true
-        
+
       // Write operations (Append, Save, etc.) - collect the child query for pattern analysis
       case _: Save | _: AppendTo =>
         true
@@ -278,20 +288,20 @@ object SubtreeCollector extends LogSupport:
   def groupByHash(
       subtrees: List[CollectedSubtree],
       minOccurrences: Int = 2
-  ): Map[Int, List[CollectedSubtree]] =
-    subtrees
-      .groupBy(_.structuralHash)
-      .filter { case (_, group) =>
-        group.size >= minOccurrences
-      }
+  ): Map[Int, List[CollectedSubtree]] = subtrees
+    .groupBy(_.structuralHash)
+    .filter { case (_, group) =>
+      group.size >= minOccurrences
+    }
 
   /**
     * Filter to keep only subtrees from different sources (for cross-query analysis)
     */
-  def filterCrossSource(groups: Map[Int, List[CollectedSubtree]]): Map[Int, List[CollectedSubtree]] =
-    groups.filter { case (_, subtrees) =>
-      subtrees.map(_.sourceId).distinct.size >= 2
-    }
+  def filterCrossSource(
+      groups: Map[Int, List[CollectedSubtree]]
+  ): Map[Int, List[CollectedSubtree]] = groups.filter { case (_, subtrees) =>
+    subtrees.map(_.sourceId).distinct.size >= 2
+  }
 
   /**
     * Remove subtrees that are descendants of other subtrees in the same group
@@ -304,7 +314,9 @@ object SubtreeCollector extends LogSupport:
     val bySource = subtrees.groupBy(_.sourceId)
     bySource.valuesIterator.flatMap(removeOverlappingWithinSource).toList
 
-  private def removeOverlappingWithinSource(subtrees: List[CollectedSubtree]): List[CollectedSubtree] =
+  private def removeOverlappingWithinSource(
+      subtrees: List[CollectedSubtree]
+  ): List[CollectedSubtree] =
     if subtrees.size <= 1 then
       subtrees
     else
@@ -333,15 +345,17 @@ object SubtreeCollector extends LogSupport:
     debug(s"  - Sources: ${subtrees.flatMap(_.sourceId).distinct.size}")
 
   /**
-    * Collect SubQueryExpression instances from a LogicalPlan node's expressions.
-    * This finds subqueries embedded in expressions (e.g., HAVING clause subqueries)
-    * that are not reachable via node.children.
+    * Collect SubQueryExpression instances from a LogicalPlan node's expressions. This finds
+    * subqueries embedded in expressions (e.g., HAVING clause subqueries) that are not reachable via
+    * node.children.
     */
   private def collectSubQueryExpressions(node: LogicalPlan): List[SubQueryExpression] =
     def findInExpr(expr: Expression): List[SubQueryExpression] =
       expr match
-        case sq: SubQueryExpression => sq :: Nil
-        case _ => expr.children.flatMap(findInExpr).toList
+        case sq: SubQueryExpression =>
+          sq :: Nil
+        case _ =>
+          expr.children.flatMap(findInExpr).toList
     node.childExpressions.flatMap(findInExpr).toList
 
   // ---------------------------------------------------------------------------
@@ -349,71 +363,88 @@ object SubtreeCollector extends LogSupport:
   // ---------------------------------------------------------------------------
 
   /**
-    * Stream-friendly metadata collection. Traverses `plan` once, emitting SubtreeMetadata
-    * entries into `acc`. The LogicalPlan is NOT retained anywhere in `acc` — drop your
-    * reference to `plan` after calling this method and the AST is eligible for GC.
+    * Stream-friendly metadata collection. Traverses `plan` once, emitting SubtreeMetadata entries
+    * into `acc`. The LogicalPlan is NOT retained anywhere in `acc` — drop your reference to `plan`
+    * after calling this method and the AST is eligible for GC.
     *
-    * @param plan     The root plan to traverse
-    * @param config   Collection configuration
-    * @param sourceId Optional source identifier (e.g. filename)
-    * @param acc      Global accumulator: structuralHash → occurrences
+    * @param plan
+    *   The root plan to traverse
+    * @param config
+    *   Collection configuration
+    * @param sourceId
+    *   Optional source identifier (e.g. filename)
+    * @param acc
+    *   Global accumulator: structuralHash → occurrences
     */
   def collectMetadataInto(
-      plan:     LogicalPlan,
-      config:   CollectorConfig = CollectorConfig.default,
-      sourceId: Option[String]  = None,
-      acc:      scala.collection.mutable.HashMap[Int, scala.collection.mutable.ListBuffer[SubtreeMetadata]]
-  ): Unit =
-    traverseMetadata(plan, 0, Nil, config, sourceId, acc)
-    // `plan` reference is not captured anywhere in `acc` — eligible for GC
+      plan: LogicalPlan,
+      config: CollectorConfig = CollectorConfig.default,
+      sourceId: Option[String] = None,
+      acc: scala.collection.mutable.HashMap[Int, scala.collection.mutable.ListBuffer[
+        SubtreeMetadata
+      ]]
+  ): Unit = traverseMetadata(plan, 0, Nil, config, sourceId, acc)
+  // `plan` reference is not captured anywhere in `acc` — eligible for GC
 
   private def traverseMetadata(
-      node:         LogicalPlan,
+      node: LogicalPlan,
       currentDepth: Int,
-      path:         List[Int],
-      config:       CollectorConfig,
-      sourceId:     Option[String],
-      acc:          scala.collection.mutable.HashMap[Int, scala.collection.mutable.ListBuffer[SubtreeMetadata]]
+      path: List[Int],
+      config: CollectorConfig,
+      sourceId: Option[String],
+      acc: scala.collection.mutable.HashMap[Int, scala.collection.mutable.ListBuffer[
+        SubtreeMetadata
+      ]]
   ): (Int, Int) = // Returns (depth, nodeCount)
     if config.maxDepth > 0 && currentDepth > config.maxDepth then
       return (0, 0)
 
-    val childResults = node.children.zipWithIndex.map { case (child, idx) =>
-      traverseMetadata(child, currentDepth + 1, path :+ idx, config, sourceId, acc)
-    }
+    val childResults = node
+      .children
+      .zipWithIndex
+      .map { case (child, idx) =>
+        traverseMetadata(child, currentDepth + 1, path :+ idx, config, sourceId, acc)
+      }
 
     // Also traverse SubQueryExpression's inner queries (same logic as traverse)
     val subQueryExprs = collectSubQueryExpressions(node)
-    subQueryExprs.zipWithIndex.foreach { case (sq, sqIdx) =>
-      traverseMetadata(sq.query, currentDepth + 1, path :+ (1000 + sqIdx), config, sourceId, acc)
-    }
+    subQueryExprs
+      .zipWithIndex
+      .foreach { case (sq, sqIdx) =>
+        traverseMetadata(sq.query, currentDepth + 1, path :+ (1000 + sqIdx), config, sourceId, acc)
+      }
 
     val depth =
-      if childResults.isEmpty then 1
-      else childResults.map(_._1).max + 1
+      if childResults.isEmpty then
+        1
+      else
+        childResults.map(_._1).max + 1
 
     val nodeCount =
-      if childResults.isEmpty then 1
-      else childResults.map(_._2).sum + 1
+      if childResults.isEmpty then
+        1
+      else
+        childResults.map(_._2).sum + 1
 
     val shouldCollect =
-      isRefactorableNode(node, config) &&
-        depth >= config.minDepth &&
+      isRefactorableNode(node, config) && depth >= config.minDepth &&
         nodeCount >= config.minNodeCount
 
     if shouldCollect then
       val hash = StructuralHasher.hash(node, config.hashConfig)
       val meta = SubtreeMetadata(
         structuralHash = hash,
-        nodeType       = node.getClass.getSimpleName.toLowerCase,
-        nodeCount      = nodeCount,
-        path           = path,
-        sourceId       = sourceId
+        nodeType = node.getClass.getSimpleName.toLowerCase,
+        nodeCount = nodeCount,
+        path = path,
+        sourceId = sourceId
       )
       acc.getOrElseUpdate(hash, scala.collection.mutable.ListBuffer.empty) += meta
       // `node` is NOT captured anywhere in `meta` — eligible for GC after this point
 
     (depth, nodeCount)
+
+  end traverseMetadata
 
   /**
     * Remove SubtreeMetadata entries that are descendants of another entry from the same source.
@@ -423,7 +454,9 @@ object SubtreeCollector extends LogSupport:
     val bySource = metas.groupBy(_.sourceId)
     bySource.valuesIterator.flatMap(removeMetadataOverlappingMetaWithinSource).toList
 
-  private def removeMetadataOverlappingMetaWithinSource(metas: List[SubtreeMetadata]): List[SubtreeMetadata] =
+  private def removeMetadataOverlappingMetaWithinSource(
+      metas: List[SubtreeMetadata]
+  ): List[SubtreeMetadata] =
     if metas.size <= 1 then
       metas
     else
@@ -447,16 +480,20 @@ object SubtreeCollector extends LogSupport:
     *   - Indices 0..N-1 address the N children of the node.
     *   - Indices >= 1000 address SubQueryExpression inner queries (1000+sqIdx).
     *
-    * @param plan The root plan to navigate from.
-    * @param path The path to follow (empty = return root).
-    * @return The subtree at the path, or None if the path is invalid.
+    * @param plan
+    *   The root plan to navigate from.
+    * @param path
+    *   The path to follow (empty = return root).
+    * @return
+    *   The subtree at the path, or None if the path is invalid.
     */
   def navigatePath(plan: LogicalPlan, path: List[Int]): Option[LogicalPlan] =
     path match
-      case Nil => Some(plan)
+      case Nil =>
+        Some(plan)
       case head :: tail =>
         if head >= 1000 then
-          val sqIdx        = head - 1000
+          val sqIdx         = head - 1000
           val subQueryExprs = collectSubQueryExpressions(plan)
           if sqIdx >= 0 && sqIdx < subQueryExprs.size then
             navigatePath(subQueryExprs(sqIdx).query, tail)
