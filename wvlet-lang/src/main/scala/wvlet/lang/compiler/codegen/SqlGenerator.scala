@@ -1267,11 +1267,7 @@ class SqlGenerator(config: CodeFormatterConfig)(using ctx: Context = Context.NoC
               hd :: tl
         val op  = text(s.toSQLOp)
         val sql = verticalAppend(rels, op)
-        // Only wrap with parentheses if the outer context requires it (e.g., in a subquery)
-        if sc.isNested && !sc.inFromClause then
-          indentedParen(sql)
-        else
-          sql
+        selectExpr(sql)
       case p: Pivot => // pivot without explicit aggregations
         selectExpr(
           group(
