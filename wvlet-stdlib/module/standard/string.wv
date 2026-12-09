@@ -1,40 +1,410 @@
 package wvlet.standard
 
-type string = {
+trait string = {
+  -- @example '42'.to_int
   def to_int: int = sql"cast(${this} as bigint)"
+  -- @example '42'.to_long
   def to_long: long = sql"cast(${this} as bigint)"
   def to_float: float = sql"cast(${this} as double)"
+  -- @example '3.14'.to_double
   def to_double: double = sql"cast(${this} as double)"
+  -- @example 'true'.to_boolean
   def to_boolean: boolean = sql"cast(${this} as boolean)"
+  -- @example '2024-03-15'.to_date
   def to_date: date = sql"cast(${this} as date)"
+  -- @example '2024-03-15 10:30:00'.to_timestamp
+  def to_timestamp: timestamp = sql"cast(${this} as timestamp)"
 
   -- if the string is null, return the default value
+  -- @example from [['a'], [null]] as t(s) select s.or_else('-')
   def or_else(other:string): string = sql"coalesce(${this},${other})"
 
   -- TODO: Decide how to handle infix operators
   -- def +(other:string): string = sql"${this} || ${other}"
-  def length: int = sql"length(${this})"
-  def trim: string = sql"trim(${this})"
 
+  -- Number of characters in the string
+  -- @example 'San Francisco'.length
+  def length: int = sql"length(${this})"
+  -- @example 'tokyo'.upper
+  def upper: string = sql"upper(${this})"
+  -- @example 'Ada.Lovelace@Example.com'.lower
+  def lower: string = sql"lower(${this})"
+  -- @example '  blue whale  '.trim
+  def trim: string = sql"trim(${this})"
+  -- @example '   42.50'.ltrim
+  def ltrim: string = sql"ltrim(${this})"
+  -- @example 'Dear Grace,  '.rtrim
+  def rtrim: string = sql"rtrim(${this})"
+  -- @example 'stressed'.reverse
+  def reverse: string = sql"reverse(${this})"
+
+  -- Concatenate the given string after this string
+  -- @example 'sun'.concat('flower')
+  def concat(other:string): string = sql"${this} || ${other}"
+
+  -- Replace all occurrences of the search string with the replacement string
+  -- @example 'a-b-c'.replace('-', '/')
+  def replace(search:string, replacement:string): string = sql"replace(${this},${search},${replacement})"
+
+  -- Pad the string to the given length by prepending (lpad) or appending (rpad) the pad string
+  -- @example '42'.lpad(5, '0')
+  def lpad(length:int, pad:string): string = sql"lpad(${this},${length},${pad})"
+  -- @example 'ab'.rpad(5, '.')
+  def rpad(length:int, pad:string): string = sql"rpad(${this},${length},${pad})"
+
+  -- 1-origin position of the first occurrence of the substring (0 if not found)
+  -- @example 'ada@example.com'.strpos('@')
+  def strpos(substr:string): int = sql"strpos(${this},${substr})"
+
+  -- @example 'report-2024.csv'.like('report-%.csv')
   def like(pattern:string): boolean = sql"${this} like ${pattern}"
 
-  def substring(start:int,end:int): string = sql"substring(${this},${start},${end})"
+  -- Substring from the 1-origin start position (to the end, or of the given length)
+  -- @example 'ORD-20417'.substring(5)
+  def substring(start:int): string = sql"substring(${this},${start})"
+  -- @example '2024-03-15'.substring(6, 2)
+  def substring(start:int,length:int): string = sql"substring(${this},${start},${length})"
 
+  -- Extract the first substring matching the regular expression (the whole match, or the given
+  -- capture group). NULL when the pattern does not match; an empty match is ''
+  -- @example from [['order-123']] as t(s) select s.regexp_extract('[0-9]+')
+  def regexp_extract(pattern:string): string = sql"regexp_extract(${this},${pattern})"
+  -- @example from [['key=value']] as t(s) select s.regexp_extract('([a-z]+)=([a-z]+)', 2)
+  def regexp_extract(pattern:string, group_index:int): string = sql"regexp_extract(${this},${pattern},${group_index})"
+
+  -- @example 'https://example.com'.starts_with('https://')
+  def starts_with(prefix:string): boolean = sql"starts_with(${this},${prefix})"
+
+  -- Replace each character of `source` with the character at the same position in `target`;
+  -- characters of `source` with no counterpart in `target` are removed
+  -- @example '2024-03-15'.translate('-', '/')
+  def translate(source:string, target:string): string = sql"translate(${this},${source},${target})"
+
+  -- @example 'b'.in('a', 'b', 'c')
   def in(v:any*): boolean = sql"${this} in (${v})"
+  -- @example 'd'.not_in('a', 'b', 'c')
   def not_in(expr:any*): boolean = sql"${this} not in (${expr})"
 }
 
 -- Using query engine specific dialects
-type string in duckdb = {
-  -- TODO support context-specific functions
-  -- def substring(start:int): string = sql"substring(${this},{start},strlen({this}))"
+trait string in duckdb = {
+  -- @example 'abc123'.regexp_like('^[a-z]+[0-9]+$')
   def regexp_like(pattern:string): boolean = sql"regexp_matches(${this},${pattern})"
+  -- Replace every substring matching the regular expression with the replacement
+  -- @example 'a1b22c333'.regexp_replace('[0-9]+', '#')
+  def regexp_replace(pattern:string, replacement:string): string = sql"regexp_replace(${this},${pattern},${replacement},'g')"
+  -- @example 'dark chocolate cake'.contains('chocolate')
+  def contains(substr:string): boolean = sql"contains(${this},${substr})"
+  -- @example 'holiday.jpg'.ends_with('.jpg')
+  def ends_with(suffix:string): boolean = sql"ends_with(${this},${suffix})"
+  -- Split the string by the separator into an array of strings
+  -- @example 'a,b,c'.split(',')
+  def split(separator:string): array[string] = sql"string_split(${this},${separator})"
+  -- Hex-encoded digest strings
+  -- @example 'ada@example.com'.md5
+  def md5: string = sql"md5(${this})"
+  -- @example 'ada@example.com'.sha256
+  def sha256: string = sql"sha256(${this})"
+  -- @example 'ada@example.com'.sha1
+  def sha1: string = sql"sha1(${this})"
+  -- Base64 and lowercase hex encodings of the string's UTF-8 bytes, and their inverses
+  -- @example 'ada:secret'.to_base64
+  def to_base64: string = sql"to_base64(encode(${this}))"
+  -- @example 'SGVsbG8='.from_base64
+  def from_base64: string = sql"decode(from_base64(${this}))"
+  -- @example 'Hello'.to_hex
+  def to_hex: string = sql"lower(hex(${this}))"
+  -- @example '48656C6C6F'.from_hex
+  def from_hex: string = sql"decode(unhex(${this}))"
+  -- The string as a UUID in lowercase text. An invalid UUID is an error
+  -- @example '019078E5-3F6A-7B1C-8D4E-2F9A0B1C3D5E'.to_uuid
+  def to_uuid: uuid = sql"cast(cast(${this} as uuid) as varchar)"
+  -- Number of bytes in the UTF-8 encoding of the string
+  -- @example 'é'.octet_length
+  def octet_length: int = sql"strlen(${this})"
+  -- Unicode NFC normalization
+  -- @example 'Café'.normalize.length
+  def normalize: string = sql"nfc_normalize(${this})"
+  -- All matches of the regular expression (the whole match, or the given capture group)
+  -- @example 'a1b22c333'.regexp_extract_all('[0-9]+')
+  def regexp_extract_all(pattern:string): array[string] = sql"regexp_extract_all(${this},${pattern})"
+  -- @example 'a=1, b=2'.regexp_extract_all('([a-z])=([0-9])', 1)
+  def regexp_extract_all(pattern:string, group_index:int): array[string] = sql"regexp_extract_all(${this},${pattern},${group_index})"
+  -- Split the string around matches of the regular expression, keeping empty strings
+  -- @example 'a1b22c'.regexp_split('[0-9]+')
+  def regexp_split(pattern:string): array[string] = sql"regexp_split_to_array(${this},${pattern})"
+  -- Percent-encode the UTF-8 bytes except A-Z a-z 0-9 - _ . ~ (a space becomes %20), and decode it
+  -- @example 'a b&c'.url_encode
+  def url_encode: string = sql"url_encode(${this})"
+  -- @example 'a%20b%26c'.url_decode
+  def url_decode: string = sql"url_decode(${this})"
+  -- Number of positions with different characters; the strings must have the same length
+  -- @example 'karolin'.hamming_distance('kathrin')
+  def hamming_distance(other:string): int = sql"hamming(${this},${other})"
+  -- Jaro-Winkler similarity from 0 (different) to 1 (equal); case-sensitive
+  -- @example 'martha'.jaro_winkler_similarity('marhta')
+  def jaro_winkler_similarity(other:string): double = sql"jaro_winkler_similarity(${this},${other})"
+  -- Edit distance between two strings
+  -- @example 'kitten'.levenshtein('sitting')
+  def levenshtein(other:string): int = sql"levenshtein(${this},${other})"
+  -- DuckDB's regexp_extract returns '' when nothing matches, so return it only on a match
+  def regexp_extract(pattern:string): string = sql"case when regexp_matches(${this},${pattern}) then regexp_extract(${this},${pattern}) end"
+  def regexp_extract(pattern:string, group_index:int): string = sql"case when regexp_matches(${this},${pattern}) then regexp_extract(${this},${pattern},${group_index}) end"
+  -- Extract a JSON value from a string holding JSON text
+  -- @example from [['{"a": {"b": 1}}']] as t(j) select j.json_extract('$.a')
+  def json_extract(path:string): json = sql"json_extract(${this},${path})"
+  -- @example '{"name": "Ada", "age": 36}'.json_extract_string('$.name')
+  def json_extract_string(path:string): string = sql"json_extract_string(${this},${path})"
+  -- Parse the string as a timestamp with strftime codes (e.g. '%Y-%m-%d %H:%M:%S'); the whole
+  -- string must match. try_to_timestamp returns NULL where to_timestamp fails
+  -- @example '2024/03/15 10:30'.to_timestamp('%Y/%m/%d %H:%M')
+  def to_timestamp(format:string): timestamp = sql"strptime(${this},${format})"
+  -- @example '2024/03/15'.try_to_timestamp('%Y/%m/%d')
+  def try_to_timestamp(format:string): timestamp = sql"try_strptime(${this},${format})"
+  -- printf-style formatting with this string as the format. Each specifier takes the next argument:
+  -- %s text, %d an int or long, %f a double or decimal; %% is a literal %. Use %-10s or %10s to pad,
+  -- %05d to zero-pad, %+d for a sign, and %.2f for decimal places. Rounding of %f differs slightly
+  -- by engine, and other specifiers are engine-specific. A NULL argument gives NULL. Up to 5 arguments
+  -- @example 'Hello, %s!'.format('Ada')
+  -- @example '%05d'.format(42)
+  -- @example '%.2f'.format(3.14159)
+  def format(a:any): string = sql"printf(${this},${a})"
+  -- @example '%s=%d'.format('x', 3)
+  -- @example '%05d %.2f'.format(42, 3.14159)
+  def format(a:any, b:any): string = sql"printf(${this},${a},${b})"
+  -- @example '%s, %s, %s'.format('Kyoto', 'Osaka', 'Nara')
+  def format(a:any, b:any, c:any): string = sql"printf(${this},${a},${b},${c})"
+  -- @example '%s ordered %d x %s at $%.2f'.format('Ada', 3, 'tea', 4.5)
+  def format(a:any, b:any, c:any, d:any): string = sql"printf(${this},${a},${b},${c},${d})"
+  -- @example '%d-%02d-%02d %02d:%02d'.format(2024, 3, 15, 9, 5)
+  def format(a:any, b:any, c:any, d:any, e:any): string = sql"printf(${this},${a},${b},${c},${d},${e})"
 }
 
-
-type string in trino = {
-  -- TODO support context-specific functions
-  -- def substring(start:int, end:int): string = sql"substring(${this},{start},{end})"
+trait string in trino = {
   def regexp_like(pattern:string): boolean = sql"regexp_like(${this},${pattern})"
+  -- Replace every substring matching the regular expression with the replacement
+  def regexp_replace(pattern:string, replacement:string): string = sql"regexp_replace(${this},${pattern},${replacement})"
+  def contains(substr:string): boolean = sql"strpos(${this},${substr}) > 0"
+  def ends_with(suffix:string): boolean = sql"substr(${this},-length(${suffix})) = ${suffix}"
+  -- Split the string by the separator into an array of strings
+  def split(separator:string): array[string] = sql"split(${this},${separator})"
+  -- Hex-encoded digest strings
+  def md5: string = sql"lower(to_hex(md5(to_utf8(${this}))))"
+  def sha256: string = sql"lower(to_hex(sha256(to_utf8(${this}))))"
+  def sha1: string = sql"lower(to_hex(sha1(to_utf8(${this}))))"
+  -- Base64 and lowercase hex encodings of the string's UTF-8 bytes, and their inverses
+  def to_base64: string = sql"to_base64(to_utf8(${this}))"
+  def from_base64: string = sql"from_utf8(from_base64(${this}))"
+  def to_hex: string = sql"lower(to_hex(to_utf8(${this})))"
+  def from_hex: string = sql"from_utf8(from_hex(${this}))"
+  -- The string as a UUID in lowercase text. An invalid UUID is an error
+  def to_uuid: uuid = sql"cast(cast(${this} as uuid) as varchar)"
+  -- Number of bytes in the UTF-8 encoding of the string
+  def octet_length: int = sql"length(to_utf8(${this}))"
+  -- Unicode NFC normalization
+  def normalize: string = sql"normalize(${this})"
+  -- All matches of the regular expression (the whole match, or the given capture group)
+  def regexp_extract_all(pattern:string): array[string] = sql"regexp_extract_all(${this},${pattern})"
+  def regexp_extract_all(pattern:string, group_index:int): array[string] = sql"regexp_extract_all(${this},${pattern},${group_index})"
+  -- Split the string around matches of the regular expression, keeping empty strings
+  def regexp_split(pattern:string): array[string] = sql"regexp_split(${this},${pattern})"
+  -- Percent-encode the UTF-8 bytes except A-Z a-z 0-9 - _ . ~ (a space becomes %20), and decode it.
+  -- Trino encodes Java-style (a space as +, * kept, ~ encoded), so rewrite those
+  def url_encode: string = sql"replace(replace(replace(url_encode(${this}),'+','%20'),'*','%2A'),'%7E','~')"
+  def url_decode: string = sql"url_decode(replace(${this},'+','%2B'))"
+  -- Number of positions with different characters; the strings must have the same length
+  def hamming_distance(other:string): int = sql"hamming_distance(${this},${other})"
+  -- Edit distance between two strings
+  def levenshtein(other:string): int = sql"levenshtein_distance(${this},${other})"
+  -- Extract a JSON value from a string holding JSON text
+  def json_extract(path:string): json = sql"json_extract(${this},${path})"
+  def json_extract_string(path:string): string = sql"json_extract_scalar(${this},${path})"
+  -- Parse the string as a timestamp with strftime codes; date_parse spells minutes %i, the month
+  -- name %M, and the day name %W
+  def to_timestamp(format:string): timestamp = sql"date_parse(${this},replace(replace(replace(${format},'%M','%i'),'%B','%M'),'%A','%W'))"
+  def try_to_timestamp(format:string): timestamp = sql"try(date_parse(${this},replace(replace(replace(${format},'%M','%i'),'%B','%M'),'%A','%W')))"
+  -- printf-style formatting with this string as the format. Each specifier takes the next argument:
+  -- %s text, %d an int or long, %f a double or decimal; %% is a literal %. Use %-10s or %10s to pad,
+  -- %05d to zero-pad, %+d for a sign, and %.2f for decimal places. Rounding of %f differs slightly
+  -- by engine, and other specifiers are engine-specific. A NULL argument gives NULL. Up to 5 arguments
+  -- Trino's format prints a NULL argument as 'null', so return NULL first
+  def format(a:any): string = sql"case when (${a}) is null then null else format(${this},${a}) end"
+  def format(a:any, b:any): string = sql"case when (${a}) is null or (${b}) is null then null else format(${this},${a},${b}) end"
+  def format(a:any, b:any, c:any): string = sql"case when (${a}) is null or (${b}) is null or (${c}) is null then null else format(${this},${a},${b},${c}) end"
+  def format(a:any, b:any, c:any, d:any): string = sql"case when (${a}) is null or (${b}) is null or (${c}) is null or (${d}) is null then null else format(${this},${a},${b},${c},${d}) end"
+  def format(a:any, b:any, c:any, d:any, e:any): string = sql"case when (${a}) is null or (${b}) is null or (${c}) is null or (${d}) is null or (${e}) is null then null else format(${this},${a},${b},${c},${d},${e}) end"
 }
 
+trait string in hive = {
+  def regexp_like(pattern:string): boolean = sql"${this} rlike ${pattern}"
+  -- Replace every substring matching the regular expression with the replacement
+  def regexp_replace(pattern:string, replacement:string): string = sql"regexp_replace(${this},${pattern},${replacement})"
+  -- Hive's regexp_extract returns '' when nothing matches and defaults to group 1, so return it
+  -- only on a match and pass group 0 for the whole match
+  def regexp_extract(pattern:string): string = sql"case when ${this} rlike ${pattern} then regexp_extract(${this},${pattern},0) end"
+  def regexp_extract(pattern:string, group_index:int): string = sql"case when ${this} rlike ${pattern} then regexp_extract(${this},${pattern},${group_index}) end"
+  -- 1-origin position of the first occurrence of the substring (0 if not found)
+  def strpos(substr:string): int = sql"instr(${this},${substr})"
+  def contains(substr:string): boolean = sql"instr(${this},${substr}) > 0"
+  def starts_with(prefix:string): boolean = sql"instr(${this},${prefix}) = 1"
+  def ends_with(suffix:string): boolean = sql"substr(${this},-length(${suffix})) = ${suffix}"
+  -- Split the string by the separator into an array of strings. Note: Hive treats the
+  -- separator as a regular expression
+  def split(separator:string): array[string] = sql"split(${this},${separator})"
+  -- Hex-encoded digest strings
+  def md5: string = sql"md5(${this})"
+  def sha256: string = sql"sha2(${this},256)"
+  def sha1: string = sql"sha1(${this})"
+  -- Base64 and lowercase hex encodings of the string's UTF-8 bytes, and their inverses
+  def to_base64: string = sql"base64(cast(${this} as binary))"
+  def from_base64: string = sql"cast(unbase64(${this}) as string)"
+  def to_hex: string = sql"lower(hex(${this}))"
+  def from_hex: string = sql"cast(unhex(${this}) as string)"
+  -- Number of bytes in the UTF-8 encoding of the string
+  def octet_length: int = sql"octet_length(${this})"
+  -- Edit distance between two strings
+  def levenshtein(other:string): int = sql"levenshtein(${this},${other})"
+  -- Extract a JSON value from a string holding JSON text (JSONPath, e.g. '$.a.b')
+  def json_extract(path:string): json = sql"get_json_object(${this},${path})"
+  def json_extract_string(path:string): string = sql"get_json_object(${this},${path})"
+  -- printf-style formatting with this string as the format. Each specifier takes the next argument:
+  -- %s text, %d an int or long, %f a double or decimal; %% is a literal %. Use %-10s or %10s to pad,
+  -- %05d to zero-pad, %+d for a sign, and %.2f for decimal places. Rounding of %f differs slightly
+  -- by engine, and other specifiers are engine-specific. A NULL argument gives NULL. Up to 5 arguments
+  -- Hive's printf prints a NULL argument as 'null', so return NULL first
+  def format(a:any): string = sql"case when (${a}) is null then null else printf(${this},${a}) end"
+  def format(a:any, b:any): string = sql"case when (${a}) is null or (${b}) is null then null else printf(${this},${a},${b}) end"
+  def format(a:any, b:any, c:any): string = sql"case when (${a}) is null or (${b}) is null or (${c}) is null then null else printf(${this},${a},${b},${c}) end"
+  def format(a:any, b:any, c:any, d:any): string = sql"case when (${a}) is null or (${b}) is null or (${c}) is null or (${d}) is null then null else printf(${this},${a},${b},${c},${d}) end"
+  def format(a:any, b:any, c:any, d:any, e:any): string = sql"case when (${a}) is null or (${b}) is null or (${c}) is null or (${d}) is null or (${e}) is null then null else printf(${this},${a},${b},${c},${d},${e}) end"
+}
+
+trait string in snowflake = {
+  -- Snowflake's REGEXP_LIKE matches the entire string, so use REGEXP_INSTR for the
+  -- partial-match semantics of the other engines
+  def regexp_like(pattern:string): boolean = sql"regexp_instr(${this},${pattern}) > 0"
+  -- Replace every substring matching the regular expression with the replacement
+  def regexp_replace(pattern:string, replacement:string): string = sql"regexp_replace(${this},${pattern},${replacement})"
+  -- Extract the first substring matching the regular expression
+  def regexp_extract(pattern:string): string = sql"regexp_substr(${this},${pattern})"
+  def regexp_extract(pattern:string, group_index:int): string = sql"regexp_substr(${this},${pattern},1,1,'c',${group_index})"
+  -- 1-origin position of the first occurrence of the substring (0 if not found)
+  def strpos(substr:string): int = sql"charindex(${substr},${this})"
+  def contains(substr:string): boolean = sql"contains(${this},${substr})"
+  def starts_with(prefix:string): boolean = sql"startswith(${this},${prefix})"
+  def ends_with(suffix:string): boolean = sql"endswith(${this},${suffix})"
+  -- Split the string by the separator into an array of strings
+  def split(separator:string): array[string] = sql"split(${this},${separator})"
+  -- Hex-encoded digest strings
+  def md5: string = sql"md5(${this})"
+  def sha256: string = sql"sha2(${this},256)"
+  def sha1: string = sql"sha1(${this})"
+  -- Base64 and lowercase hex encodings of the string's UTF-8 bytes, and their inverses
+  def to_base64: string = sql"base64_encode(${this})"
+  def from_base64: string = sql"base64_decode_string(${this})"
+  def to_hex: string = sql"hex_encode(${this},0)"
+  def from_hex: string = sql"hex_decode_string(${this})"
+  -- Number of bytes in the UTF-8 encoding of the string
+  def octet_length: int = sql"octet_length(${this})"
+  -- All matches of the regular expression (the whole match, or the given capture group)
+  def regexp_extract_all(pattern:string): array[string] = sql"regexp_substr_all(${this},${pattern})"
+  def regexp_extract_all(pattern:string, group_index:int): array[string] = sql"regexp_substr_all(${this},${pattern},1,1,'c',${group_index})"
+  -- Edit distance between two strings
+  def levenshtein(other:string): int = sql"editdistance(${this},${other})"
+  -- Extract a JSON value from a string holding JSON text. Note: Snowflake paths omit the
+  -- leading '$.' (e.g. 'a.b' instead of '$.a.b')
+  def json_extract(path:string): json = sql"get_path(parse_json(${this}),${path})"
+  def json_extract_string(path:string): string = sql"json_extract_path_text(${this},${path})"
+}
+
+trait string in bigquery = {
+  -- BigQuery cast type names differ from the other engines
+  def to_int: int = sql"cast(${this} as int64)"
+  def to_long: long = sql"cast(${this} as int64)"
+  def to_float: float = sql"cast(${this} as float64)"
+  def to_double: double = sql"cast(${this} as float64)"
+  def to_boolean: boolean = sql"cast(${this} as bool)"
+
+  def regexp_like(pattern:string): boolean = sql"regexp_contains(${this},${pattern})"
+  -- Replace every substring matching the regular expression with the replacement
+  def regexp_replace(pattern:string, replacement:string): string = sql"regexp_replace(${this},${pattern},${replacement})"
+  def contains(substr:string): boolean = sql"strpos(${this},${substr}) > 0"
+  def ends_with(suffix:string): boolean = sql"ends_with(${this},${suffix})"
+  -- Split the string by the separator into an array of strings
+  def split(separator:string): array[string] = sql"split(${this},${separator})"
+  -- Hex-encoded digest strings (BigQuery digests return BYTES)
+  def md5: string = sql"lower(to_hex(md5(${this})))"
+  def sha256: string = sql"lower(to_hex(sha256(${this})))"
+  def sha1: string = sql"lower(to_hex(sha1(${this})))"
+  -- Base64 and lowercase hex encodings of the string's UTF-8 bytes, and their inverses
+  def to_base64: string = sql"to_base64(cast(${this} as bytes))"
+  def from_base64: string = sql"cast(from_base64(${this}) as string)"
+  def to_hex: string = sql"to_hex(cast(${this} as bytes))"
+  def from_hex: string = sql"cast(from_hex(${this}) as string)"
+  -- Number of bytes in the UTF-8 encoding of the string
+  def octet_length: int = sql"byte_length(${this})"
+  -- Unicode NFC normalization
+  def normalize: string = sql"normalize(${this})"
+  -- Edit distance between two strings
+  def levenshtein(other:string): int = sql"edit_distance(${this},${other})"
+  -- Extract a JSON value from a string holding JSON text (JSONPath, e.g. '$.a.b')
+  def json_extract(path:string): json = sql"json_extract(${this},${path})"
+  def json_extract_string(path:string): string = sql"json_extract_scalar(${this},${path})"
+  -- Parse the string as a timestamp with strftime codes
+  def to_timestamp(format:string): timestamp = sql"parse_timestamp(${format},${this})"
+  def try_to_timestamp(format:string): timestamp = sql"safe.parse_timestamp(${format},${this})"
+  -- printf-style formatting with this string as the format. Each specifier takes the next argument:
+  -- %s text, %d an int or long, %f a double or decimal; %% is a literal %. Use %-10s or %10s to pad,
+  -- %05d to zero-pad, %+d for a sign, and %.2f for decimal places. Rounding of %f differs slightly
+  -- by engine, and other specifiers are engine-specific. A NULL argument gives NULL. Up to 5 arguments
+  def format(a:any): string = sql"format(${this},${a})"
+  def format(a:any, b:any): string = sql"format(${this},${a},${b})"
+  def format(a:any, b:any, c:any): string = sql"format(${this},${a},${b},${c})"
+  def format(a:any, b:any, c:any, d:any): string = sql"format(${this},${a},${b},${c},${d})"
+  def format(a:any, b:any, c:any, d:any, e:any): string = sql"format(${this},${a},${b},${c},${d},${e})"
+}
+
+-- Reading text with a unit (see units.wv)
+trait string in duckdb = {
+  -- Read text such as 2.5GB or 10 kB as a data size, and text without a unit as bytes. Units are
+  -- case-sensitive. Other text is an error, and NULL in the try_ form
+  -- @example '2.5GB'.to_data_size.to_megabytes
+  def to_data_size: data_size = sql"coalesce((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?)[ ]*(?:B|kB|MB|GB|TB|PB)?[ ]*$', 1) as double) * case when trim(${this}) like '%kB' then 1024e0 when trim(${this}) like '%MB' then 1048576e0 when trim(${this}) like '%GB' then 1073741824e0 when trim(${this}) like '%TB' then 1099511627776e0 when trim(${this}) like '%PB' then 1125899906842624e0 else 1e0 end), cast(case when ${this} is not null and (try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?)[ ]*(?:B|kB|MB|GB|TB|PB)?[ ]*$', 1) as double) * case when trim(${this}) like '%kB' then 1024e0 when trim(${this}) like '%MB' then 1048576e0 when trim(${this}) like '%GB' then 1073741824e0 when trim(${this}) like '%TB' then 1099511627776e0 when trim(${this}) like '%PB' then 1125899906842624e0 else 1e0 end) is null then concat('Invalid data size: ', ${this}) end as double))"
+  -- @example '5 apples'.try_to_data_size
+  def try_to_data_size: data_size = sql"(try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?)[ ]*(?:B|kB|MB|GB|TB|PB)?[ ]*$', 1) as double) * case when trim(${this}) like '%kB' then 1024e0 when trim(${this}) like '%MB' then 1048576e0 when trim(${this}) like '%GB' then 1073741824e0 when trim(${this}) like '%TB' then 1099511627776e0 when trim(${this}) like '%PB' then 1125899906842624e0 else 1e0 end)"
+  -- Read text such as 2.5h or 10 ms as an elapsed time; the unit is required. Other text is an
+  -- error, and NULL in the try_ form
+  -- @example '1.5h'.to_duration.to_minutes
+  def to_duration: duration = sql"to_microseconds(cast(round(case when abs((coalesce((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end), cast(case when ${this} is not null and (try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end) is null then concat('Invalid duration: ', ${this}) end as double))) * 1e6) < 9.2e18 then (coalesce((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end), cast(case when ${this} is not null and (try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end) is null then concat('Invalid duration: ', ${this}) end as double))) * 1e6 end) as bigint))"
+  -- @example '5 apples'.try_to_duration
+  def try_to_duration: duration = sql"to_microseconds(cast(round(case when abs(((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end)) * 1e6) < 9.2e18 then ((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end)) * 1e6 end) as bigint))"
+  -- Read text such as 1.5M or 1,234 as a number, rounding to an integer. Other text is an error, and
+  -- NULL in the try_ form
+  -- @example '1.5M'.to_count
+  def to_count: long = sql"coalesce(case when regexp_matches(${this}, '^[ ]*(-?[0-9][0-9,]*)[ ]*$') then try_cast(replace(trim(${this}), ',', '') as bigint) else try_cast(case when (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) = floor((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) then (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) else sign((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) * floor(abs((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) + 0.5) end as bigint) end, cast(case when ${this} is not null and case when regexp_matches(${this}, '^[ ]*(-?[0-9][0-9,]*)[ ]*$') then try_cast(replace(trim(${this}), ',', '') as bigint) else try_cast(case when (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) = floor((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) then (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) else sign((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) * floor(abs((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) + 0.5) end as bigint) end is null then concat('Invalid count: ', ${this}) end as bigint))"
+  -- @example '5 apples'.try_to_count
+  def try_to_count: long = sql"case when regexp_matches(${this}, '^[ ]*(-?[0-9][0-9,]*)[ ]*$') then try_cast(replace(trim(${this}), ',', '') as bigint) else try_cast(case when (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) = floor((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) then (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) else sign((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) * floor(abs((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) + 0.5) end as bigint) end"
+}
+
+trait string in trino = {
+  -- Read text such as 2.5GB or 10 kB as a data size, and text without a unit as bytes. Units are
+  -- case-sensitive. Other text is an error, and NULL in the try_ form
+  def to_data_size: data_size = sql"coalesce((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?)[ ]*(?:B|kB|MB|GB|TB|PB)?[ ]*$', 1) as double) * case when trim(${this}) like '%kB' then 1024e0 when trim(${this}) like '%MB' then 1048576e0 when trim(${this}) like '%GB' then 1073741824e0 when trim(${this}) like '%TB' then 1099511627776e0 when trim(${this}) like '%PB' then 1125899906842624e0 else 1e0 end), cast(case when ${this} is not null and (try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?)[ ]*(?:B|kB|MB|GB|TB|PB)?[ ]*$', 1) as double) * case when trim(${this}) like '%kB' then 1024e0 when trim(${this}) like '%MB' then 1048576e0 when trim(${this}) like '%GB' then 1073741824e0 when trim(${this}) like '%TB' then 1099511627776e0 when trim(${this}) like '%PB' then 1125899906842624e0 else 1e0 end) is null then concat('Invalid data size: ', ${this}) end as double))"
+  def try_to_data_size: data_size = sql"(try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?)[ ]*(?:B|kB|MB|GB|TB|PB)?[ ]*$', 1) as double) * case when trim(${this}) like '%kB' then 1024e0 when trim(${this}) like '%MB' then 1048576e0 when trim(${this}) like '%GB' then 1073741824e0 when trim(${this}) like '%TB' then 1099511627776e0 when trim(${this}) like '%PB' then 1125899906842624e0 else 1e0 end)"
+  -- Read text such as 2.5h or 10 ms as an elapsed time; the unit is required. Other text is an
+  -- error, and NULL in the try_ form
+  def to_duration: duration = sql"(interval '0.001' second * round(case when abs(1e3 * (coalesce((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end), cast(case when ${this} is not null and (try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end) is null then concat('Invalid duration: ', ${this}) end as double)))) < 9.2e18 then 1e3 * (coalesce((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end), cast(case when ${this} is not null and (try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end) is null then concat('Invalid duration: ', ${this}) end as double))) end))"
+  def try_to_duration: duration = sql"(interval '0.001' second * round(case when abs(1e3 * ((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end))) < 9.2e18 then 1e3 * ((try_cast(regexp_extract(${this}, '^[ ]*(-?[0-9]+(?:[.][0-9]+)?(?:[eE][+-]?[0-9]+)?)[ ]*(?:ns|us|ms|s|m|h|d)[ ]*$', 1) as double) * case when trim(${this}) like '%ns' then 1e0 when trim(${this}) like '%us' then 1e0 when trim(${this}) like '%ms' then 1e0 when trim(${this}) like '%m' then 60e0 when trim(${this}) like '%h' then 3600e0 when trim(${this}) like '%d' then 86400e0 else 1e0 end / case when trim(${this}) like '%ns' then 1e9 when trim(${this}) like '%us' then 1e6 when trim(${this}) like '%ms' then 1e3 else 1e0 end)) end))"
+  -- Read text such as 1.5M or 1,234 as a number, rounding to an integer. Other text is an error, and
+  -- NULL in the try_ form
+  def to_count: long = sql"coalesce(case when regexp_like(${this}, '^[ ]*(-?[0-9][0-9,]*)[ ]*$') then try_cast(replace(trim(${this}), ',', '') as bigint) else try_cast(case when (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) = floor((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) then (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) else sign((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) * floor(abs((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) + 0.5) end as bigint) end, cast(case when ${this} is not null and case when regexp_like(${this}, '^[ ]*(-?[0-9][0-9,]*)[ ]*$') then try_cast(replace(trim(${this}), ',', '') as bigint) else try_cast(case when (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) = floor((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) then (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) else sign((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) * floor(abs((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) + 0.5) end as bigint) end is null then concat('Invalid count: ', ${this}) end as bigint))"
+  def try_to_count: long = sql"case when regexp_like(${this}, '^[ ]*(-?[0-9][0-9,]*)[ ]*$') then try_cast(replace(trim(${this}), ',', '') as bigint) else try_cast(case when (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) = floor((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) then (try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end) else sign((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) * floor(abs((try_cast(replace(regexp_extract(${this}, '^[ ]*(-?[0-9][0-9,]*(?:[.][0-9]+)?)[ ]*(?:K|M|B|T|Q)?[ ]*$', 1), ',', '') as double) * case when trim(${this}) like '%K' then 1000e0 when trim(${this}) like '%M' then 1000000e0 when trim(${this}) like '%B' then 1000000000e0 when trim(${this}) like '%T' then 1000000000000e0 when trim(${this}) like '%Q' then 1000000000000000e0 else 1e0 end)) + 0.5) end as bigint) end"
+}
+
+trait string in wvlet = {
+  -- The engine keeps UUIDs as text and has no UUID cast
+  def to_uuid: uuid = sql"to_uuid(${this})"
+  -- The UUID of a 22-character Base62 text made by uuid.to_base62
+  -- @example '7n42DGM5Tflk9n8mt7Fhc7'.from_base62
+  def from_base62: uuid = sql"from_base62(${this})"
+}

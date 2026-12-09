@@ -13,39 +13,24 @@
  */
 package wvlet.lang.ui
 
-import org.scalajs.macrotaskexecutor.MacrotaskExecutor.Implicits.*
-import wvlet.airframe.Design
-import wvlet.airframe.http.Http
-import wvlet.airframe.rx.Rx
-import wvlet.airframe.rx.RxVar
-import wvlet.lang.api.v1.frontend.FrontendRPC
-import wvlet.lang.api.v1.query.QueryError
-import wvlet.lang.ui.component.MainFrame
-import wvlet.lang.ui.component.editor.FileNav
-import wvlet.lang.ui.component.editor.WvletEditor
-import wvlet.log.LogSupport
+import org.scalajs.dom
+import wvlet.lang.ui.server.ServerConnection
+import wvlet.lang.ui.server.ServerUI
+import wvlet.uni.dom.all.{*, given}
 
-object WvletUIMain extends LogSupport:
-  def main(args: Array[String]): Unit = render
-
-  private val rpcClient = FrontendRPC.newRPCAsyncClient(Http.client.newJSClient)
-
-  protected[ui] def design: Design = Design
-    .newDesign
-    .bindSingleton[WvletEditor]
-    .bindInstance[RxVar[List[QueryError]]](RxVar(List.empty))
-    .bindInstance[FrontendRPC.RPCAsyncClient](rpcClient)
-
-  def render: Unit = rpcClient
-    .FrontendApi
-    .status()
-    .map { status =>
-      info(s"Connected to the server: ${status}")
-      val frame = MainFrame()
-      // Let Airframe DI design build UI components for WvletEditor
-      val editor = design.newSession.build[WvletEditor]
-      frame(editor).renderTo("main")
-    }
-    .run()
-
-end WvletUIMain
+/** Entry point of the web UI that `wvlet server` serves */
+object WvletUIMain:
+  def main(args: Array[String]): Unit =
+    // uni-ui's themes follow data-theme on <html>; start from the system's preference
+    val dark = dom.window.matchMedia("(prefers-color-scheme: dark)").matches
+    dom
+      .document
+      .documentElement
+      .setAttribute(
+        "data-theme",
+        if dark then
+          "dark"
+        else
+          "light"
+      )
+    ServerUI(ServerConnection()).renderTo("main")

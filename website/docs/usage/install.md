@@ -1,57 +1,75 @@
 ---
+description: "Install the Wvlet command-line tool with Homebrew (recommended) or a release package, or from npm."
 sidebar_label: Installation
 sidebar_position: 1
 ---
 
 # Installation
 
-Wvlet is available as a command-line tool. You can install Wvlet using Homebrew on macOS or download a binary package for other platforms.
+Install `wvlet` with Homebrew. It is the full command-line tool: the [REPL](repl.md), `run`, `build`, [flows](../syntax/flow.md), the [Web UI](ui.md), and the JDBC connectors.
 
-## Command Line Tools
-
-- [wv (Interactive Shell (REPL))](repl.md)
-- [wvlet (Command-line tool)](cli.md)
-- [Web UI](ui.md)
-
-:::info
-Language SDKs are also available for [Python and TypeScript](../bindings) to compile Wvlet queries programmatically.
-:::
-
-## Mac OS X
-
-For macOS, you can install Wvlet using [Homebrew](https://brew.sh/):
+## Homebrew (recommended)
 
 ```bash
 brew install wvlet/wvlet/wvlet
+wvlet version
 ```
 
-This will install `wv (wvlet)` command to your system.
+This installs the `wvlet` command and its `wv` alias (`wvlet repl`) on Apple silicon Macs and on Linux (x64 and arm64). Homebrew sets up the Java runtime it needs, so there is no JDK to install. To upgrade, run `brew upgrade wvlet` (run `brew update` first if the latest version is not picked up). The formula is at https://github.com/wvlet/homebrew-wvlet.
 
-To upgrade Wvlet, run:
+## Release packages
+
+Without Homebrew, for example on Windows, download a package from the [release page](https://github.com/wvlet/wvlet/releases) and add its `bin` folder to your `PATH`:
+
+- `wvlet-cli-(version)-(platform).tar.gz` for `macos-arm64`, `linux-x64`, and `linux-arm64`: bundles a Java runtime, so no JDK is needed.
+- `wvlet-cli-(version).tar.gz`: the same command without a runtime; it needs JDK 17 or later in `JAVA_HOME`, and JDK 25 or later for `wvlet server`. Use it on Intel Macs, where neither Homebrew nor a package with a bundled runtime is available.
+
+### Adding DuckDB or Snowflake
+
+The [DuckDB](../engines/duckdb.md) and [Snowflake](../engines/snowflake.md) connectors need a JDBC driver that `wvlet` does not bundle. The first time a query uses one (`-t duckdb`, a profile connector, or `use connector`), `wvlet` downloads its driver from Maven Central, checks it against the SHA-256 that this `wvlet` version pins, and prints one line:
+
+```
+Installing the duckdb JDBC driver 2.0.1.0 (78 MB) into ~/.wvlet/drivers/duckdb_jdbc/2.0.1.0
+```
+
+To install a driver ahead of time, for example in a Docker image or on CI, or to see what is installed:
+
 ```bash
-brew upgrade wvlet
+wvlet install duckdb      # or snowflake
+wvlet install             # list the drivers and where they are
 ```
 
-If the latest version is not installed, try `brew update` to update the formula, then run `brew upgrade wvlet` again.
+Drivers are kept per version, so upgrading `wvlet` keeps the ones you have, and a new driver version is downloaded only when `wvlet` moves to it.
 
+| Environment variable | Effect |
+| --- | --- |
+| `WVLET_NO_DRIVER_INSTALL=1` | Don't download on first use: a query that needs a missing driver fails with how to install it. `wvlet install` still works |
+| `WVLET_DRIVER_DIR` | Where drivers are installed (default: `~/.wvlet/drivers`) |
+| `WVLET_MAVEN_REPO` | A Maven Central mirror to download from (default: `https://repo1.maven.org/maven2`) |
 
-:::info
-The formula for homebrew can be found at 
-https://github.com/wvlet/homebrew-wvlet
-:::
+Without network access, copy the driver jar of the pinned version (`wvlet install` lists it) into `~/.wvlet/drivers/<artifact>/<version>/`, or into the `lib` folder of the portable package. A `wvlet server` installs no driver on first use unless started with `--allow-driver-install`, since its queries come from others.
 
-## Linux, Windows, and Other Platforms
+### Adding the GPU accelerator
 
-For other platforms (e.g., Linux, Windows, etc.), download a binary package wvlet-cli-(version).tar.gz from the release page https://github.com/wvlet/wvlet/releases
+On Linux with an NVIDIA GPU, the JVM `wvlet` can run the [Wvlet engine](../engines/wvlet-engine.md)'s joins and aggregations on the GPU. The CLI package carries the plugin, and `wvlet install gpu` downloads [cudf](https://github.com/rapidsai/cudf) (300–700 MB) for your CUDA version and CPU; see [GPU Executor](../engines/wvlet-engine-gpu.md#running-it).
 
-You can find wv command in the bin directory of the package. Add the bin directory to your PATH environment variable.
+## npm
 
-JDK17 or later is required to run Wvlet. Set JAVA_HOME environment variable to the JDK path.
+`wvlet` is also on npm, for machines that have Node.js 22+ but no Homebrew:
+
+```bash
+npm install -g @wvlet/cli
+```
+
+It runs the same command lines on the in-process [Wvlet engine](../engines/wvlet-engine.md): the [REPL](repl.md), `run`, `compile`, and `build` (one model at a time). `flow`, `catalog`, `server`, and the JDBC connectors need the Homebrew or release-package `wvlet`. It runs on macOS, Linux, and Windows on x64 and arm64; `pnpm add -g` and `bun add -g` work too.
+
+- **Updates**: once a day it checks for a new release in the background and prints a one-line notice; `wvlet upgrade` reinstalls with the package manager you used. Set `WVLET_NO_UPDATE_CHECK=1` to turn the check off.
+- **With Homebrew too**: the first `wvlet` on your `PATH` is the one that runs; check with `which wvlet`.
+- **Troubleshooting**: a warning that npm skipped `koffi`'s install script is harmless.
 
 ## Quick Start
 
-After installing Wvlet, start learning the query syntax of Wvlet:
-- [Query Syntax](../syntax) to learn the query syntax
+After installing Wvlet, follow the [Quick Start](../syntax/quick-start.md) to run your first queries.
 
 
 ## Language SDKs

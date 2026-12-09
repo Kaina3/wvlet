@@ -1,0 +1,124 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.ui.server
+
+import org.scalajs.dom
+import wvlet.uni.rx.Rx
+import wvlet.uni.rx.RxVar
+
+import scala.scalajs.js.URIUtils
+
+/**
+  * A screen of the server UI, addressed by the URL hash so a view or a selected query can be
+  * bookmarked and shared. The four jobs (Pulse, Flows, Agents, Explore) come first; Queries and
+  * Runs are the raw lists they drill down to
+  */
+enum Page:
+  /** What needs a person now: attention cards, the last hour in one sentence */
+  case Pulse
+
+  /** Flows of the work folder as lanes from sources to outputs, with run-time bands */
+  case Flows
+
+  /** Query clients (sessions) and the plan signatures of their queries */
+  case Agents(selected: Option[String] = None)
+
+  /** A notebook of Wvlet cells run on the server */
+  case Explore
+
+  /** The workload console, with the query `selected` open in its inspector */
+  case Console(selected: Option[String] = None)
+
+  /** Recorded flow runs */
+  case Runs
+
+  /** The hash of this screen, e.g. `#/q/<id>` */
+  def hash: String =
+    this match
+      case Pulse =>
+        "#/"
+      case Flows =>
+        "#/flows"
+      case Agents(None) =>
+        "#/agents"
+      case Agents(Some(s)) =>
+        s"#/agents/${URIUtils.encodeURIComponent(s)}"
+      case Explore =>
+        "#/explore"
+      case Console(None) =>
+        "#/queries"
+      case Console(Some(id)) =>
+        s"#/q/${URIUtils.encodeURIComponent(id)}"
+      case Runs =>
+        "#/runs"
+
+end Page
+
+object Page:
+
+  /**
+    * The screen of a URL hash. `#/queries/<id>` links from the first UI still open the query;
+    * unknown hashes show Pulse
+    */
+  def parse(hash: String): Page =
+    hash.stripPrefix("#").stripPrefix("/").split("/").toList.filter(_.nonEmpty) match
+      case ("q" | "queries") :: id :: _ =>
+        Console(Some(URIUtils.decodeURIComponent(id)))
+      case "queries" :: Nil =>
+        Console(None)
+      case "flows" :: _ =>
+        Flows
+      case "agents" :: s :: _ =>
+        Agents(Some(URIUtils.decodeURIComponent(s)))
+      case "agents" :: Nil =>
+        Agents(None)
+      case "explore" :: _ =>
+        Explore
+      case "runs" :: _ =>
+        Runs
+      case _ =>
+        Pulse
+
+  /**
+    * The current screen, following the browser's hash changes. Selecting another query in the
+    * console rewrites the hash without changing this, so the console stays mounted
+    */
+  lazy val current: RxVar[Page] =
+    val v = Rx.variable(parse(dom.window.location.hash))
+    dom
+      .window
+      .addEventListener(
+        "hashchange",
+        (_: dom.Event) =>
+          // Console selections rewrite the hash without updating `v`, so a hash typed or pasted
+          // into the address bar always reloads the screen it names
+          v := parse(dom.window.location.hash)
+      )
+    v
+
+  /**
+    * Show another screen. Selecting a query or a client replaces the history entry, so Back leaves
+    * the screen instead of stepping through every row the user looked at
+    */
+  def go(r: Page): Unit =
+    (current.get, r) match
+      case (Console(_), Console(_)) | (Agents(_), Agents(_)) =>
+        if dom.window.location.hash != r.hash then
+          dom.window.history.replaceState(null, "", r.hash)
+      case _ =>
+        if dom.window.location.hash != r.hash then
+          dom.window.location.hash = r.hash
+        current := r
+
+end Page

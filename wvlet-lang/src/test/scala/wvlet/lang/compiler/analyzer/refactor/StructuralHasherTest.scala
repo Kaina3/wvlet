@@ -13,22 +13,26 @@
  */
 package wvlet.lang.compiler.analyzer.refactor
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.api.Span.NoSpan
 import wvlet.lang.model.plan.*
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.DataType
 
-class StructuralHasherTest extends AirSpec:
+class StructuralHasherTest extends UniTest:
 
-  private def createTableRef(name: String): TableRef =
-    TableRef(UnquotedIdentifier(name, NoSpan), NoSpan)
+  private def createTableRef(name: String): TableRef = TableRef(
+    UnquotedIdentifier(name, NoSpan),
+    NoSpan
+  )
 
-  private def createUnquotedId(name: String): UnquotedIdentifier =
-    UnquotedIdentifier(name, NoSpan)
+  private def createUnquotedId(name: String): UnquotedIdentifier = UnquotedIdentifier(name, NoSpan)
 
-  private def createLongLiteral(value: Long): LongLiteral =
-    LongLiteral(value, value.toString, NoSpan)
+  private def createLongLiteral(value: Long): LongLiteral = LongLiteral(
+    value,
+    value.toString,
+    NoSpan
+  )
 
   test("hash identical plans should return same hash"):
     val plan1 = Filter(
@@ -81,13 +85,9 @@ class StructuralHasherTest extends AirSpec:
     hash1 shouldNotBe hash2
 
   test("hash different node types should return different hashes"):
-    val table = createTableRef("test_table")
-    val filter = Filter(
-      table,
-      Eq(createUnquotedId("col1"), createLongLiteral(100), NoSpan),
-      NoSpan
-    )
-    
+    val table  = createTableRef("test_table")
+    val filter = Filter(table, Eq(createUnquotedId("col1"), createLongLiteral(100), NoSpan), NoSpan)
+
     val hash1 = StructuralHasher.hash(filter)
     val hash2 = StructuralHasher.hash(table)
     hash1 shouldNotBe hash2
@@ -104,9 +104,13 @@ class StructuralHasherTest extends AirSpec:
       NoSpan
     )
 
-    val config = HashConfig(normalizeCommutative = true, ignoreLiterals = true, ignoreIdentifiers = true)
-    val hash1  = StructuralHasher.hashExpr(expr1, config)
-    val hash2  = StructuralHasher.hashExpr(expr2, config)
+    val config = HashConfig(
+      normalizeCommutative = true,
+      ignoreLiterals = true,
+      ignoreIdentifiers = true
+    )
+    val hash1 = StructuralHasher.hashExpr(expr1, config)
+    val hash2 = StructuralHasher.hashExpr(expr2, config)
     hash1 shouldBe hash2
 
   test("hash join with different join types should differ"):

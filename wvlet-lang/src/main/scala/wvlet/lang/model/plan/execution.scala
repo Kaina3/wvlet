@@ -18,7 +18,7 @@ import wvlet.lang.api.StatusCode
 import wvlet.lang.compiler.Context
 import wvlet.lang.model.expr.Attribute
 import wvlet.lang.model.expr.NameExpr
-import wvlet.airframe.ulid.ULID
+import wvlet.uni.util.ULID
 import wvlet.lang.model.TreeNode
 
 /**
@@ -47,6 +47,10 @@ sealed trait ExecutionPlan extends TreeNode with Product:
             s"- ${header} to ${s.save.targetName}:\n${indent(s.queryPlan.pp, level + 1)}"
           case t: ExecuteTest =>
             s"- ${header} ${t.test.testExpr.pp}"
+          case f: ExecuteFor =>
+            s"- ${header} ${f.loop.variable} in ${f.loop.iterable.pp}:\n${iter(f.body, level + 1)}"
+          case t: ExecuteTransaction =>
+            s"- ${header}:\n${iter(t.body, level + 1)}"
           case t: ExecuteDebug =>
             s"- ${header}:\n${indent(t.debugExecutionPlan.pp, level + 1)}"
           case other =>
@@ -125,7 +129,25 @@ case class ExecuteTasks(tasks: List[ExecutionPlan]) extends ExecutionPlan
 case class ExecuteQuery(plan: LogicalPlan)                   extends ExecutionPlan
 case class ExecuteSave(save: Save, queryPlan: ExecutionPlan) extends ExecutionPlan
 case class ExecuteCommand(execute: Command)                  extends ExecutionPlan
-case class ExecuteTest(test: TestRelation)                   extends ExecutionPlan
+
+/** Run a side-effecting catalog statement (create/drop schema or table, truncate) as SQL */
+case class ExecuteDDL(ddl: TopLevelStatement) extends ExecutionPlan
+case class ExecuteTest(test: TestRelation)    extends ExecutionPlan
 
 case class ExecuteDebug(debug: Debug, debugExecutionPlan: ExecutionPlan) extends ExecutionPlan
 case class ExecuteValDef(v: ValDef)                                      extends ExecutionPlan
+
+/**
+  * Run the body plan once per element of the loop's iterable, binding the loop variable in a new
+  * child context for each iteration
+  */
+case class ExecuteFor(loop: ForLoop, body: ExecutionPlan) extends ExecutionPlan
+
+/** Run the body plan as one transaction, committed at its end (see [[TransactionBlock]]) */
+case class ExecuteTransaction(block: TransactionBlock, body: ExecutionPlan) extends ExecutionPlan
+
+/**
+  * Execute a flow definition by running its stages with the stage execution model (state machine
+  * with triggers and retries)
+  */
+case class ExecuteFlow(flow: FlowDef) extends ExecutionPlan

@@ -1,0 +1,50 @@
+-- %% [markdown]
+-- # Functions
+--
+-- A tour of everyday functions for text, numbers, and dates. Call a function on a value with a dot: `n_name.lower`, `price.round(2)`. The last section shows where to find the rest.
+-- %% [markdown]
+-- ## Text
+--
+-- The [Strings](#example=01_tutorial/12_strings.wv) page covers trimming, splitting, patterns, padding, and interpolation.
+-- %%
+from nation
+select
+  n_name,
+  n_name.length as len,
+  n_name.lower as lower,
+  n_name.substring(1, 3) as prefix,
+  n_name.starts_with('I') as starts_with_i
+limit 10
+-- %% [markdown]
+-- ## Numbers
+-- %%
+select
+  2.567.round(1) as rounded,
+  -3.2.ceil as ceil,
+  -3.2.floor as floor,
+  16.0.sqrt as sqrt,
+  2.0.power(10) as pow,
+  100.0.ln.round(3) as ln,
+  17.mod(5) as mod
+-- %% [markdown]
+-- ## Dates
+--
+-- The [Dates and times](#example=01_tutorial/13_dates_and_times.wv) page covers timestamps, buckets, formats, and time zones.
+-- %%
+from orders
+select
+  o_orderdate,
+  o_orderdate.year as year,
+  o_orderdate.month as month,
+  o_orderdate.quarter as quarter,
+  o_orderdate.truncate_to('month') as month_start,
+  o_orderdate.diff_days('1998-12-31'::date) as days_to_end
+limit 10
+-- %% [markdown]
+-- ## Find more in the standard library
+--
+-- These are a few of the standard library's functions. [Open the function docs](#docs) in the right panel to browse them all by category, or jump to the functions of one type: [string](#docs=string), [double](#docs=double), [date](#docs=date), [timestamp](#docs=timestamp), [array](#docs=array).
+--
+-- Pick a function there to open its docs as a notebook, with examples that run in your browser. Typing `.` after a value in a query cell also suggests the functions you can call on it.
+-- %% [markdown]
+-- [Next: Strings →](#example=01_tutorial/12_strings.wv)

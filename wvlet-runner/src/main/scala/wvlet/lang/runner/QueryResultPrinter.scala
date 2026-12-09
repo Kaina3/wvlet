@@ -13,15 +13,16 @@
  */
 package wvlet.lang.runner
 
-import org.jline.utils.WCWidth
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 import QueryResultFormat.*
 
 object QueryResultFormat:
   /**
     * ANSI escape sequence pattern for stripping color codes and other control sequences
     */
-  private val ansiEscapePattern = java.util.regex.Pattern.compile("\\u001B\\[[;\\d]*m")
+  // The ESC character uses a Scala-level string escape (compile-time) rather than a regex
+  // \uXXXX escape, which Scala Native's regex engine does not support
+  private val ansiEscapePattern = java.util.regex.Pattern.compile("\u001b\\[[;\\d]*m")
 
   /**
     * Strip ANSI escape sequences from a string
@@ -37,7 +38,7 @@ object QueryResultFormat:
     * @param ch
     * @return
     */
-  def wcWidth(ch: Char): Int  = WCWidth.wcwidth(ch)
+  def wcWidth(ch: Char): Int  = TextWidth.wcwidth(ch)
   def wcWidth(s: String): Int = stripAnsiCodes(s).map(wcWidth).sum
 
   def trimToWidth(s: String, colSize: Int): String =
@@ -194,6 +195,15 @@ object QueryResultPrinter extends LogSupport:
           else
             ""
         s"[failed]: ${nl}${e.msg} (${e.loc.locationString})${nl}"
+      case f: FlowExecutionResult =>
+        val stages = f
+          .stageResults
+          .map { s =>
+            val err = s.error.map(e => s": ${e.getMessage}").getOrElse("")
+            s"  stage ${s.name}: ${s.state.stateName} (attempts: ${s.attempts})${err}"
+          }
+          .mkString("\n")
+        s"flow ${f.flowName} (run: ${f.runId}):\n${stages}"
 
 end QueryResultPrinter
 
@@ -308,10 +318,13 @@ class PrettyBoxFormat(maxWidth: Option[Int], maxColWidth: Int)
         .mkString("├─", "─┴─", "─┤")
     if tableRows.isTruncated then
       rows +=
-        alignLeft(f"${tableRows.totalRows}%,d rows (${tableRows.rows.size}%,d shown)", width)
-          .mkString("│ ", "", " │")
+        alignLeft(f"${tableRows.rowCountText} (${tableRows.rows.size}%,d shown)", width).mkString(
+          "│ ",
+          "",
+          " │"
+        )
     else
-      rows += alignLeft(f"${tableRows.totalRows}%,d rows", width).mkString("│ ", "", " │")
+      rows += alignLeft(tableRows.rowCountText, width).mkString("│ ", "", " │")
 
     rows +=
       maxColSize

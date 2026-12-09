@@ -13,12 +13,12 @@
  */
 package wvlet.lang.compiler.analyzer.refactor
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.api.Span.NoSpan
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.plan.*
 
-class RefactoringApplierTest extends AirSpec:
+class RefactoringApplierTest extends UniTest:
 
   test("ExpressionValueEncoder should encode basic types"):
     // String
@@ -88,10 +88,8 @@ class RefactoringApplierTest extends AirSpec:
       AppliedRefactoring("model1", null, 3, 100),
       AppliedRefactoring("model2", null, 2, 50)
     )
-    val skipped = List(
-      SkippedRefactoring("model3", "No params")
-    )
-    val result = ApplyResult(EmptyRelation(NoSpan), applied, skipped)
+    val skipped = List(SkippedRefactoring("model3", "No params"))
+    val result  = ApplyResult(EmptyRelation(NoSpan), applied, skipped)
 
     result.hasChanges shouldBe true
     result.totalOccurrencesReplaced shouldBe 5

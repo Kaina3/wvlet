@@ -2,37 +2,30 @@
   "name": "wvlet-ui",
   "private": true,
   "type": "module",
-  "workspaces": [
-    "wvlet-ui-main",
-    "wvlet-ui-playground",
-    "vscode-wvlet"
-  ],
+  "packageManager": "pnpm@10.7.1",
   "scripts": {
-    "ui": "npm run dev --workspace=wvlet-ui-main",
-    "build-ui": "npm run build --workspace=wvlet-ui-main",
-    "playground": "npm run dev --workspace=wvlet-ui-playground",
-    "build-playground": "npm run build --workspace=wvlet-ui-playground",
-    "build-vscode-extension": "npm run package --workspace=vscode-wvlet"
+    "ui": "pnpm --filter wvlet-ui-main run dev",
+    "build-ui": "pnpm --filter wvlet-ui-main run build",
+    "playground": "pnpm --filter wvlet-ui-playground run dev",
+    "build-playground": "pnpm --filter wvlet-ui-playground run build",
+    "build-vscode-extension": "pnpm --filter wvlet run package"
   },
   "dependencies": {
     "@duckdb/duckdb-wasm": "^1.32.0",
-    "@tailwindcss/postcss": "^4.1.18",
-    "@tailwindcss/vite": "^4.1.18",
-    "apache-arrow": "^21.1.0",
-    "monaco-editor": "^0.55.1",
-    "rollup": "^4.56.0"
+    "apache-arrow": "^21.2.0",
+    "koffi": "^3.4.0",
+    "monaco-editor": "^0.58.0",
+    "rollup": "^4.69.1"
   },
   "devDependencies": {
     "@rollup/plugin-replace": "^6.0.3",
-    "autoprefixer": "^10.4.23",
-    "jsdom": "27.4.0",
-    "postcss": "^8.5.6",
-    "tailwindcss": "^4.1.16",
-    "typescript": "^5.9.3",
-    "vite": "^7.3.1",
+    "esbuild": "^0.28.2",
+    "jsdom": "31.0.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
     "vite-plugin-monaco-editor": "^1.1.0"
   },
   "optionalDependencies": {
-    "lightningcss-linux-x64-gnu": "^1.31.1"
+    "lightningcss-linux-x64-gnu": "^1.33.0"
   }
 }

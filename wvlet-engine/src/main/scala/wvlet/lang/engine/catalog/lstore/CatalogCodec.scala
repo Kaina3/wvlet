@@ -1,0 +1,377 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine.catalog.lstore
+
+import wvlet.lang.api.StatusCode
+import wvlet.lang.engine.catalog.lstore.CatalogOp.*
+import wvlet.lang.engine.catalog.lstore.CatalogCondition.*
+import wvlet.lang.lstore.LogCondition
+import wvlet.lang.lstore.LogOperation
+import wvlet.lang.lstore.LogTransaction
+import wvlet.lang.lstore.LogValue
+import wvlet.lang.lstore.LogValue.*
+
+/**
+  * The log encoding of catalog operations and conditions. Tags are never reused, and a field list
+  * only grows at its end
+  */
+object CatalogCodec:
+  private object OpTag:
+    val CreateTable        = 1
+    val DropTable          = 2
+    val RenameTable        = 3
+    val SetSchema          = 4
+    val AddFiles           = 5
+    val RetireFiles        = 6
+    val RetireAll          = 7
+    val CreateSnapshot     = 8
+    val CloneTable         = 9
+    val AttachPartitionSet = 10
+    val SetProperties      = 11
+    val RestoreTable       = 12
+    val RewriteFiles       = 13
+    val SetHorizon         = 14
+
+  private object CondTag:
+    val NoFileChangeSince   = 1
+    val NoMatchingFileSince = 2
+
+  /** The format feature a commit of `op` needs, if any */
+  def featureOf(op: LogOperation): Option[LogFeature] =
+    op.tag match
+      case OpTag.RestoreTable =>
+        Some(LogFeature.RestoreTable)
+      case OpTag.RewriteFiles =>
+        Some(LogFeature.RewriteFiles)
+      case OpTag.SetHorizon =>
+        Some(LogFeature.LogTruncation)
+      case _ =>
+        None
+
+  /**
+    * The format features a transaction needs: `column_ids` when it changes a table's schema without
+    * retiring all its files (a metadata-only schema change), so files of older schema versions stay
+    */
+  def requiredFeatures(tx: LogTransaction): Set[LogFeature] =
+    val ops = tx
+      .operations
+      .filter(o => o.tag == OpTag.SetSchema || o.tag == OpTag.RetireAll)
+      .map(decode)
+    // A schema change keeps files of the older version unless all the table's files retire after it
+    val keepsFiles = ops
+      .zipWithIndex
+      .exists {
+        case (SetSchema(t, _, _), i) =>
+          !ops.drop(i + 1).contains(RetireAll(t))
+        case _ =>
+          false
+      }
+    if keepsFiles then
+      Set(LogFeature.ColumnIds)
+    else
+      Set.empty
+
+  /** Whether `op` adds data files: `AddFiles` or `AttachPartitionSet` */
+  def addsFiles(op: LogOperation): Boolean =
+    op.tag == OpTag.AddFiles || op.tag == OpTag.AttachPartitionSet
+
+  /** Whether `op` is an `AddFiles`, whose inline rows a root compacts */
+  def isAddFiles(op: LogOperation): Boolean = op.tag == OpTag.AddFiles
+
+  /** Whether `op` retires files: `RetireFiles`, `RewriteFiles`, `RetireAll`, or `DropTable` */
+  def isRetire(op: LogOperation): Boolean =
+    op.tag == OpTag.RetireFiles || op.tag == OpTag.RewriteFiles || op.tag == OpTag.RetireAll ||
+      op.tag == OpTag.DropTable
+
+  def encode(op: CatalogOp): LogOperation =
+    op match
+      case CreateTable(name, columns) =>
+        LogOperation(
+          OpTag.CreateTable,
+          Seq(
+            StringValue(name),
+            ArrayValue(
+              columns.map(c => ArrayValue(Seq(StringValue(c.name), StringValue(c.dataType))))
+            )
+          )
+        )
+      case DropTable(t) =>
+        LogOperation(OpTag.DropTable, Seq(id(t)))
+      case RenameTable(t, name) =>
+        LogOperation(OpTag.RenameTable, Seq(id(t), StringValue(name)))
+      case SetSchema(t, baseVersion, columns) =>
+        LogOperation(
+          OpTag.SetSchema,
+          Seq(
+            id(t),
+            LongValue(baseVersion),
+            ArrayValue(
+              columns.map(c =>
+                ArrayValue(
+                  Seq(
+                    c.id.map(i => LongValue(i)).getOrElse(NullValue),
+                    StringValue(c.name),
+                    StringValue(c.dataType)
+                  )
+                )
+              )
+            )
+          )
+        )
+      case AddFiles(t, schemaVersion, files) =>
+        LogOperation(
+          OpTag.AddFiles,
+          Seq(id(t), LongValue(schemaVersion), ArrayValue(files.map(dataFile)))
+        )
+      case AttachPartitionSet(t, schemaVersion, e) =>
+        LogOperation(
+          OpTag.AttachPartitionSet,
+          Seq(
+            id(t),
+            LongValue(schemaVersion),
+            StringValue(e.path),
+            LongValue(e.count),
+            LongValue(e.rows),
+            LongValue(e.checksum),
+            stats(e.stats)
+          )
+        )
+      case RetireFiles(t, files) =>
+        LogOperation(OpTag.RetireFiles, Seq(id(t), ArrayValue(files.map(fileId))))
+      case RewriteFiles(t, files, added) =>
+        LogOperation(
+          OpTag.RewriteFiles,
+          Seq(id(t), ArrayValue(files.map(fileId)), LongValue(added))
+        )
+      case RetireAll(t) =>
+        LogOperation(OpTag.RetireAll, Seq(id(t)))
+      case CreateSnapshot(name, t, seq) =>
+        LogOperation(
+          OpTag.CreateSnapshot,
+          Seq(StringValue(name), t.map(id).getOrElse(NullValue), LongValue(seq))
+        )
+      case CloneTable(name, parent, forkSeq) =>
+        LogOperation(OpTag.CloneTable, Seq(StringValue(name), id(parent), LongValue(forkSeq)))
+      case RestoreTable(t, name, seq) =>
+        LogOperation(OpTag.RestoreTable, Seq(id(t), StringValue(name), LongValue(seq)))
+      case SetHorizon(h) =>
+        LogOperation(OpTag.SetHorizon, Seq(LongValue(h)))
+      case SetProperties(t, props) =>
+        LogOperation(
+          OpTag.SetProperties,
+          Seq(
+            id(t),
+            ArrayValue(
+              props
+                .toSeq
+                .sortBy(_._1)
+                .map((k, v) => ArrayValue(Seq(StringValue(k), StringValue(v))))
+            )
+          )
+        )
+
+  def decode(op: LogOperation): CatalogOp =
+    def bad = unsupported(s"catalog operation ${op}")
+    (op.tag, op.fields) match
+      case (OpTag.CreateTable, Seq(StringValue(name), ArrayValue(cols))) =>
+        CreateTable(
+          name,
+          cols.map {
+            case ArrayValue(Seq(StringValue(n), StringValue(t))) =>
+              ColumnDef(n, t)
+            case _ =>
+              bad
+          }
+        )
+      case (OpTag.DropTable, Seq(t)) =>
+        DropTable(toId(t))
+      case (OpTag.RenameTable, Seq(t, StringValue(name))) =>
+        RenameTable(toId(t), name)
+      case (OpTag.SetSchema, Seq(t, LongValue(base), ArrayValue(cols))) =>
+        SetSchema(
+          toId(t),
+          base.toInt,
+          cols.map {
+            case ArrayValue(Seq(i, StringValue(n), StringValue(tp))) =>
+              SchemaColumn(
+                i match
+                  case NullValue =>
+                    None
+                  case LongValue(v) =>
+                    Some(v.toInt)
+                  case _ =>
+                    bad
+                ,
+                n,
+                tp
+              )
+            case _ =>
+              bad
+          }
+        )
+      case (OpTag.AddFiles, Seq(t, LongValue(v), ArrayValue(files))) =>
+        AddFiles(toId(t), v.toInt, files.map(toDataFile))
+      case (
+            OpTag.AttachPartitionSet,
+            Seq(
+              t,
+              LongValue(v),
+              StringValue(path),
+              LongValue(count),
+              LongValue(rows),
+              LongValue(checksum),
+              ArrayValue(s)
+            )
+          ) =>
+        AttachPartitionSet(
+          toId(t),
+          v.toInt,
+          PartitionSet(path, count.toInt, rows, checksum, toStats(s))
+        )
+      case (OpTag.RetireFiles, Seq(t, ArrayValue(files))) =>
+        RetireFiles(toId(t), files.map(toFileId))
+      case (OpTag.RewriteFiles, Seq(t, ArrayValue(files), LongValue(added))) =>
+        RewriteFiles(toId(t), files.map(toFileId), added.toInt)
+      case (OpTag.RetireAll, Seq(t)) =>
+        RetireAll(toId(t))
+      case (OpTag.CreateSnapshot, Seq(StringValue(name), t, LongValue(seq))) =>
+        CreateSnapshot(
+          name,
+          t match
+            case NullValue =>
+              None
+            case other =>
+              Some(toId(other))
+          ,
+          seq
+        )
+      case (OpTag.CloneTable, Seq(StringValue(name), parent, LongValue(forkSeq))) =>
+        CloneTable(name, toId(parent), forkSeq)
+      case (OpTag.RestoreTable, Seq(t, StringValue(name), LongValue(seq))) =>
+        RestoreTable(toId(t), name, seq)
+      case (OpTag.SetHorizon, Seq(LongValue(h))) =>
+        SetHorizon(h)
+      case (OpTag.SetProperties, Seq(t, ArrayValue(props))) =>
+        SetProperties(
+          toId(t),
+          props
+            .map {
+              case ArrayValue(Seq(StringValue(k), StringValue(v))) =>
+                k -> v
+              case _ =>
+                bad
+            }
+            .toMap
+        )
+      case _ =>
+        bad
+    end match
+
+  end decode
+
+  def encode(c: CatalogCondition): LogCondition =
+    c match
+      case NoFileChangeSince(t, base) =>
+        LogCondition(CondTag.NoFileChangeSince, Seq(id(t), LongValue(base)))
+      case NoMatchingFileSince(t, base, predicate) =>
+        LogCondition(
+          CondTag.NoMatchingFileSince,
+          Seq(
+            id(t),
+            LongValue(base),
+            ArrayValue(predicate.map(r => ArrayValue(Seq(LongValue(r.columnId), r.lo, r.hi))))
+          )
+        )
+
+  def decode(c: LogCondition): CatalogCondition =
+    (c.tag, c.fields) match
+      case (CondTag.NoFileChangeSince, Seq(t, LongValue(base))) =>
+        NoFileChangeSince(toId(t), base)
+      case (CondTag.NoMatchingFileSince, Seq(t, LongValue(base), ArrayValue(ranges))) =>
+        NoMatchingFileSince(
+          toId(t),
+          base,
+          ranges.map {
+            case ArrayValue(Seq(LongValue(col), lo, hi)) =>
+              ColumnRange(col.toInt, lo, hi)
+            case _ =>
+              unsupported(s"catalog condition ${c}")
+          }
+        )
+      case _ =>
+        unsupported(s"catalog condition ${c}")
+
+  private def unsupported(what: String): Nothing =
+    throw StatusCode.UNSUPPORTED_LOG_FORMAT.newException(s"Unknown ${what}")
+
+  private[lstore] def id(i: LogId): LogValue = ArrayValue(
+    Seq(LongValue(i.seq), LongValue(i.tx), LongValue(i.ord))
+  )
+
+  private[lstore] def toId(v: LogValue): LogId =
+    v match
+      case ArrayValue(Seq(LongValue(s), LongValue(t), LongValue(o))) =>
+        LogId(s, t.toInt, o.toInt)
+      case other =>
+        unsupported(s"table id ${other}")
+
+  private[lstore] def fileId(f: FileId): LogValue = ArrayValue(
+    Seq(LongValue(f.seq), LongValue(f.tx), LongValue(f.op), LongValue(f.n))
+  )
+
+  private[lstore] def toFileId(v: LogValue): FileId =
+    v match
+      case ArrayValue(Seq(LongValue(s), LongValue(t), LongValue(o), LongValue(n))) =>
+        FileId(s, t.toInt, o.toInt, n.toInt)
+      case other =>
+        unsupported(s"file id ${other}")
+
+  // The checksum is the last field and only written when known, so entries without one keep their
+  // bytes
+  private[lstore] def dataFile(f: DataFile): LogValue = ArrayValue(
+    Seq(StringValue(f.path), LongValue(f.rows), LongValue(f.bytes), stats(f.stats)) ++
+      f.checksum.map(LongValue(_))
+  )
+
+  private[lstore] def stats(s: Seq[ColumnStats]): LogValue = ArrayValue(
+    s.map(c => ArrayValue(Seq(LongValue(c.columnId), c.min, c.max, LongValue(c.nulls))))
+  )
+
+  private[lstore] def toStats(s: Seq[LogValue]): Seq[ColumnStats] = s.map {
+    case ArrayValue(Seq(LongValue(col), min, max, LongValue(nulls))) =>
+      ColumnStats(col.toInt, min, max, nulls)
+    case other =>
+      unsupported(s"column statistics ${other}")
+  }
+
+  private[lstore] def toDataFile(v: LogValue): DataFile =
+    v match
+      case ArrayValue(
+            Seq(StringValue(path), LongValue(rows), LongValue(bytes), ArrayValue(stats))
+          ) =>
+        DataFile(path, rows, bytes, toStats(stats))
+      case ArrayValue(
+            Seq(
+              StringValue(path),
+              LongValue(rows),
+              LongValue(bytes),
+              ArrayValue(stats),
+              LongValue(checksum)
+            )
+          ) =>
+        DataFile(path, rows, bytes, toStats(stats), Some(checksum))
+      case other =>
+        unsupported(s"data file ${other}")
+
+end CatalogCodec

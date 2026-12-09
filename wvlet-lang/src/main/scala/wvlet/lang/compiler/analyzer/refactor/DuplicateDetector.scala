@@ -14,7 +14,7 @@
 package wvlet.lang.compiler.analyzer.refactor
 
 import wvlet.lang.model.plan.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * Represents a group of duplicate subtrees
@@ -198,9 +198,9 @@ object DuplicateDetector extends LogSupport:
       config: DetectorConfig = DetectorConfig.default,
       collectorConfig: CollectorConfig = CollectorConfig.default
   ): DuplicateDetectionResult =
-    val t0 = System.currentTimeMillis()
+    val t0       = System.currentTimeMillis()
     val subtrees = SubtreeCollector.collectFromMultiple(plans, collectorConfig)
-    val t1 = System.currentTimeMillis()
+    val t1       = System.currentTimeMillis()
     println(s"    [DuplicateDetector] Subtree collection: ${t1 - t0}ms (${subtrees.size} subtrees)")
     detectFromSubtrees(subtrees, config)
 
@@ -212,7 +212,7 @@ object DuplicateDetector extends LogSupport:
       config: DetectorConfig
   ): DuplicateDetectionResult =
     // Filter by minimum criteria
-    val t0 = System.currentTimeMillis()
+    val t0       = System.currentTimeMillis()
     val filtered = subtrees.filter { s =>
       s.nodeCount >= config.minNodeCount && s.depth >= config.minDepth
     }
@@ -220,42 +220,51 @@ object DuplicateDetector extends LogSupport:
     println(s"    [DuplicateDetector] Filtering: ${t1 - t0}ms (${filtered.size} remain)")
 
     // Group by structural hash
-    val t2 = System.currentTimeMillis()
+    val t2      = System.currentTimeMillis()
     val grouped = SubtreeCollector.groupByHash(filtered, config.minOccurrences)
-    val t3 = System.currentTimeMillis()
+    val t3      = System.currentTimeMillis()
     println(s"    [DuplicateDetector] Hash grouping: ${t3 - t2}ms (${grouped.size} groups)")
 
     // Apply cross-query filter if required
-    val t4 = System.currentTimeMillis()
+    val t4        = System.currentTimeMillis()
     val filtered2 =
-      if config.requireCrossQuery then SubtreeCollector.filterCrossSource(grouped)
-      else grouped
+      if config.requireCrossQuery then
+        SubtreeCollector.filterCrossSource(grouped)
+      else
+        grouped
     val t5 = System.currentTimeMillis()
     if config.requireCrossQuery then
-      println(s"    [DuplicateDetector] Cross-query filter: ${t5 - t4}ms (${filtered2.size} groups)")
+      println(
+        s"    [DuplicateDetector] Cross-query filter: ${t5 - t4}ms (${filtered2.size} groups)"
+      )
 
     // Remove overlapping subtrees within each group
-    val t6 = System.currentTimeMillis()
+    val t6      = System.currentTimeMillis()
     val cleaned =
       if config.removeOverlapping then
-        filtered2.map { case (hash, subs) =>
-          hash -> SubtreeCollector.removeOverlapping(subs)
-        }.filter(_._2.size >= config.minOccurrences)
+        filtered2
+          .map { case (hash, subs) =>
+            hash -> SubtreeCollector.removeOverlapping(subs)
+          }
+          .filter(_._2.size >= config.minOccurrences)
       else
         filtered2
     val t7 = System.currentTimeMillis()
     println(s"    [DuplicateDetector] Remove overlapping: ${t7 - t6}ms (${cleaned.size} groups)")
 
     // Create duplicate groups
-    val t8 = System.currentTimeMillis()
-    val groups = cleaned.map { case (hash, subs) =>
-      DuplicateGroup(
-        structuralHash = hash,
-        subtrees = subs,
-        nodeCount = subs.map(_.nodeCount).sum.toDouble / subs.size,
-        depth = subs.map(_.depth).sum.toDouble / subs.size
-      )
-    }.toList
+    val t8     = System.currentTimeMillis()
+    val groups =
+      cleaned
+        .map { case (hash, subs) =>
+          DuplicateGroup(
+            structuralHash = hash,
+            subtrees = subs,
+            nodeCount = subs.map(_.nodeCount).sum.toDouble / subs.size,
+            depth = subs.map(_.depth).sum.toDouble / subs.size
+          )
+        }
+        .toList
     val t9 = System.currentTimeMillis()
     println(s"    [DuplicateDetector] Group creation: ${t9 - t8}ms")
 
@@ -264,6 +273,8 @@ object DuplicateDetector extends LogSupport:
       totalSubtrees = subtrees.size,
       uniqueHashes = subtrees.map(_.structuralHash).distinct.size
     )
+
+  end detectFromSubtrees
 
   /**
     * Find the most significant duplicate groups
@@ -281,8 +292,9 @@ object DuplicateDetector extends LogSupport:
   /**
     * Pretty print duplicate groups for debugging/analysis
     */
-  def printGroups(groups: List[DuplicateGroup]): Unit =
-    groups.zipWithIndex.foreach { case (group, idx) =>
+  def printGroups(groups: List[DuplicateGroup]): Unit = groups
+    .zipWithIndex
+    .foreach { case (group, idx) =>
       info(s"""
         |Group ${idx + 1}:
         |  Hash: ${group.structuralHash}
@@ -300,12 +312,15 @@ object DuplicateDetector extends LogSupport:
     */
   private def summarizePlan(plan: LogicalPlan, maxDepth: Int = 3): String =
     def summarize(p: LogicalPlan, depth: Int): String =
-      if depth > maxDepth then "..."
+      if depth > maxDepth then
+        "..."
       else
-        val name = p.getClass.getSimpleName
+        val name     = p.getClass.getSimpleName
         val children = p.children.map(c => summarize(c, depth + 1)).mkString(", ")
-        if children.isEmpty then name
-        else s"$name($children)"
+        if children.isEmpty then
+          name
+        else
+          s"$name($children)"
     summarize(plan, 0)
 
 end DuplicateDetector

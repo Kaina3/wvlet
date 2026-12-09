@@ -16,7 +16,7 @@ Wvlet is a cross-SQL flow-style query language for functional data modeling and 
 # Install wvlet CLI command to ~/local/bin/wv
 sbt:wvlet> cli/packInstall
 
-# Build native library (requires clang, llvm, libgc)
+# Build native library (requires clang, llvm)
 sbt:wvlet> wvcLib/nativeLink
 
 # Build standalone native compiler
@@ -75,24 +75,27 @@ cd wvc-lib && make test
 
 ### UI Development
 ```bash
+# Install JS dependencies once after clone
+pnpm install
+
 # Start main UI development server
-npm run ui
+pnpm run ui
 
 # Start playground development server
-npm run playground
+pnpm run playground
 
 # Build UI for production
-npm run build-ui
-npm run build-playground
+pnpm run build-ui
+pnpm run build-playground
 ```
 
 ### Documentation
 ```bash
 # Start documentation server at localhost:3000
-cd website && npm start
+pnpm --filter website run start
 
 # Build documentation
-cd website && npm run build
+pnpm --filter website run build
 ```
 
 ## Architecture Overview
@@ -113,11 +116,10 @@ cd website && npm run build
 ### Database Connectors
 - **DuckDB**: Default for testing and lightweight execution
 - **Trino**: Production distributed query engine
-- **Delta Lake**: Support for Delta table format
 
 ## Testing Framework
 
-- Uses AirSpec testing framework https://wvlet.org/airspec/
+- Tests extend `wvlet.uni.test.UniTest` (AirSpec-style assertions: `shouldBe`, `shouldContain`, `shouldBeTheSameInstanceAs`, `intercept[...]`, `shouldMatch`). Importing `wvlet.airspec.AirSpec` in wvlet-lang fails to compile; check a neighboring test's imports first
 - Test files end with `Test.scala` or `Spec.scala`
 - Avoid using mock as it increases maintenance cost and creates brittle tests that break when internal implementation changes
 - Ensure tests cover new functionality and bug fixes with good test coverage
@@ -191,8 +193,8 @@ test _.output should be """
 
 ## Environment Requirements
 
-- **JDK**: Minimum JDK 17, JDK 24+ required for Trino connector testing
-- **Native Builds**: clang, llvm, libstdc++-12-dev, libgc (Boehm GC)
+- **JDK**: Minimum JDK 17, JDK 25+ required for server and Trino connector testing
+- **Native Builds**: clang, llvm, libstdc++-12-dev
 - **Node.js**: 18+ for UI development and documentation
 - **SBT**: 1.11.2 (specified in project/build.properties)
 
@@ -271,4 +273,4 @@ For error reporting, use WvletLangException and StatusCode enum. If necessary er
 - To monitor debug logs, use `-l debug` option. For example, ./sbt "langJVM/testOnly *Test -- -l debug"
 
 ## Testing Notes
-- Use `shouldContain "(keyword)"` for checking string fragment in AirSpec
+- Use `shouldContain "(keyword)"` for checking string fragment in UniTest

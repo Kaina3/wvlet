@@ -1,0 +1,194 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.runner
+
+import wvlet.lang.runner.activity.ItemStore
+import wvlet.lang.runner.activity.TaskQueue
+import wvlet.lang.api.StatusCode
+import wvlet.lang.catalog.Profile
+import wvlet.lang.compiler.CompilationUnit
+import wvlet.lang.compiler.CompileResult
+import wvlet.lang.compiler.Compiler
+import wvlet.lang.compiler.CompilerOptions
+import wvlet.lang.compiler.Context
+import wvlet.lang.compiler.Symbol
+import wvlet.lang.compiler.WorkEnv
+import wvlet.lang.model.expr.FunctionArg
+import wvlet.lang.model.plan.FlowDef
+import wvlet.lang.connector.Connector
+import wvlet.lang.runner.connector.ConnectorProvider
+import wvlet.lang.runner.engine.WvletEngineConnector
+import wvlet.lang.runner.engine.WvletEngineSession
+import wvlet.uni.control.Control
+import wvlet.uni.log.LogSupport
+
+import scala.collection.mutable
+
+/**
+  * Compiles the flows of a work folder and executes (or resumes) them with profile-selected
+  * connectors. Shared by the `wvlet flow` CLI and the server's flow mutation API so both launch
+  * runs through the same path
+  */
+object FlowRunLauncher extends LogSupport:
+
+  /** Flow definitions compiled from the .wv sources of a work folder, with their defining units */
+  case class LoadedFlows(flows: List[(CompilationUnit, FlowDef)], compileResult: CompileResult):
+    /** The flow with the given name, or a FLOW_NOT_FOUND error listing the available flows */
+    def find(name: String): (CompilationUnit, FlowDef) = flows
+      .find(_._2.name.name == name)
+      .getOrElse(
+        throw StatusCode
+          .FLOW_NOT_FOUND
+          .newException(
+            s"Flow '${name}' is not found. Available flows: ${flows
+                .map(_._2.name.name)
+                .mkString(", ")}"
+          )
+      )
+
+  /**
+    * Compile all .wv files in the work folder and collect flow definitions. With the `profile` that
+    * will run them, the in-process wvlet engine types the data files they read
+    */
+  def loadFlows(
+      workFolder: String,
+      workEnv: WorkEnv,
+      profile: Option[Profile] = None
+  ): LoadedFlows =
+    val compiler = Compiler(CompilerOptions(sourceFolders = List(workFolder), workEnv = workEnv))
+    if profile.exists(p => WvletEngineSession.isInProcess(p.defaultEngine)) then
+      WvletEngineSession.typeFilesWithEngine(compiler, workEnv.path)
+    val compileResult = compiler.compile()
+    val flows         = List.newBuilder[(CompilationUnit, FlowDef)]
+    compileResult
+      .units
+      .foreach { unit =>
+        unit
+          .resolvedPlan
+          .traverse { case f: FlowDef =>
+            flows += unit -> f
+          }
+      }
+    LoadedFlows(flows.result(), compileResult)
+
+  /**
+    * Execute (or resume) a compiled flow. Connectors are resolved through the profile, and run
+    * records land in the given store (owned by the caller). Activity stages dispatch to the workers
+    * of the given task queue, and their items are recorded in the given item store (owned by the
+    * caller)
+    */
+  def execute(
+      loaded: LoadedFlows,
+      flowName: String,
+      profile: Profile,
+      workEnv: WorkEnv,
+      store: FlowRunStore,
+      resumeFrom: Option[FlowRunRecord] = None,
+      args: List[FunctionArg] = Nil,
+      taskQueue: Option[TaskQueue] = None,
+      itemStore: Option[ItemStore] = None
+  ): FlowExecutionResult =
+    val (unit, flow) = loaded.find(flowName)
+    executeFlowDef(
+      flow,
+      unit,
+      loaded.compileResult,
+      profile,
+      workEnv,
+      store,
+      resumeFrom,
+      args,
+      taskQueue,
+      itemStore
+    )
+
+  end execute
+
+  /**
+    * Execute (or resume) the given flow definition, compiled in the given unit. Also runs flows
+    * planned by the compiler rather than written by the user, such as `wvlet build`
+    */
+  def executeFlowDef(
+      flow: FlowDef,
+      unit: CompilationUnit,
+      compileResult: CompileResult,
+      profile: Profile,
+      workEnv: WorkEnv,
+      store: FlowRunStore,
+      resumeFrom: Option[FlowRunRecord] = None,
+      args: List[FunctionArg] = Nil,
+      taskQueue: Option[TaskQueue] = None,
+      itemStore: Option[ItemStore] = None,
+      oneTransaction: Boolean = false
+  ): FlowExecutionResult =
+    Control.withResource(ConnectorProvider(workEnv)) { dbConnectorProvider =>
+      // With oneTransaction, the wvlet engine sessions the stages use stage their L-Store writes
+      // and commit them when every stage succeeded
+      val sessions                        = mutable.LinkedHashSet.empty[WvletEngineSession]
+      def staged(c: Connector): Connector =
+        c match
+          case w: WvletEngineConnector if oneTransaction =>
+            sessions.synchronized {
+              if sessions.add(w.session) then
+                w.session.beginBuild()
+            }
+          case _ =>
+        c
+      // A SQL connector, or the in-process wvlet engine, which runs stages as plans
+      val connector = staged(dbConnectorProvider.getConnector(profile.defaultEngine))
+
+      given ctx: Context = compileResult
+        .context
+        .withCompilationUnit(unit)
+        .newContext(Symbol.NoSymbol)
+
+      val executor = FlowExecutor(
+        connector,
+        workEnv,
+        registry = Some(store),
+        engineResolver = Some(name =>
+          profile
+            .connectors
+            .find(_.name == name)
+            .map(c => staged(dbConnectorProvider.getConnector(c)))
+            .getOrElse(
+              throw StatusCode
+                .INVALID_ARGUMENT
+                .newException(s"Connector '${name}' is not defined in the profile")
+            )
+        ),
+        defaultEngineName = profile.defaultEngine.name,
+        activationSinks =
+          FlowExecutor.defaultActivationSinks ++
+            profile
+              .connectors
+              .map(c => ConnectorActivationSink(c.name, () => dbConnectorProvider.getConnector(c))),
+        taskQueue = taskQueue,
+        itemStore = itemStore
+      )
+      val result =
+        try
+          executor.execute(flow, resumeFrom, args)
+        catch
+          case e: Throwable =>
+            WvletEngineSession.finishBuilds(sessions.toSeq, publish = false)
+            throw e
+      // A failed build publishes none of its models
+      WvletEngineSession.finishBuilds(sessions.toSeq, publish = !result.hasError)
+      result
+    }
+
+  end executeFlowDef
+
+end FlowRunLauncher

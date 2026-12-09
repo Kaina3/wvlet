@@ -33,8 +33,57 @@ enum DBType(
     // values 1, 2, ...   or (values 1, 2, ...)
     val requireParenForValues: Boolean = false,
     // RLIKE operator support (regex pattern matching)
-    val supportRLike: Boolean = false
+    val supportRLike: Boolean = false,
+    // Column DEFAULT clauses in CREATE TABLE are supported
+    val supportColumnDefaultValues: Boolean = true,
+    // Column PRIMARY KEY / UNIQUE constraints in CREATE TABLE are supported
+    val supportKeyConstraints: Boolean = true,
+    // Keyword of the star modifier that drops columns: `* exclude (a)` or `* except (a)`
+    val starExcludeKeyword: Option[String] = None,
+    // `* rename (a as b)` is supported
+    val supportStarRename: Boolean = false
 ):
+
+  /**
+    * True if a subquery's ORDER BY decides the order its rows reach the outer query. SQL lets an
+    * engine drop it
+    */
+  def keepsSubqueryOrder: Boolean =
+    this match
+      case DBType.DuckDB | DBType.InMemory | DBType.Wvlet =>
+        true
+      case _ =>
+        false
+
+  /**
+    * The db_context name of this engine in the standard library, used to select `def ... in
+    * <context>` function variants. The in-memory catalog follows the DuckDB dialect; the wvlet
+    * columnar engine has its own `wvlet` context, which inherits the `duckdb` variants
+    */
+  def dialectContextName: String =
+    this match
+      case DBType.InMemory =>
+        "duckdb"
+      case other =>
+        other.toString.toLowerCase
+
+  /**
+    * The db_context names whose `def ... in <context>` variants apply to this engine, most specific
+    * first: `wvlet` then `duckdb` for the wvlet engine, otherwise only [[dialectContextName]]
+    */
+  def dialectContextChain: List[String] =
+    this match
+      case DBType.Wvlet =>
+        List("wvlet", "duckdb")
+      case _ =>
+        List(dialectContextName)
+
+  /**
+    * True when calls must resolve to a function this engine is known to bind. Only the wvlet engine
+    * knows its full function list ([[WvletEngineFunctionNames]]); other engines pass unknown names
+    * through as SQL
+    */
+  def checksFunctionNames: Boolean = this == DBType.Wvlet
 
   case DuckDB
       extends DBType(
@@ -43,7 +92,9 @@ enum DBType(
         supportSaveAsFile = true,
         supportStructExpr = true,
         supportAsOfJoin = true,
-        mapConstructorSyntax = SQLDialect.MapSyntax.KeyValue
+        mapConstructorSyntax = SQLDialect.MapSyntax.KeyValue,
+        starExcludeKeyword = Some("exclude"),
+        supportStarRename = true
       )
 
   case Trino
@@ -55,7 +106,10 @@ enum DBType(
         arrayConstructorSyntax = SQLDialect.ArraySyntax.ArrayPrefix,
         mapConstructorSyntax = SQLDialect.MapSyntax.ArrayPair,
         requireParenForValues = true,
-        supportRLike = true
+        supportRLike = true,
+        // Trino's CREATE TABLE grammar has no column DEFAULT clause and no key constraints
+        supportColumnDefaultValues = false,
+        supportKeyConstraints = false
       )
 
   case Hive
@@ -70,7 +124,7 @@ enum DBType(
         supportRLike = true
       )
 
-  case BigQuery   extends DBType
+  case BigQuery   extends DBType(starExcludeKeyword = Some("except"))
   case MySQL      extends DBType
   case PostgreSQL extends DBType
   case SQLite     extends DBType
@@ -82,7 +136,9 @@ enum DBType(
         arrayConstructorSyntax = SQLDialect.ArraySyntax.ArrayPrefix,
         mapConstructorSyntax = SQLDialect.MapSyntax.KeyValue,
         requireParenForValues = true,
-        supportRLike = true
+        supportRLike = true,
+        starExcludeKeyword = Some("exclude"),
+        supportStarRename = true
       )
 
   case ClickHouse extends DBType
@@ -96,8 +152,15 @@ enum DBType(
         supportSaveAsFile = true,
         supportStructExpr = true,
         supportAsOfJoin = true,
-        mapConstructorSyntax = SQLDialect.MapSyntax.KeyValue
+        mapConstructorSyntax = SQLDialect.MapSyntax.KeyValue,
+        starExcludeKeyword = Some("exclude"),
+        supportStarRename = true
       )
+
+  // The in-process wvlet columnar engine (wvlet-engine), which executes typed plans directly.
+  // Its function semantics follow DuckDB, against which the engine is conformance-tested
+  case Wvlet
+      extends DBType(supportStructExpr = true, mapConstructorSyntax = SQLDialect.MapSyntax.KeyValue)
 
   case Generic extends DBType
 

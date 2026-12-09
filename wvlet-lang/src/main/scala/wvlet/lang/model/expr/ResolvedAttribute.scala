@@ -20,19 +20,20 @@ import wvlet.lang.compiler.Name
 import wvlet.lang.compiler.TermName
 import wvlet.lang.model.DataType
 import wvlet.lang.model.plan.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 case class SourceColumn(table: Catalog.TableDef, column: Catalog.TableColumn):
   def fullName: String = s"${table.name}.${column.name}"
 
 case class ResolvedAttribute(
     name: TermName,
-    override val dataType: DataType,
+    givenDataType: DataType,
     // If this attribute directly refers to a table column, its source column will be set.
     sourceColumn: Option[SourceColumn],
     span: Span
 ) extends Attribute
     with LogSupport:
+  override protected def structuralType: DataType = givenDataType
 
   override def nameExpr: NameExpr = NameExpr.fromString(name.name)
   override def fullName: String   = nameExpr.toString
