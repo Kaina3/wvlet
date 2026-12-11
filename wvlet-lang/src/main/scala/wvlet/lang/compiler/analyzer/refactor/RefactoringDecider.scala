@@ -279,9 +279,24 @@ object RefactoringDecider extends LogSupport:
         None
       )
 
-    // Try anti-unification to get parameter count
-    val unifyResult = AntiUnifier.unify(group)
-    val paramCount  = unifyResult.map(_.variableParameters.size).getOrElse(0)
+    // Try anti-unification to get parameter count. A group whose members cannot be generalized
+    // into one pattern (e.g. a hash collision, or differences without a parameter rule) must not
+    // be replaced by a single model.
+    val unifyResult =
+      AntiUnifier.unifyOrError(group.plans, group.subtrees.flatMap(_.sourceId)) match
+        case Right(r) =>
+          r
+        case Left(error) =>
+          return (
+            RefactoringDecision(
+              shouldRefactor = false,
+              reason = s"Anti-unification failed: ${error}",
+              score = 0.0,
+              estimatedReduction = 0
+            ),
+            None
+          )
+    val paramCount = unifyResult.variableParameters.size
 
     // Check parameter count
     if paramCount > config.maxParameters then
@@ -293,7 +308,7 @@ object RefactoringDecider extends LogSupport:
           estimatedReduction = 0,
           warnings = List("Consider breaking down the pattern")
         ),
-        unifyResult
+        Some(unifyResult)
       )
 
     // Calculate reduction
@@ -313,7 +328,7 @@ object RefactoringDecider extends LogSupport:
           score = 0.0,
           estimatedReduction = reduction
         ),
-        unifyResult
+        Some(unifyResult)
       )
 
     // Check minimum reduction ratio
@@ -327,7 +342,7 @@ object RefactoringDecider extends LogSupport:
           score = 0.0,
           estimatedReduction = reduction
         ),
-        unifyResult
+        Some(unifyResult)
       )
 
     // Add warnings for edge cases
@@ -353,7 +368,7 @@ object RefactoringDecider extends LogSupport:
         estimatedReduction = reduction,
         warnings = warnings.toList
       ),
-      unifyResult
+      Some(unifyResult)
     )
 
   end evaluate

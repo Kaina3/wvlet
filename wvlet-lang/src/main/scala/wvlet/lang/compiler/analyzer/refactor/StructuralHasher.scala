@@ -31,13 +31,17 @@ import scala.util.hashing.MurmurHash3
   *   If true, alias names are ignored
   * @param normalizeCommutative
   *   If true, commutative operations are normalized (sorted)
+  * @param ignoreInListSize
+  *   If true (and literals are ignored), an IN list consisting only of literals is hashed as one
+  *   value set regardless of its length, so `x IN (1, 2)` and `x IN (1, 2, 3)` have the same hash
   */
 case class HashConfig(
     ignoreLiterals: Boolean = true,
     ignoreIdentifiers: Boolean =
       true, // Changed to true: treat different column names as same pattern
     ignoreAliases: Boolean = true,
-    normalizeCommutative: Boolean = true
+    normalizeCommutative: Boolean = true,
+    ignoreInListSize: Boolean = false
 )
 
 object HashConfig:
@@ -59,6 +63,20 @@ object HashConfig:
     ignoreAliases = true,
     normalizeCommutative = true
   )
+
+  /**
+    * For materialized-view candidates: column and table names are significant, literal values
+    * (including IN lists of any length) are not. Matches AntiUnifyConfig.valueOnly.
+    */
+  val valueOnly: HashConfig = HashConfig(
+    ignoreLiterals = true,
+    ignoreIdentifiers = false,
+    ignoreAliases = true,
+    normalizeCommutative = true,
+    ignoreInListSize = true
+  )
+
+end HashConfig
 
 /**
   * Computes structural hash of LogicalPlan and Expression nodes.
@@ -332,11 +350,18 @@ object StructuralHasher extends LogSupport:
         )
 
       case i: In =>
+        combineHash("In", hashExpression(i.a, config), hashInList(i.list, config))
+      case i: NotIn =>
+        combineHash("NotIn", hashExpression(i.a, config), hashInList(i.list, config))
+      case b: NotBetween =>
         combineHash(
-          "In",
-          hashExpression(i.a, config),
-          i.list.map(e => hashExpression(e, config)).hashCode
+          "NotBetween",
+          hashExpression(b.e, config),
+          hashExpression(b.a, config),
+          hashExpression(b.b, config)
         )
+      case l: NotLike =>
+        combineHash("NotLike", hashExpression(l.left, config), hashExpression(l.right, config))
 
       case l: Like =>
         combineHash("Like", hashExpression(l.left, config), hashExpression(l.right, config))
@@ -379,7 +404,19 @@ object StructuralHasher extends LogSupport:
 
       // === Default fallback ===
       case other =>
-        combineHash(other.getClass.getSimpleName)
+        // Include the children so that e.g. (a = 1) and (b = 1) are not hashed as the same
+        combineHash(
+          other.getClass.getSimpleName,
+          other.children.map(c => hashExpression(c, config)).hashCode
+        )
+
+  private def hashInList(list: List[Expression], config: HashConfig): Int =
+    if config.ignoreLiterals && config.ignoreInListSize && list.nonEmpty &&
+      list.forall(_.isInstanceOf[Literal])
+    then
+      combineHash("LiteralList")
+    else
+      list.map(e => hashExpression(e, config)).hashCode
 
   private def hashFunctionArg(arg: FunctionArg, config: HashConfig): Int = combineHash(
     "FunctionArg",

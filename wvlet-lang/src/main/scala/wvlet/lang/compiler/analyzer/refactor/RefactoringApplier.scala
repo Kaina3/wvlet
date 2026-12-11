@@ -236,11 +236,19 @@ object RefactoringApplier extends LogSupport:
           val varParams = unifyResult.variableParameters
           if config.requireVariableParams && varParams.isEmpty then
             skipped += SkippedRefactoring(suggestionId, "No variable parameters")
+          else if !unifyResult.isModelExpressible then
+            skipped +=
+              SkippedRefactoring(
+                suggestionId,
+                "List parameters cannot be passed as Wvlet model arguments"
+              )
           else
-            // Check for overlaps with already-applied paths
-            val occurrences    = suggestion.group.subtrees
-            val nonOverlapping = occurrences.filter { subtree =>
-              !appliedPaths.exists(appliedPath => isPathOverlap(subtree.path, appliedPath))
+            // Check for overlaps with already-applied paths. Keep the occurrence index, which
+            // identifies the occurrence's substitution.
+            val occurrences    = suggestion.group.subtrees.zipWithIndex
+            val nonOverlapping = occurrences.filter { (subtree, _) =>
+              !appliedPaths.exists(appliedPath => isPathOverlap(subtree.path, appliedPath)) &&
+              !referencesInnerNames(root, subtree)
             }
 
             if nonOverlapping.isEmpty then
@@ -258,24 +266,17 @@ object RefactoringApplier extends LogSupport:
               generatedModels += modelDef
 
               // Generate replacements for non-overlapping occurrences
-              val replacements = nonOverlapping
-                .zipWithIndex
-                .map { case (subtree, idx) =>
-                  val substitution = unifyResult
-                    .substitutions
-                    .lift(idx)
-                    .getOrElse(
-                      unifyResult.substitutions.headOption.getOrElse(Substitution(0, Map.empty))
-                    )
-                  val modelScan = generateModelScan(modelName, varParams, substitution, subtree)
-                  (subtree.path, modelScan)
-                }
+              val replacements = nonOverlapping.map { case (subtree, occIdx) =>
+                val substitution = unifyResult.substitutions(occIdx)
+                val modelScan    = generateModelScan(modelName, varParams, substitution, subtree)
+                (subtree.path, modelScan)
+              }
 
               // Apply replacements
               currentPlan = PathRewriter.replaceMany(currentPlan, replacements.toList)
 
               // Mark paths as applied
-              nonOverlapping.foreach(s => appliedPaths += s.path)
+              nonOverlapping.foreach((s, _) => appliedPaths += s.path)
 
               applied +=
                 AppliedRefactoring(
@@ -295,6 +296,45 @@ object RefactoringApplier extends LogSupport:
     ApplyResult(finalPlan, applied.toList, skipped.toList)
 
   end applyRefactorings
+
+  /**
+    * Whether the plan outside the subtree refers to a relation name (alias or table name) defined
+    * inside the subtree, e.g. `o.region` above an extracted `orders as o join ...`. Such an
+    * occurrence cannot be replaced by a model scan, because the model body hides those names.
+    */
+  private[refactor] def referencesInnerNames(
+      plan: LogicalPlan,
+      subtree: CollectedSubtree
+  ): Boolean =
+    val inner                              = scala.collection.mutable.Set.empty[String]
+    def collectNames(p: LogicalPlan): Unit =
+      p match
+        case a: AliasedRelation =>
+          inner += a.alias.leafName
+        case t: TableRef =>
+          inner += t.name.leafName
+        case _ =>
+          ()
+      p.children.foreach(collectNames)
+    collectNames(subtree.root)
+    if inner.isEmpty then
+      false
+    else
+      try
+        val outside    = PathRewriter.replaceAtPath(plan, subtree.path, EmptyRelation(NoSpan))
+        val qualifiers = scala.collection.mutable.Set.empty[String]
+        outside.transformUpExpressions { case d @ DotRef(q: QualifiedName, _, _, _) =>
+          qualifiers += q.leafName
+          d
+        }
+        qualifiers.exists(inner.contains)
+      catch
+        case e: Exception =>
+          // If the occurrence cannot be located, do not replace it
+          debug(s"Cannot check references outside ${subtree.path}: ${e.getMessage}")
+          true
+
+  end referencesInnerNames
 
   /**
     * Check if two paths overlap (one is a prefix/ancestor of the other)
@@ -508,6 +548,7 @@ object RefactoringApplier extends LogSupport:
     val candidateInfos = sortedCandidates.flatMap { suggestion =>
       suggestion
         .unifyResult
+        .filter(_.isModelExpressible)
         .map { unifyResult =>
           val varParams = unifyResult.variableParameters
           val modelName = s"${config.modelNamePrefix}_${suggestion.suggestedModelName}"
@@ -521,12 +562,7 @@ object RefactoringApplier extends LogSupport:
             }
             .map { case (sourceId, items) =>
               val subtreesWithSubs = items.map { case (subtree, occIdx) =>
-                val substitution = unifyResult
-                  .substitutions
-                  .lift(occIdx)
-                  .getOrElse(
-                    unifyResult.substitutions.headOption.getOrElse(Substitution(0, Map.empty))
-                  )
+                val substitution = unifyResult.substitutions(occIdx)
                 (subtree, substitution)
               }
               sourceId -> subtreesWithSubs
@@ -562,6 +598,7 @@ object RefactoringApplier extends LogSupport:
 
     // Track which models are actually used (so we only generate models that have at least one replacement)
     val usedModelNames = scala.collection.mutable.Set[String]()
+    val planByFile     = namedPlans.toMap
 
     // Process candidates in score order
     candidateInfos.foreach { info =>
@@ -583,7 +620,8 @@ object RefactoringApplier extends LogSupport:
 
           // Filter to non-conflicting occurrences
           val remaining = fileOccurrences.filter { case (subtree, _) =>
-            !coveredPaths.exists(coveredPath => isPathOverlap(subtree.path, coveredPath))
+            !coveredPaths.exists(coveredPath => isPathOverlap(subtree.path, coveredPath)) &&
+            !planByFile.get(fileName).exists(referencesInnerNames(_, subtree))
           }
 
           if remaining.nonEmpty then

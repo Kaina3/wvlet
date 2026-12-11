@@ -33,6 +33,10 @@ object ExpressionValueEncoder:
     */
   def encode(value: Any): Expression =
     value match
+      // A value extracted by anti-unification - the original expression
+      case p: ParamValue =>
+        p.expr
+
       // Already an Expression - return as-is
       case e: Expression =>
         e

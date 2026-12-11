@@ -853,7 +853,7 @@ class WvletCompiler(
     val applyResult = RefactoringApplier.applyRefactorings(originalPlan, extraction, applyConfig)
 
     if !applyResult.hasChanges then
-      println("// No refactorings applied (no applicable suggestions found)")
+      println("-- No refactorings applied (no applicable suggestions found)")
       println()
       // Still output original code
       val config    = CodeFormatterConfig(sqlDBType = ctx.dbType)
@@ -869,22 +869,22 @@ class WvletCompiler(
 
     // Add header comment with refactoring summary
     val header = new StringBuilder
-    header.append(s"// Auto-refactored by Wvlet Pattern Analyzer\n")
-    header.append(s"// Applied ${applyResult.applied.size} refactoring(s)\n")
-    header.append(s"// Total occurrences replaced: ${applyResult.totalOccurrencesReplaced}\n")
-    header.append(s"// Estimated node reduction: ${applyResult.totalNodeReduction}\n")
-    header.append("//\n")
+    header.append(s"-- Auto-refactored by Wvlet Pattern Analyzer\n")
+    header.append(s"-- Applied ${applyResult.applied.size} refactoring(s)\n")
+    header.append(s"-- Total occurrences replaced: ${applyResult.totalOccurrencesReplaced}\n")
+    header.append(s"-- Estimated node reduction: ${applyResult.totalNodeReduction}\n")
+    header.append("--\n")
     applyResult
       .applied
       .foreach { applied =>
-        header.append(s"// - ${applied.suggestionId}: ${applied.occurrencesReplaced} occurrences\n")
+        header.append(s"-- - ${applied.suggestionId}: ${applied.occurrencesReplaced} occurrences\n")
       }
     if applyResult.skipped.nonEmpty then
-      header.append("// Skipped:\n")
+      header.append("-- Skipped:\n")
       applyResult
         .skipped
         .foreach { skipped =>
-          header.append(s"//   - ${skipped.suggestionId}: ${skipped.reason}\n")
+          header.append(s"--   - ${skipped.suggestionId}: ${skipped.reason}\n")
         }
     header.append("\n")
 
@@ -936,7 +936,7 @@ class WvletCompiler(
     )
 
     if !multiResult.hasChanges then
-      println("// No refactorings applied (no applicable suggestions found)")
+      println("-- No refactorings applied (no applicable suggestions found)")
       return
 
     // Determine output directory
@@ -955,11 +955,11 @@ class WvletCompiler(
     if multiResult.models.nonEmpty then
       val modelFilePath = outputPath.resolve(patternOption.modelFile)
       val modelHeader   = new StringBuilder
-      modelHeader.append(s"// Auto-generated model definitions by Wvlet Pattern Analyzer\n")
-      modelHeader.append(s"// Generated: ${java.time.LocalDateTime.now()}\n")
-      modelHeader.append(s"// Models: ${multiResult.models.size}\n")
+      modelHeader.append(s"-- Auto-generated model definitions by Wvlet Pattern Analyzer\n")
+      modelHeader.append(s"-- Generated: ${java.time.LocalDateTime.now()}\n")
+      modelHeader.append(s"-- Models: ${multiResult.models.size}\n")
       modelHeader.append(
-        s"// Total occurrences replaced: ${multiResult.totalOccurrencesReplaced}\n"
+        s"-- Total occurrences replaced: ${multiResult.totalOccurrencesReplaced}\n"
       )
       modelHeader.append("\n")
 
