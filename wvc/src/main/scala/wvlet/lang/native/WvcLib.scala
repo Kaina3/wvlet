@@ -1,7 +1,8 @@
 package wvlet.lang.native
 
-import wvlet.airframe.codec.MessageCodec
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
+import wvlet.uni.weaver.Weaver
+import wvlet.uni.weaver.codec.PrimitiveWeaver.given
 import wvlet.lang.api.WvletLangException
 import wvlet.lang.api.SourceLocation
 import wvlet.lang.api.LinePosition
@@ -13,6 +14,12 @@ import wvlet.lang.api.v1.compile.ErrorLocation
 import scala.scalanative.unsafe.*
 import scala.scalanative.libc.stdlib
 
+/**
+  * Entry points of libwvlet. The public C symbols (`wvlet_compile_main`, `wvlet_compile_query`,
+  * `wvlet_compile_query_json`) are defined in wvc-lib's `scala-native/wvlet_lib.c`, which starts
+  * the Scala Native runtime on the first call and then forwards to the `wvlet_internal_*` functions
+  * below.
+  */
 object WvcLib extends LogSupport:
 
   /**
@@ -34,11 +41,11 @@ object WvcLib extends LogSupport:
     *   json string representing command line arguments ["arg1", "arg2", ...]
     * @return
     */
-  @exported("wvlet_compile_main")
+  @exported("wvlet_internal_compile_main")
   def compile_main(argJson: CString): Int =
     try
       val json = fromCString(argJson)
-      val args = MessageCodec.of[Array[String]].fromJson(json)
+      val args = summon[Weaver[Array[String]]].fromJson(json)
       WvcMain.main(args)
       0
     catch
@@ -53,11 +60,11 @@ object WvcLib extends LogSupport:
     * @return
     *   generated SQL as a CString (allocated on heap, managed by GC)
     */
-  @exported("wvlet_compile_query")
+  @exported("wvlet_internal_compile_query")
   def compile_query(argJson: CString): CString =
     try
       val json     = fromCString(argJson)
-      val args     = MessageCodec.of[Array[String]].fromJson(json)
+      val args     = summon[Weaver[Array[String]]].fromJson(json)
       val (sql, _) = WvcMain.compileWvletQuery(args)
       toCString(sql)
     catch
@@ -75,11 +82,11 @@ object WvcLib extends LogSupport:
     *   {"success": false, "error": {"code": "...", "statusType": "...", "message": "...",
     *   "location": {...}}} Status types: Success, UserError, InternalError, ResourceExhausted
     */
-  @exported("wvlet_compile_query_json")
+  @exported("wvlet_internal_compile_query_json")
   def compile_query_json(argJson: CString): CString =
     try
       val json = fromCString(argJson)
-      val args = MessageCodec.of[Array[String]].fromJson(json)
+      val args = summon[Weaver[Array[String]]].fromJson(json)
 
       val response =
         try
@@ -119,7 +126,7 @@ object WvcLib extends LogSupport:
             CompileResponse(success = false, error = Some(error))
 
       // Convert response to JSON
-      val responseJson = MessageCodec.of[CompileResponse].toJson(response)
+      val responseJson = Weaver.of[CompileResponse].toJson(response)
       toCString(responseJson)
     catch
       case e: Throwable =>
@@ -137,7 +144,7 @@ object WvcLib extends LogSupport:
           )
         )
         // Use MessageCodec for consistent JSON formatting
-        val errorJson = MessageCodec.of[CompileResponse].toJson(errorResponse)
+        val errorJson = Weaver.of[CompileResponse].toJson(errorResponse)
         toCString(errorJson)
 
 end WvcLib

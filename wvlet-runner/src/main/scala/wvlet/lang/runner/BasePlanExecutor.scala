@@ -1,0 +1,685 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.runner
+
+import wvlet.lang.api.LinePosition
+import wvlet.lang.api.StatusCode
+import wvlet.lang.api.v1.query.QuerySelection
+import wvlet.lang.compiler.*
+import wvlet.lang.compiler.codegen.CodeFormatterConfig
+import wvlet.lang.compiler.codegen.GenSQL
+import wvlet.lang.compiler.codegen.SqlGenerator
+import wvlet.lang.compiler.parser.SqlParser
+import wvlet.lang.compiler.planner.ExecutionPlanner
+import wvlet.lang.compiler.query.QuerySelector
+import wvlet.lang.compiler.transform.ExpressionEvaluator
+import wvlet.lang.model.DataType
+import wvlet.lang.model.expr.Expression
+import wvlet.lang.model.expr.Identifier
+import wvlet.lang.model.expr.LongLiteral
+import wvlet.lang.model.expr.SubQueryExpression
+import wvlet.lang.model.plan.*
+import wvlet.lang.runner.engine.WvletEngineSession
+import wvlet.uni.log.LogSupport
+
+/**
+  * The engine-agnostic `ExecutionPlan` interpreter shared by every platform: walks the plan, tracks
+  * the last query result, evaluates `test` statements via [[TestEvaluator]], `val` definitions, and
+  * the engine-independent commands. How SQL actually reaches an engine is left to subclasses
+  * through [[executeQuery]] / [[runStatements]]; JVM-only plan nodes (save-to files, flows) default
+  * to a clear not-supported error and are overridden by the JVM `QueryExecutor`. (The walk and
+  * command handling moved verbatim from `QueryExecutor`.)
+  */
+abstract class BasePlanExecutor(val workEnv: WorkEnv) extends LogSupport with AutoCloseable:
+
+  /** Run the compiled SQL of a query plan on the active engine and materialize the result. */
+  protected def executeQuery(plan: LogicalPlan)(using Context): QueryResult
+
+  /**
+    * Run a query and materialize every row, ignoring the display row limit. Used where the result
+    * drives execution (for-loop query iterables) rather than being shown to the user
+    */
+  protected def executeQueryAllRows(plan: LogicalPlan)(using Context): QueryResult
+
+  /** Run side-effecting SQL statements (DDL, execute commands) on the active engine. */
+  protected def runStatements(sqls: List[String])(using Context): Unit
+
+  /** The in-process wvlet engine session, when the active connector is the wvlet engine */
+  protected def activeEngineSession: Option[WvletEngineSession]
+
+  /** Whether the active profile defines a connector named `name` */
+  protected def isProfileConnector(name: String): Boolean
+
+  /** The connector names of the active profile */
+  protected def profileConnectorNames: Seq[String]
+
+  /** Switch to the profile connector `parts.head`, then to its `[catalog.]schema` in the rest */
+  protected def switchConnector(parts: List[String])(using Context): QueryResult
+
+  /** Handle `use connector <connector>[.<catalog>].<schema>`. */
+  protected def executeUseConnector(u: UseConnector)(using Context): QueryResult = switchConnector(
+    u.connector.fullName.split("\\.").toList
+  )
+
+  /**
+    * Handle `use schema <name>`, and the shorthand `use <name>`: a device (`gpu`, `cpu`) on the
+    * wvlet engine, an imported database, a profile connector, or else a schema. A shorthand naming
+    * more than one of the first three is an error listing the explicit forms
+    */
+  protected def executeUseSchema(u: UseSchema)(using context: Context): QueryResult =
+    val fullName  = u.schema.fullName
+    val parts     = fullName.split("\\.").toList
+    val name      = parts.head
+    val single    = parts.size == 1
+    val session   = activeEngineSession
+    val device    = !u.explicit && single && session.isDefined && WvletEngineSession.isDevice(name)
+    val database  = !u.explicit && single && session.exists(_.isImported(name))
+    val connector = !u.explicit && isProfileConnector(name)
+    val forms     = List(
+      device    -> s"use device ${name}",
+      database  -> s"use database ${name}",
+      connector -> s"use connector ${fullName}"
+    ).collect { case (true, form) =>
+      form
+    }
+    if forms.size > 1 then
+      throw StatusCode
+        .INVALID_ARGUMENT
+        .newException(
+          s"use ${fullName} is ambiguous: write ${forms.mkString(", ")}, or use schema ${fullName}",
+          u.sourceLocation
+        )
+    if device then
+      switchDevice(name)
+    else if !u.explicit && single && session.exists(_.useDatabase(name)) then
+      workEnv.info(s"Switched to database: ${name}")
+      QueryResult.empty
+    else if connector then
+      switchConnector(parts)
+    else
+      parts match
+        case schema :: Nil =>
+          context.global.defaultSchema = schema
+        case catalog :: schema :: Nil =>
+          // Only the schema switches: switching the catalog needs more handling
+          context.global.defaultSchema = schema
+        case _ =>
+          throw StatusCode
+            .SYNTAX_ERROR
+            .newException(
+              s"Invalid schema name: ${fullName}. Expected format: <schema_name> or <catalog_name>.<schema_name>",
+              u.sourceLocation
+            )
+      workEnv.info(s"Switched to schema: ${context.global.defaultSchema}")
+      QueryResult.empty
+
+  end executeUseSchema
+
+  /** Handle `use database <name>`: an imported database, or the connector's own */
+  protected def executeUseDatabase(u: UseDatabase)(using Context): QueryResult =
+    val name = u.name.leafName
+    activeEngineSession match
+      case None =>
+        throw StatusCode
+          .NOT_IMPLEMENTED
+          .newException(
+            s"use database ${name} runs only on the wvlet engine, with a database imported by " +
+              s"import database '<path>' as ${name}",
+            u.sourceLocation
+          )
+      case Some(s) if s.useDatabase(name, explicit = true) =>
+        workEnv.info(s"Switched to database: ${name}")
+        QueryResult.empty
+      case Some(_) =>
+        throw StatusCode
+          .CATALOG_NOT_FOUND
+          .newException(
+            s"Database ${name} is not imported: import it first with import database '<path>' as ${name}",
+            u.sourceLocation
+          )
+
+  /** Handle `use device gpu` or `use device cpu` */
+  protected def executeUseDevice(u: UseDevice)(using Context): QueryResult =
+    val device = u.device.leafName.toLowerCase
+    if !WvletEngineSession.isDevice(device) then
+      throw StatusCode
+        .INVALID_ARGUMENT
+        .newException(
+          s"Unknown device ${u.device.leafName}: write use device gpu or use device cpu",
+          u.sourceLocation
+        )
+    if activeEngineSession.isEmpty then
+      throw StatusCode
+        .NOT_IMPLEMENTED
+        .newException(s"use device ${device} runs only on the wvlet engine", u.sourceLocation)
+    switchDevice(device)
+
+  private def switchDevice(device: String): QueryResult =
+    // Switch before logging: info doesn't evaluate its message below the INFO level
+    val switched = activeEngineSession.get.useDevice(device)
+    workEnv.info(switched)
+    QueryResult.empty
+
+  protected def executeSave(save: Save)(using Context): QueryResult =
+    throw notSupported("save statements")
+
+  private def checkDatabaseAlias(ddl: TopLevelStatement)(using Context): Unit =
+    val alias =
+      ddl match
+        case a: AttachDatabase =>
+          Some(a.alias)
+        case c: CreateDatabase =>
+          Some(c.alias)
+        case _ =>
+          None
+    alias
+      .filter(a => profileConnectorNames.exists(_.equalsIgnoreCase(a.leafName)))
+      .foreach { a =>
+        throw StatusCode
+          .INVALID_ARGUMENT
+          .newException(
+            s"${a.leafName} can't be a database alias: it names a connector of the profile, " +
+              "so the database's tables would be unreachable. Choose another alias with as <alias>",
+            ddl.sourceLocation
+          )
+      }
+
+  /** Run a catalog statement (create/drop schema or table, truncate) as SQL on the engine */
+  protected def executeDDL(ddl: TopLevelStatement)(using ctx: Context): QueryResult =
+    val statements = GenSQL.generateDDLSQL(ddl, ctx)
+    runStatements(statements)
+    QueryResult.empty
+
+  protected def executeFlow(flow: FlowDef)(using Context): QueryResult =
+    throw notSupported("flow execution")
+
+  /**
+    * Run `body` as one transaction (`transaction { … }`): it returns whether to commit, false when
+    * a test in the block failed. An error in `body` discards the transaction
+    */
+  protected def executeTransaction(block: TransactionBlock)(body: () => Boolean)(using
+      Context
+  ): Unit =
+    // SQL connectors run each statement on a connection of its own, which can't hold a transaction
+    throw StatusCode
+      .NOT_IMPLEMENTED
+      .newException(
+        "transaction { ... } runs on the wvlet engine with an L-Store database: for DuckDB or " +
+          "Snowflake, compile it to SQL (BEGIN TRANSACTION ... COMMIT)",
+        block.sourceLocation
+      )
+
+  /**
+    * Called for each result as it is produced, in execution order and including those of debug
+    * blocks, so that a caller sees the results before a statement that fails
+    */
+  protected def onResult(result: QueryResult): Unit = ()
+
+  /** Show the text of a command that prints instead of returning a result (`explain`, `show`) */
+  protected def printOutput(text: String): Unit = println(text)
+
+  protected def notSupported(what: String): Exception = StatusCode
+    .NOT_IMPLEMENTED
+    .newException(s"${what} are not supported by this runner; use the JVM wvlet CLI instead")
+
+  /**
+    * Run the statement of `u` that `querySelection` picks at `linePosition`, e.g., the query
+    * fragment above the cursor for the REPL's describe and subquery-run key chords
+    */
+  def executeSelectedStatement(
+      u: CompilationUnit,
+      querySelection: QuerySelection,
+      linePosition: LinePosition,
+      rootContext: Context
+  ): QueryResult =
+    workEnv.info(s"Executing ${u.sourceFile.fileName} (${linePosition}, ${querySelection})")
+    val targetStatement: LogicalPlan = QuerySelector.selectQuery(u, linePosition, querySelection)
+    trace(s"Selected statement: ${targetStatement}, ${querySelection}")
+    val ctx = rootContext.withCompilationUnit(u).newContext(Symbol.NoSymbol)
+
+    val executionPlan = ExecutionPlanner.plan(u, targetStatement)(using ctx)
+    val result        = execute(executionPlan, ctx)
+
+    workEnv.info(s"Completed ${u.sourceFile.fileName}")
+    result
+
+  end executeSelectedStatement
+
+  private var executing = false
+
+  // Whether the statement being executed reads its results' row counts (`test _.size`)
+  private var countsRows = false
+
+  /** Whether query results must count all their rows, instead of stopping early */
+  protected def needsExactTotal: Boolean = countsRows
+
+  // The query whose result is printed in full (`run --format csv`), in the statement being executed
+  private var finalQuery: Option[ExecuteQuery] = None
+
+  /** Whether the last query of a statement returns every row, instead of the displayed ones */
+  protected def finalQueryAllRows: Boolean = false
+
+  /** The last query of `e`, which is not one of its debug blocks */
+  private def lastQuery(e: ExecutionPlan): Option[ExecuteQuery] =
+    e match
+      case q: ExecuteQuery =>
+        Some(q)
+      case ExecuteSave(_, q) =>
+        lastQuery(q)
+      case ExecuteFor(_, body) =>
+        lastQuery(body)
+      case ExecuteTransaction(_, body) =>
+        lastQuery(body)
+      case ExecuteTasks(tasks) =>
+        tasks.reverseIterator.flatMap(lastQuery).nextOption()
+      case _ =>
+        None
+
+  /** The rows of a query result that are displayed and returned */
+  protected def displayRowLimit: Int
+
+  /**
+    * The queries of `e` whose rows its tests read (`_.rows`, `_.json`), and so need every row. A
+    * test reads the query executed last before it. Debug blocks are executed as plans of their own
+    */
+  private def testedQueries(e: ExecutionPlan): List[ExecuteQuery] =
+    var last: Option[ExecuteQuery]   = None
+    val found                        = List.newBuilder[ExecuteQuery]
+    def iter(e: ExecutionPlan): Unit =
+      e match
+        case q: ExecuteQuery =>
+          last = Some(q)
+        case ExecuteTest(t) if TestEvaluator.readsRows(t) =>
+          found ++= last
+        case ExecuteSave(_, q) =>
+          iter(q)
+        case ExecuteFor(_, body) =>
+          iter(body)
+        case ExecuteTransaction(_, body) =>
+          iter(body)
+        case ExecuteTasks(tasks) =>
+          tasks.foreach(iter)
+        case _ =>
+    iter(e)
+    found.result()
+
+  /**
+    * The queries of `e` that a test expects to fail: those executed last before an `_.error` test.
+    * A query that is saved is none, as there is nothing to save when it fails, and neither is a
+    * part of a statement
+    */
+  private def expectedToFail(e: ExecutionPlan): List[ExecuteQuery] =
+    var last: Option[ExecuteQuery]   = None
+    val found                        = List.newBuilder[ExecuteQuery]
+    def iter(e: ExecutionPlan): Unit =
+      e match
+        case q: ExecuteQuery =>
+          // The relation before a test in the middle runs without its surroundings (e.g. `with`),
+          // so it may fail when the statement doesn't
+          last = Some(q).filter(_.plan.isInstanceOf[Query])
+        case ExecuteTest(t) =>
+          if TestEvaluator.readsError(t) then
+            found ++= last
+        case ExecuteFor(_, body) =>
+          last = None
+          iter(body)
+          last = None
+        case ExecuteTransaction(_, body) =>
+          last = None
+          iter(body)
+          last = None
+        case ExecuteTasks(tasks) =>
+          tasks.foreach(iter)
+        case ExecuteSave(_, q) =>
+          iter(q)
+          last = None
+        case _: ExecuteDebug =>
+        case ExecuteNothing  =>
+        case _               =>
+          last = None
+    iter(e)
+    found.result()
+
+  end expectedToFail
+
+  // The last error of a sent query that a test may expect
+  private var dataError: Option[Throwable] = None
+
+  /** Send a query. Only its errors can be expected by a test, not those of preparing it */
+  protected def sending[A](to: TestedError.Sent)(send: => A): A =
+    try
+      send
+    catch
+      case e: Exception =>
+        dataError = Some(e).filter(TestedError.isDataError(to, _))
+        throw e
+
+  private def isDataError(e: Throwable): Boolean = dataError.exists { d =>
+    (d eq e) || (d eq e.getCause)
+  }
+
+  private def readsRowCount(e: ExecutionPlan): Boolean =
+    e match
+      case _: ExecuteTest =>
+        true
+      case ExecuteDebug(_, d) =>
+        readsRowCount(d)
+      case ExecuteSave(_, q) =>
+        readsRowCount(q)
+      case ExecuteFor(_, body) =>
+        readsRowCount(body)
+      case ExecuteTransaction(_, body) =>
+        readsRowCount(body)
+      case ExecuteTasks(tasks) =>
+        tasks.exists(readsRowCount)
+      case _ =>
+        false
+
+  def execute(executionPlan: ExecutionPlan, context: Context): QueryResult =
+    val (outerCounts, outerFinal) = (countsRows, finalQuery)
+    // A debug block inside a statement runs here too, and keeps the statement's final query
+    val nested = executing
+    executing = true
+    countsRows = outerCounts || readsRowCount(executionPlan)
+    if finalQueryAllRows && !nested then
+      finalQuery = lastQuery(executionPlan)
+    try
+      executePlan(executionPlan, context)
+    finally
+      countsRows = outerCounts
+      finalQuery = outerFinal
+      executing = nested
+
+  private def executePlan(executionPlan: ExecutionPlan, context: Context): QueryResult =
+    var lastResult: QueryResult = QueryResult.empty
+    val results                 = List.newBuilder[QueryResult]
+    // Failed tests so far, which make a transaction block discard its writes
+    var failedTests = 0
+    val tested      = testedQueries(executionPlan)
+    val failing     = expectedToFail(executionPlan)
+
+    // TODO: Use an external reporting object to collect the results
+    def report(r: QueryResult): QueryResult =
+      if !r.isEmpty then
+        results += r
+        onResult(r)
+        // Update the last result only when there is no error
+        if r.isSuccessfulQueryResult then
+          // TODO Add a unique name to the last result
+          trace(s"last result is updated:\n${r}")
+          lastResult = r
+        // log results
+        def isMultiline(s: String): Boolean = s.split("\n").size > 1
+
+        r match
+          case t: TestSuccess =>
+            if isMultiline(t.msg) then
+              workEnv.debug(s"Test passed: (${t.loc.locationString})\n${t.msg}")
+            else
+              workEnv.debug(s"Test passed: ${t.msg} (${t.loc.locationString})")
+          case t: TestFailure =>
+            failedTests += 1
+            if isMultiline(t.msg) then
+              workEnv.error(s"Test failed: (${t.loc.locationString})\n${t.msg}")
+            else
+              workEnv.error(s"Test failed: ${t.msg} (${t.loc.locationString})")
+          case w: WarningResult =>
+            warn(s"${w.msg} (${w.loc.locationString})")
+            workEnv.warn(s"Warning: ${w.msg}")
+          case _ =>
+
+      r
+    end report
+
+    def processQuery(q: ExecuteQuery)(using Context): QueryResult =
+      val plan = q.plan
+      if finalQuery.exists(_ eq q) then
+        report(executeQueryAllRows(plan))
+      else if tested.exists(_ eq q) then
+        val all = executeQueryAllRows(plan)
+        // Display and return only the first rows, and keep all of them for the tests
+        val shown = report(
+          all match
+            case t: TableRows =>
+              t.take(displayRowLimit)
+            case other =>
+              other
+        )
+        if all.isSuccessfulQueryResult then
+          lastResult = all
+        shown
+      else
+        report(executeQuery(plan))
+
+    def process(e: ExecutionPlan)(using ctx: Context): QueryResult =
+      e match
+        case q: ExecuteQuery if failing.exists(_ eq q) =>
+          try
+            processQuery(q)
+          catch
+            case e: Exception if isDataError(e) =>
+              // Not reported, as it doesn't fail the run. The test after it checks the error
+              workEnv.debug(s"The query failed as tested: ${e.getMessage}")
+              lastResult = ErrorResult(e)
+              QueryResult.empty
+        case q: ExecuteQuery =>
+          processQuery(q)
+        case ExecuteSave(save, queryPlan) =>
+          // Evaluate test/debug if exists, which report their own results
+          process(queryPlan)
+          report(executeSave(save))
+        case d @ ExecuteDebug(debugPlan, debugExecutionPlan) =>
+          val debugInput = lastResult
+          // The block's tables are only logged, but its failed tests fail the statement. They are
+          // logged already, so add them without reporting them again
+          val failures = testFailures(executeDebug(d))
+          failedTests += failures.size
+          results ++= failures
+          debugInput
+        case ExecuteTest(test) =>
+          trace(s"run test: ${test.testExpr}")
+          report(TestEvaluator.evaluate(test, lastResult, workEnv, displayRowLimit))
+        case ExecuteTasks(tasks) =>
+          val results = tasks.map { task =>
+            process(task)
+          }
+          QueryResult.fromList(results)
+        case ExecuteCommand(e) =>
+          // Command produces no QueryResult other than errors
+          report(executeCommand(e))
+        case ExecuteDDL(ddl) =>
+          checkDatabaseAlias(ddl)
+          report(executeDDL(ddl))
+        case ExecuteFlow(flow) =>
+          report(executeFlow(flow))
+        case ExecuteValDef(v) =>
+          val expr = ExpressionEvaluator.eval(v.expr)(using ctx)
+          v.symbol.symbolInfo = ValSymbolInfo(
+            ctx.owner,
+            v.symbol,
+            v.name,
+            expr.dataType,
+            expr,
+            ctx.compilationUnit
+          )
+          ctx.enter(v.symbol)
+          QueryResult.empty
+        case ExecuteTransaction(block, body) =>
+          executeTransaction(block) { () =>
+            val failedBefore = failedTests
+            process(body)
+            val passed = failedTests == failedBefore
+            if !passed && !block.rollback then
+              workEnv.warn("A test in the transaction block failed, so its writes were discarded")
+            passed
+          }
+          QueryResult.empty
+        case ExecuteFor(loop, body) =>
+          val results = List.newBuilder[QueryResult]
+          val values  = loopValues(loop).iterator
+          var stopped = false
+          while !stopped && values.hasNext do
+            val iterCtx = GenSQL.loopIterationContext(loop, values.next())
+            results += process(body)(using iterCtx)
+            stopped = loop.until.exists(s => loopStops(loop, s)(using iterCtx))
+          QueryResult.fromList(results.result())
+        case ExecuteNothing =>
+          report(QueryResult.empty)
+
+    process(executionPlan)(using context)
+    // Prefer the last successful result when no results were accumulated.
+    // This guards against execution paths that update `lastResult` but do not
+    // add to the `results` builder (e.g., nested task flows).
+    val aggregated = QueryResult.fromList(results.result())
+    if aggregated.isEmpty && !lastResult.isEmpty then
+      lastResult match
+        case t: TableRows if tested.nonEmpty =>
+          t.take(displayRowLimit)
+        case other =>
+          other
+    else
+      aggregated
+
+  end executePlan
+
+  private def executeDebug(debugPlan: ExecuteDebug)(using context: Context): QueryResult =
+    val result = execute(debugPlan.debugExecutionPlan, context)
+    // TODO: Output to REPL
+    workEnv.info(result)
+    result
+
+  private def testFailures(r: QueryResult): Seq[TestFailure] =
+    r match
+      case t: TestFailure =>
+        Seq(t)
+      case l: QueryResultList =>
+        l.list.flatMap(testFailures)
+      case _ =>
+        Nil
+
+  /**
+    * Evaluate the iterable of a for-loop to the literal values to bind, in iteration order: the
+    * elements of an array expression, or the rows of a query result (the cell of a single-column
+    * row)
+    */
+  private def loopValues(loop: ForLoop)(using ctx: Context): List[Expression] =
+    def invalid(msg: String) = StatusCode
+      .INVALID_LOOP_ITERABLE
+      .newException(msg, loop.sourceLocation)
+
+    val values =
+      loop.iterable match
+        case s: SubQueryExpression =>
+          executeQueryAllRows(s.query) match
+            case t: TableRows =>
+              t.rows.map(row => LoopValue.fromRow(row, t.schema.fields, s.span)).toList
+            case other =>
+              other.getError.foreach(e => throw e)
+              throw invalid(s"for-loop query returned no table result")
+        case other =>
+          GenSQL
+            .loopArrayValues(other)
+            .getOrElse {
+              throw invalid(
+                s"for-loop iterable must be an array value or a (query), but found: ${other.pp}"
+              )
+            }
+
+    values
+
+  end loopValues
+
+  /** Whether the `until` query of a for-loop returns a row after the current iteration */
+  private def loopStops(loop: ForLoop, until: SubQueryExpression)(using ctx: Context): Boolean =
+    val span = until.span
+    executeQueryAllRows(Limit(until.query, LongLiteral(1, "1", span), span)) match
+      case t: TableRows =>
+        t.rows.nonEmpty
+      case other =>
+        other.getError.foreach(e => throw e)
+        throw StatusCode
+          .INVALID_ARGUMENT
+          .newException(s"for-loop until query returned no table result", loop.sourceLocation)
+
+  protected def executeCommand(cmd: Command)(using context: Context): QueryResult =
+    cmd match
+      case e: ExecuteExpr =>
+        val cmd = GenSQL.generateExecute(e.expr)
+        runStatements(List(cmd))
+        QueryResult.empty
+      case e: ExplainPlan =>
+        // Expand RawSQL to a logical plan
+        val plan = e
+          .child
+          .transformUp { case r: RawSQL =>
+            val sql     = SqlGenerator(CodeFormatterConfig(sqlDBType = context.dbType)).print(r.sql)
+            val unit    = CompilationUnit.fromSqlString(sql)
+            val sqlPlan = SqlParser(unit).parse()
+            var query: Option[Query] = None
+            sqlPlan.traverseOnce { case q: Query =>
+              query = Some(q)
+            }
+            query.getOrElse {
+              throw StatusCode.SYNTAX_ERROR.newException(s"Failed to find query within SQL: ${sql}")
+            }
+          }
+        val logicalPlanString = plan.pp
+        printOutput(s"\n${logicalPlanString}")
+        QueryResult.empty
+      case s: ShowQuery =>
+        context.findTermSymbolByName(s.name.fullName) match
+          case Some(sym) =>
+            sym.tree match
+              case md: ModelDef =>
+                sym.symbolInfo match
+                  case m: ModelSymbolInfo =>
+                    val query = m
+                      .compilationUnit
+                      .text(md.child.span)
+                      // Remove indentation
+                      .split("\n")
+                      .map(_.trim)
+                      .mkString("\n")
+
+                    // TODO Report query in the provided output
+                    printOutput(query)
+                  case _ =>
+              // TODO Support SelectAsAlias, already resolved models, etc.
+              case _ =>
+            QueryResult.empty
+          case None =>
+            WarningResult(s"${s.name} is not found", s.sourceLocation(using context))
+      case u: UseConnector =>
+        executeUseConnector(u)
+      case u: UseSchema =>
+        executeUseSchema(u)
+      case u: UseDatabase =>
+        executeUseDatabase(u)
+      case u: UseDevice =>
+        executeUseDevice(u)
+      case d: DescribeInput =>
+        // For now, just return empty result since DESCRIBE INPUT is mainly for parsing validation
+        // In a full implementation, this would query the prepared statement input metadata
+        workEnv.info(s"DESCRIBE INPUT ${d.name.fullName}")
+        QueryResult.empty
+      case d: DescribeOutput =>
+        // For now, just return empty result since DESCRIBE OUTPUT is mainly for parsing validation
+        // In a full implementation, this would query the prepared statement output metadata
+        workEnv.info(s"DESCRIBE OUTPUT ${d.name.fullName}")
+        QueryResult.empty
+    end match
+
+  end executeCommand
+
+end BasePlanExecutor

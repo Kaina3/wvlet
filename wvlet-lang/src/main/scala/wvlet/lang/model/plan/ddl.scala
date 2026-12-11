@@ -44,10 +44,21 @@ case class CreateSchema(
     schema: NameExpr,
     ifNotExists: Boolean,
     properties: Option[Seq[SchemaProperty]],
-    span: Span
+    span: Span,
+    // `create schema s in '<uri>'` (#1995): a self-describing storage location, rendered as a
+    // schema property (e.g. Trino's WITH (location = ...)) on engines that support one
+    location: Option[StringLiteral] = None,
+    // `with key: value, ...` engine properties riding outside the keyword budget
+    options: List[SaveOption] = Nil
 ) extends DDL
 
-case class DropSchema(schema: NameExpr, ifExists: Boolean, span: Span) extends DDL
+case class DropSchema(
+    schema: NameExpr,
+    ifExists: Boolean,
+    span: Span,
+    // `drop schema s with cascade: true` (#1995): drop the contained objects as well
+    cascade: Boolean = false
+) extends DDL
 
 case class DropDatabase(database: NameExpr, ifExists: Boolean, cascade: Boolean, span: Span)
     extends DDL
@@ -59,14 +70,81 @@ case class CreateTable(
     ifNotExists: Boolean,
     tableElems: List[TableElement],
     properties: List[(NameExpr, Expression)] = Nil,
-    span: Span
+    span: Span,
+    // `create or replace table t`: drop-and-recreate, following SQL semantics exactly
+    replace: Boolean = false
 ) extends DDL
 
 case class DropTable(table: NameExpr, ifExists: Boolean, span: Span) extends DDL
 
-// Unified ALTER TABLE structure
-case class AlterTable(table: NameExpr, ifExists: Boolean, operation: AlterTableOps, span: Span)
+/**
+  * Import an external database under an alias: `import database 'file.duckdb' [as archive] [with
+  * read_only: true]` (also spelled `use '...' as archive`). The path is self-describing (file
+  * extension or URI scheme selects the engine type); engine-specific modifiers ride in the trailing
+  * `with` options
+  */
+case class AttachDatabase(
+    path: StringLiteral,
+    alias: NameExpr,
+    options: List[SaveOption],
+    span: Span
+) extends DDL
+
+/**
+  * Create an L-Store database at a path and import it: `create database '<path>' as x [with
+  * profile: 'p']`. With `if not exists`, a folder that holds a database already is imported instead
+  */
+case class CreateDatabase(
+    path: StringLiteral,
+    alias: NameExpr,
+    ifNotExists: Boolean,
+    span: Span,
+    options: List[SaveOption] = Nil
+) extends DDL
+
+/** Name the current version of the current database: `create snapshot month_close` */
+case class CreateSnapshot(name: NameExpr, span: Span) extends DDL
+
+/**
+  * A branch of the current database, from its current branch at a version (the latest by default):
+  * `create branch exp [at version 120]`
+  */
+case class CreateBranch(name: NameExpr, pin: Option[TablePin], span: Span) extends DDL
+
+/** Read and write branch `name` of the current database for the session: `use branch exp` */
+case class UseBranch(name: NameExpr, span: Span) extends DDL
+
+/** Drop a branch of the current database: `drop branch exp` */
+case class DropBranch(name: NameExpr, span: Span) extends DDL
+
+/**
+  * Restore a table of an L-Store database as a commit that keeps its versions: `restore table t`
+  * (the latest dropped `t`), `restore table t at version 120` (the table named `t` then, dropped or
+  * live), and `as t2` to restore it under another name
+  */
+case class RestoreTable(table: NameExpr, pin: Option[TablePin], as: Option[NameExpr], span: Span)
     extends DDL
+
+/**
+  * A table whose rows are another table's, without copying data: `create table a clone b [at
+  * version 120]`. Later changes to either are not visible in the other
+  */
+case class CloneTable(table: NameExpr, source: NameExpr, pin: Option[TablePin], span: Span)
+    extends DDL
+
+// Unified ALTER TABLE structure. A `reshape t { ... }` block carries multiple operations;
+// SQL emits one ALTER TABLE statement per operation
+case class AlterTable(
+    table: NameExpr,
+    ifExists: Boolean,
+    operations: List[AlterTableOps],
+    span: Span
+) extends DDL
+
+object AlterTable:
+  /** Single-operation form used by the SQL parser (one op per ALTER TABLE statement) */
+  def apply(table: NameExpr, ifExists: Boolean, operation: AlterTableOps, span: Span): AlterTable =
+    AlterTable(table, ifExists, List(operation), span)
 
 // ALTER TABLE operations
 sealed trait AlterTableOps:
@@ -119,7 +197,5 @@ case class ExecuteOp(
     where: Option[Expression] = None,
     span: Span
 ) extends AlterTableOps
-
-case class CreateView(viewName: NameExpr, replace: Boolean, query: Relation, span: Span) extends DDL
 
 case class DropView(viewName: NameExpr, ifExists: Boolean, span: Span) extends DDL

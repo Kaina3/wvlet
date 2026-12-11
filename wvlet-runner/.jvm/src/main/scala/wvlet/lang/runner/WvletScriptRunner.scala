@@ -1,0 +1,293 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.runner
+
+import wvlet.lang.api.WvletLangException
+import wvlet.lang.api.v1.query.QueryRequest
+import wvlet.lang.api.v1.query.QuerySelection
+import wvlet.lang.catalog.LazyCatalog
+import wvlet.lang.runner.connector.ConnectorCatalogs
+import wvlet.lang.runner.engine.WvletEngineSession
+import wvlet.lang.catalog.Profile
+import wvlet.lang.compiler.*
+import wvlet.lang.compiler.query.QueryProgressMonitor
+import wvlet.lang.runner.*
+import wvlet.uni.log.LogSupport
+import wvlet.uni.log.Logger
+
+import java.io.BufferedWriter
+import java.io.FilterOutputStream
+import java.io.OutputStreamWriter
+import java.sql.SQLException
+import scala.util.control.NonFatal
+
+case class WvletScriptRunnerConfig(
+    // If true, the query result will be displayed with LESS command
+    interactive: Boolean,
+    resultLimit: Int = 40,
+    maxColWidth: Int = 150,
+    profile: Profile,
+    catalog: Option[String],
+    schema: Option[String],
+    // Pre-compile the source folders in the background at startup. Disable for runners created
+    // on demand (per-session runners on the server): the background compilation would race the
+    // very statement that triggered the runner's creation within one compiler
+    precompileSourcePaths: Boolean = true
+)
+
+class WvletScriptRunner(
+    workEnv: WorkEnv,
+    config: WvletScriptRunnerConfig,
+    queryExecutor: QueryExecutor,
+    threadManager: ThreadManager
+) extends ScriptRunner
+    with LogSupport:
+
+  private var units: List[CompilationUnit] = Nil
+
+  private var resultRowLimits: Int   = config.resultLimit
+  private var resultMaxColWidth: Int = config.maxColWidth
+
+  override def getResultRowLimit: Int              = resultRowLimits
+  override def setResultRowLimit(limit: Int): Unit = resultRowLimits = limit
+  override def setMaxColWidth(size: Int): Unit     = resultMaxColWidth = size
+
+  override def getCurrentCatalog: String = compiler.getDefaultCatalog.catalogName
+  override def getCurrentSchema: String  = compiler.getDefaultSchema
+
+  override def close(): Unit = queryExecutor.close()
+
+  private val compiler =
+    val c = Compiler(
+      CompilerOptions(
+        sourceFolders = List(workEnv.path),
+        workEnv = workEnv,
+        catalog = config.catalog,
+        schema = config.schema
+      )
+    )
+
+    // Set the default catalog given in the configuration. The in-process wvlet engine needs no
+    // catalog setting: its registered tables form the `wvlet` catalog
+    val defaultEngine = config.profile.defaultEngine
+    config
+      .catalog
+      .orElse(
+        Option.when(WvletEngineSession.isInProcess(defaultEngine))(WvletEngineSession.connectorType)
+      )
+      .foreach { catalog =>
+        c.setDefaultCatalog(
+          ConnectorCatalogs.catalogOf(
+            queryExecutor.getConnector(defaultEngine),
+            defaultEngine,
+            catalog,
+            config.schema.getOrElse("main")
+          )
+        )
+      }
+    config
+      .schema
+      .foreach { schema =>
+        c.setDefaultSchema(schema)
+      }
+
+    // Register every profile connector by name for `from <connector>.<table>` and
+    // `use <connector>` (#1861 Phase 2); LazyCatalog defers connections to first use
+    config
+      .profile
+      .connectors
+      .foreach { conn =>
+        val connSchema                               = conn.schema.getOrElse("main")
+        val catalogName                              = conn.catalog.getOrElse(conn.name)
+        def lazyCatalogOf(name: String): LazyCatalog = LazyCatalog(
+          name,
+          conn.dbType,
+          () =>
+            ConnectorCatalogs.catalogOf(queryExecutor.getConnector(conn), conn, name, connSchema)
+        )
+        c.addConnectorCatalog(
+          conn.name,
+          lazyCatalogOf(catalogName),
+          connSchema,
+          // Engines may span multiple catalogs (e.g. Trino), addressable with 4-part
+          // <connector>.<catalog>.<schema>.<table> names
+          catalogProvider =
+            if queryExecutor.isEngineConnector(conn) then
+              Some(lazyCatalogOf)
+            else
+              None
+        )
+      }
+
+    c
+
+  end compiler
+
+  queryExecutor.setRecompiler { (unit, dbType, context) =>
+    val text    = unit.sourceFile.getContentAsString
+    val newUnit =
+      if unit.isSQL then
+        CompilationUnit.fromSqlString(text)
+      else
+        CompilationUnit.fromWvletString(text)
+    newUnit.dbTypeOverride = Some(dbType)
+    val result = compiler.compileSingleUnit(contextUnit = newUnit)
+    if result.hasFailures then
+      // Another statement of the unit may not compile for the dialect
+      debug(s"Not compiled for ${dbType}: ${result.failureException.getMessage}")
+      None
+    else
+      val newContext = result
+        .context
+        .global
+        .getContextOf(newUnit)
+        .withDebugRun(context.isDebugRun)
+        .withQueryProgressMonitor(context.queryProgressMonitor)
+      Some((newUnit, newContext))
+  }
+
+  // Warm up the compiler by pre-compiling files in the source paths while the REPL is starting
+  // up. The compiler's symbol table is not thread-safe, so runStatement must join this task
+  // before compiling a statement; otherwise the two compilations race and fail with spurious
+  // cyclic-reference errors
+  private val precompileTask: Option[java.util.concurrent.Future[?]] =
+    if config.precompileSourcePaths then
+      Some(
+        threadManager.runBackgroundTask { () =>
+          val result = compiler.compileSourcePaths(contextFile = None)
+          // Report compilation errors in the initialization phases
+          if result.hasFailures then
+            workEnv.logError(result.failureException)
+        }
+      )
+    else
+      None
+
+  private def awaitPrecompile(): Unit = precompileTask.foreach { task =>
+    try
+      task.get()
+    catch
+      case _: InterruptedException =>
+        Thread.currentThread().interrupt()
+      // Compilation failures are already logged inside the task. Any other failure will
+      // resurface when the statement itself is compiled, so only record it for debugging
+      case e: Exception =>
+        debug(e)
+  }
+
+  override def runStatement(request: QueryRequest)(using
+      queryProgressMonitor: QueryProgressMonitor
+  ): QueryResult =
+    val newUnit = CompilationUnit.fromWvletString(request.query)
+    units = newUnit :: units
+
+    // The compiler must not be used concurrently with the background warm-up compilation
+    awaitPrecompile()
+    try
+      queryProgressMonitor.startCompile(newUnit)
+      val compileResult = compiler.compileSingleUnit(contextUnit = newUnit)
+
+      if !compileResult.hasFailures then
+        val ctx = compileResult
+          .context
+          .global
+          .getContextOf(newUnit)
+          .withDebugRun(request.isDebugRun)
+          .withQueryProgressMonitor(queryProgressMonitor)
+
+        val queryResult = queryExecutor
+          // A request-level maxRows (e.g. remote clients fetching structured results)
+          // overrides the runner's interactive row limit
+          .setRowLimit(request.maxRows.getOrElse(resultRowLimits))
+          .executeSelectedStatement(newUnit, request.querySelection, request.linePosition, ctx)
+        queryResult
+      else
+        ErrorResult(compileResult.failureException)
+    catch
+      case NonFatal(e) =>
+        ErrorResult(e)
+    finally
+      queryProgressMonitor.close()
+    end try
+
+  end runStatement
+
+  /**
+    * Print the query result to stdout, using `less` for results wider than the terminal in
+    * interactive mode
+    *
+    * @param terminalWidth
+    *   the number of terminal columns
+    */
+  override def displayOutput(
+      query: String,
+      queryResult: QueryResult,
+      terminalWidth: Int
+  ): LastOutput =
+    def print: LastOutput =
+      val str            = queryResult.toPrettyBox(maxColWidth = resultMaxColWidth)
+      val resultMaxWidth = str.split("\n").map(_.size).max
+      if !config.interactive || resultMaxWidth <= terminalWidth then
+        // The result fits in the terminal width
+        val output = queryResult.toPrettyBox(
+          maxWidth = Some(terminalWidth),
+          maxColWidth = resultMaxColWidth
+        )
+        if output.trim.nonEmpty then
+          println(output)
+      else
+        // Launch less command to enable scrolling of query results in the terminal
+        val proc = ProcessUtil.launchInteractiveProcess("less", "-FXRSn")
+        val out  =
+          new BufferedWriter(
+            new OutputStreamWriter(
+              // Need to use a FilterOutputStream to accept keyboard events for less command along with the query result string
+              new FilterOutputStream(proc.getOutputStream())
+            )
+          )
+        out.write(str)
+        out.flush()
+        out.close()
+        // Blocks until the process is finished
+        proc.waitFor()
+
+      LastOutput(query, str, queryResult)
+    end print
+
+    queryResult.getError match
+      case None =>
+        print
+      case Some(e) =>
+        workEnv.logError(e)
+        LastOutput(query, e.getMessage, QueryResult.empty, error = Some(e))
+
+  end displayOutput
+
+  /**
+    * Render the query result as a box cut to `maxWidth` columns without printing it, e.g., to show
+    * it above the input being edited
+    */
+  override def renderOutput(query: String, queryResult: QueryResult, maxWidth: Int): LastOutput =
+    queryResult.getError match
+      case None =>
+        val str = queryResult.toPrettyBox(
+          maxWidth = Some(maxWidth),
+          maxColWidth = resultMaxColWidth
+        )
+        LastOutput(query, str, queryResult)
+      case Some(e) =>
+        workEnv.logError(e)
+        LastOutput(query, e.getMessage, QueryResult.empty, error = Some(e))
+
+end WvletScriptRunner

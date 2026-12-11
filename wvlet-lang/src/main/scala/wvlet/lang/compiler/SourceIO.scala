@@ -1,9 +1,21 @@
 package wvlet.lang.compiler
 
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
-object SourceIO extends IOCompat with LogSupport:
+/**
+  * Cross-platform file I/O for the wvlet compiler. All concrete file/system access lives in the
+  * platform-specific [[SourceIOCompat]] trait, which on every supported platform (JVM, Node.js,
+  * Native) delegates to `wvlet.uni.io.IO`. Browser embedding is not a supported target —
+  * `wvlet-lang.js` is built with `ModuleKind.CommonJSModule` so uni's Node module imports (`os` /
+  * `fs` / `path` / `zlib`) resolve correctly.
+  */
+object SourceIO extends SourceIOCompat with LogSupport:
   val ignoredFolders: Set[String] = Set("spec", "target")
+
+  private val windowsDrivePath = "[A-Za-z]:[\\\\/].*".r
+
+  /** True for absolute local paths: `/...` or a Windows drive path such as `C:\...` */
+  def isAbsolutePath(path: String): Boolean = path.startsWith("/") || windowsDrivePath.matches(path)
 
   def listSourceFiles(path: String): Seq[VirtualFile] = listSourceFiles(LocalFile(path))
 
@@ -12,10 +24,38 @@ object SourceIO extends IOCompat with LogSupport:
     if path.isDirectory && !ignoredFolders.contains(path.name) then
       val filesInDir       = path.listFiles
       val hasAnySourceFile = filesInDir.exists(_.isSourceFile)
-      // Improve the scan performance by scanning only directories containing any source files
+      // Improve scan performance by descending only into directories that contain a source file
       if hasAnySourceFile then
         for f <- filesInDir do
           lst ++= listSourceFiles(f, level + 1)
     else if path.isSourceFile then
       lst += path
     lst.result()
+
+  /**
+    * List all source files under the path, descending into every subfolder except ignored and
+    * hidden ones. Used for well-known folders like `catalog/` (#1881) whose nested layout
+    * (`catalog/<name>/<schema>.wv`) has no source files at the intermediate levels, so the
+    * source-file-gated scan of [[listSourceFiles]] would skip them
+    */
+  def listSourceFilesRecursively(path: String): Seq[VirtualFile] = listSourceFilesRecursively(
+    LocalFile(path),
+    level = 0
+  )
+
+  // Bounds the traversal depth as a symlink-cycle guard
+  private val maxScanDepth = 32
+
+  private def listSourceFilesRecursively(path: VirtualFile, level: Int): Seq[VirtualFile] =
+    val lst = Seq.newBuilder[VirtualFile]
+    if level >= maxScanDepth then
+      warn(s"Skipping ${path.path}: folder nesting exceeds ${maxScanDepth} levels")
+    else if path.isDirectory && !ignoredFolders.contains(path.name) && !path.name.startsWith(".")
+    then
+      for f <- path.listFiles do
+        lst ++= listSourceFilesRecursively(f, level + 1)
+    else if path.isSourceFile then
+      lst += path
+    lst.result()
+
+end SourceIO

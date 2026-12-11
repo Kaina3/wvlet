@@ -13,49 +13,217 @@
  */
 package wvlet.lang.catalog
 
-import wvlet.airframe.codec.MessageCodec
+import wvlet.uni.json.JSON
+import wvlet.uni.json.JSON.JSONArray
+import wvlet.uni.json.JSON.JSONObject
+import wvlet.uni.json.JSON.JSONString
+import wvlet.uni.json.JSON.JSONValue
+import wvlet.uni.weaver.Weaver
 import wvlet.lang.api.StatusCode
-import wvlet.lang.api.WvletLangException
 import wvlet.lang.compiler.DBType
-import wvlet.log.LogSupport
-import wvlet.log.io.IOUtil
+import wvlet.uni.log.LogSupport
+import wvlet.uni.io.IO
 
-import java.io.File
-import scala.jdk.CollectionConverters.*
-
-case class Profile(
+/**
+  * A single named connection inside a [[Profile]]. The `name` is user-chosen and referenced from
+  * queries (e.g., `from td.table`); `type` selects the connector implementation ("duckdb", "trino",
+  * "snowflake", ...).
+  */
+case class ConnectorConfig(
     name: String,
     `type`: String,
+    default: Boolean = false,
     user: Option[String] = Some("user"),
     password: Option[String] = None,
     host: Option[String] = None,
     port: Option[Int] = None,
     catalog: Option[String] = None,
     schema: Option[String] = None,
+    useHttps: Option[Boolean] = None,
     properties: Map[String, Any] = Map.empty
 ):
-  def dbType: DBType                                 = DBType.fromString(`type`)
-  def withProperty(key: String, value: Any): Profile = copy(properties =
+  def dbType: DBType = DBType.fromString(`type`)
+
+  def withName(name: String): ConnectorConfig          = copy(name = name)
+  def withType(connectorType: String): ConnectorConfig = copy(`type` = connectorType)
+  def withDefault(default: Boolean): ConnectorConfig   = copy(default = default)
+  def withUser(user: String): ConnectorConfig          = copy(user = Some(user))
+  def noUser(): ConnectorConfig                        = copy(user = None)
+  def withPassword(password: String): ConnectorConfig  = copy(password = Some(password))
+  def noPassword(): ConnectorConfig                    = copy(password = None)
+  def withHost(host: String): ConnectorConfig          = copy(host = Some(host))
+  def noHost(): ConnectorConfig                        = copy(host = None)
+  def withPort(port: Int): ConnectorConfig             = copy(port = Some(port))
+  def noPort(): ConnectorConfig                        = copy(port = None)
+  def withCatalog(catalog: String): ConnectorConfig    = copy(catalog = Some(catalog))
+  def noCatalog(): ConnectorConfig                     = copy(catalog = None)
+  def withSchema(schema: String): ConnectorConfig      = copy(schema = Some(schema))
+  def noSchema(): ConnectorConfig                      = copy(schema = None)
+  def withUseHttps(useHttps: Boolean): ConnectorConfig = copy(useHttps = Some(useHttps))
+  def noUseHttps(): ConnectorConfig                    = copy(useHttps = None)
+  def withProperties(properties: Map[String, Any]): ConnectorConfig = copy(properties = properties)
+  def withProperty(key: String, value: Any): ConnectorConfig        = copy(properties =
     properties + (key -> value)
   )
 
+end ConnectorConfig
+
+/**
+  * A named environment activating a set of connectors simultaneously. Selected with `--profile`;
+  * one connector (explicit `default: true`, or the first one) is the default engine that queries
+  * compile against.
+  */
+case class Profile(name: String, connectors: Seq[ConnectorConfig]):
+  /**
+    * The engine queries compile and execute against: the connector marked `default: true`, or the
+    * first connector when none is marked.
+    */
+  def defaultEngine: ConnectorConfig = connectors
+    .find(_.default)
+    .orElse(connectors.headOption)
+    .getOrElse(
+      throw StatusCode.INVALID_ARGUMENT.newException(s"Profile '${name}' has no connectors")
+    )
+
+  /**
+    * Reject connector names that would collide with other catalog names in qualified table names
+    * (`<name>.<schema>.<table>`): the built-in catalogs, the devices of `use gpu` / `use cpu`, and
+    * the catalog of another in-process wvlet engine connector of this profile. Returns this profile
+    */
+  def checkConnectorNames(): Profile =
+    val engineCatalogs = connectors
+      .filter(c => c.`type`.equalsIgnoreCase(Profile.wvletType) && c.host.isEmpty)
+      .map(c => c.name -> c.catalog.getOrElse(Profile.wvletType).toLowerCase)
+    connectors.foreach { c =>
+      val n = c.name.toLowerCase
+      if Profile.reservedConnectorNames.contains(n) then
+        throw StatusCode
+          .INVALID_ARGUMENT
+          .newException(
+            s"Connector '${c.name}' of profile '${name}' uses a reserved name (" +
+              s"${Profile.reservedConnectorNames.mkString(", ")}): rename the connector"
+          )
+      engineCatalogs
+        .find((engine, catalog) => engine != c.name && catalog == n)
+        .foreach { (engine, _) =>
+          throw StatusCode
+            .INVALID_ARGUMENT
+            .newException(
+              s"Connector '${c.name}' of profile '${name}' has the catalog name of wvlet engine " +
+                s"connector '${engine}': rename the connector"
+            )
+        }
+    }
+    this
+
+  end checkConnectorNames
+
+  def withName(name: String): Profile                           = copy(name = name)
+  def withConnectors(connectors: Seq[ConnectorConfig]): Profile = copy(connectors = connectors)
+
+  /**
+    * Apply CLI-level `--catalog`/`--schema` overrides to the default engine, leaving other
+    * connectors untouched.
+    */
+  def withEngineOverrides(catalog: Option[String], schema: Option[String]): Profile =
+    if catalog.isEmpty && schema.isEmpty then
+      this
+    else
+      updateDefaultEngine { engine =>
+        engine.copy(catalog = catalog.orElse(engine.catalog), schema = schema.orElse(engine.schema))
+      }
+
+  /**
+    * Give every in-process `wvlet` connector (type `wvlet` without a host) that has no `warehouse`
+    * property this `warehouse` folder, so its tables persist there. Connectors with their own
+    * `warehouse` keep it
+    */
+  def withDefaultWarehouse(warehouse: String): Profile = copy(connectors =
+    connectors.map { c =>
+      if c.`type`.equalsIgnoreCase("wvlet") && c.host.isEmpty && !c.properties.contains("warehouse")
+      then
+        c.withProperty("warehouse", warehouse)
+      else
+        c
+    }
+  )
+
+  /** Add a property to the default engine's connector config */
+  def withProperty(key: String, value: Any): Profile = updateDefaultEngine(
+    _.withProperty(key, value)
+  )
+
+  /**
+    * Replace the default engine in place (matched by reference identity so equal-but-distinct
+    * connector entries are left alone)
+    */
+  def updateDefaultEngine(update: ConnectorConfig => ConnectorConfig): Profile =
+    val engine  = defaultEngine
+    val updated = update(engine)
+    copy(connectors =
+      connectors.map { c =>
+        if c eq engine then
+          updated
+        else
+          c
+      }
+    )
+
+end Profile
+
 object Profile extends LogSupport:
 
-  def defaultGenericProfile = Profile(name = "local", `type` = "generic")
+  private val wvletType = "wvlet"
+
+  /**
+    * Names a connector can't take: the built-in catalogs `system`, `tpch`, and `tpcds`, and the
+    * devices of `use gpu` / `use cpu`
+    */
+  val reservedConnectorNames: List[String] = List("system", "tpch", "tpcds", "gpu", "cpu")
+
+  // Matches both $VAR and ${VAR} forms anywhere in the file text.
+  // Groups: 1 = bare $VAR; 2 = ${VAR}.
+  private val envVarPattern = """\$\{([A-Za-z0-9_]+)\}|\$([A-Za-z0-9_]+)""".r
+
+  // Wraps the top-level shape of profiles.json: {"profiles": [Profile, ...]}.
+  // Private to keep the on-disk schema an implementation detail.
+  private case class ProfileConfig(profiles: Seq[Profile] = Seq.empty)
+
+  def defaultGenericProfile = Profile(
+    name = "local",
+    connectors = Seq(ConnectorConfig(name = "generic", `type` = "generic"))
+  )
+
+  /**
+    * The profile used when neither `-t` nor `--profile` is given: one `wvlet` connector without a
+    * host, which runs queries on the in-process engine
+    */
+  def defaultWvletProfile = Profile(
+    name = "local",
+    connectors = Seq(ConnectorConfig(name = "wvlet", `type` = "wvlet"))
+  )
 
   def defaultDuckDBProfile = Profile(
     name = "local",
-    `type` = "duckdb",
-    catalog = Some("memory"),
-    schema = Some("main")
+    connectors = Seq(
+      ConnectorConfig(
+        name = "duckdb",
+        `type` = "duckdb",
+        catalog = Some("memory"),
+        schema = Some("main")
+      )
+    )
   )
 
   def defaultProfileFor(dbType: DBType): Profile =
     dbType match
       case DBType.DuckDB =>
         defaultDuckDBProfile
+      case DBType.Wvlet =>
+        defaultWvletProfile
       case other =>
-        Profile(name = "local", `type` = other.toString.toLowerCase)
+        val tpe = other.toString.toLowerCase
+        Profile(name = "local", connectors = Seq(ConnectorConfig(name = tpe, `type` = tpe)))
 
   def getProfile(
       profile: Option[String],
@@ -78,70 +246,146 @@ object Profile extends LogSupport:
         default
       }
 
-    currentProfile.copy(
-      catalog = catalog.orElse(currentProfile.catalog),
-      schema = schema.orElse(currentProfile.schema)
-    )
+    // --catalog can give the engine a catalog name that another connector has
+    currentProfile.withEngineOverrides(catalog, schema).checkConnectorNames()
 
   end getProfile
 
-  def getProfile(profile: String): Option[Profile] =
-    val configPath = sys.props("user.home") + "/.wvlet/profiles.yml"
-    val configFile = new File(configPath)
-    if !configFile.exists() then
-      None
-    else
-      val yamlString = IOUtil.readAsString(configPath)
-      // replace environment variables ($xxxx) in the yaml to real env values
-      val yamlStringEvaluated = yamlString
-        .split("\n")
-        .map { line =>
-          // Support both $VAR and ${VAR} formats
-          val envPattern = """\$([A-Za-z0-9_]+)|\$\{([A-Za-z0-9_]+)\}""".r
-          envPattern.replaceAllIn(
-            line,
-            m =>
-              val envVar = Option(m.group(1)).getOrElse(m.group(2))
-              sys
-                .env
-                .get(envVar)
-                .getOrElse {
-                  throw StatusCode
-                    .INVALID_ARGUMENT
-                    .newException(
-                      s"Environment variable '${envVar}' is not set but required in profile configuration at ${configPath}"
-                    )
-                }
-          )
+  def getProfile(profile: String): Option[Profile] = getProfile(profile, defaultConfigDir)
+
+  /**
+    * Test-friendly overload that takes an explicit config directory instead of resolving
+    * `${HOME}/.wvlet`. Production code calls the single-arg version.
+    */
+  def getProfile(profile: String, configDir: String): Option[Profile] =
+    resolveConfigPath(configDir) match
+      case Some(configPath) =>
+        readProfileConfig(configPath).profiles.find(_.name == profile).map(_.checkConnectorNames())
+      case None =>
+        None
+
+  // Resolves `~/.wvlet` via uni's cross-platform `IO.homeDirectory`. JVM reads
+  // `System.getProperty("user.home")`, Node uses `os.homedir()`, Native uses libc's
+  // `getpwuid`/`HOME` fallback — so the profile config lives in the same place across all three.
+  private def defaultConfigDir: String = s"${IO.homeDirectory}/.wvlet"
+
+  // Returns the path of the first profile config file found, or None when
+  // no config exists at all.
+  //
+  // If only a legacy YAML file is present we throw INVALID_ARGUMENT instead
+  // of returning None — otherwise upstream `getProfile(Some(name), ...)` would
+  // silently fall back to the local default and execute `--profile td-prod`
+  // against DuckDB. Force the user to convert before any query runs.
+  private def resolveConfigPath(configDir: String): Option[String] =
+    val candidates = Seq("profiles.json", "profiles.jsonc")
+    val found      = candidates.iterator.map(name => s"${configDir}/${name}").find(IO.isFile)
+    found.orElse {
+      Seq("profiles.yml", "profiles.yaml")
+        .map(name => s"${configDir}/${name}")
+        .find(IO.isFile)
+        .foreach { path =>
+          throw StatusCode
+            .INVALID_ARGUMENT
+            .newException(
+              s"YAML profile config at ${path} is no longer supported. Convert it to ${configDir}/profiles.json " +
+                s"(JSONC: comments and trailing commas allowed). Quick conversion: `yq -o=json ${path} > ${configDir}/profiles.json`."
+            )
         }
-        .mkString("\n")
+      None
+    }
 
-      val yamlMap =
-        new org.yaml.snakeyaml.Yaml()
-          .load(yamlStringEvaluated)
-          .asInstanceOf[java.util.Map[AnyRef, AnyRef]]
-          .asScala
-          .toMap
-      yamlMap.get("profiles") match
-        case Some(profs: java.util.List[?]) =>
-          val codec = MessageCodec.of[Profile]
-          profs
-            .asScala
-            .collect { case p: java.util.HashMap[?, ?] =>
-              p.asScala
-                .map { case (k, v) =>
-                  k.toString -> v
-                }
-                .toMap[String, Any]
-            }
-            .map { (m: Map[String, Any]) =>
-              codec.fromMap(m)
-            }
-            .find(_.name == profile)
+  private def readProfileConfig(configPath: String): ProfileConfig =
+    val rawText = IO.readString(configPath)
+    val parsed  = JSON.parse(rawText)
+    // Detect the pre-2026.2.0 flat shape BEFORE env-var expansion so the converted
+    // JSON in the error message preserves ${VAR} placeholders instead of leaking secrets.
+    failOnLegacyProfiles(parsed, configPath)
+    val expanded = expandEnvVarsInStrings(parsed, configPath)
+    Weaver.of[ProfileConfig].fromJSONValue(expanded)
+
+  // Pre-2026.2.0 profiles were flat connection records ({"name": ..., "type": "trino", ...}).
+  // 2026.2.0 made profiles multi-connector environments; instead of silently normalizing the
+  // old shape forever, fail with the exact converted JSON so users can copy-paste once.
+  private def failOnLegacyProfiles(parsed: JSONValue, configPath: String): Unit =
+    val legacyProfiles =
+      parsed match
+        case o: JSONObject =>
+          o.get("profiles") match
+            case Some(JSONArray(profiles)) =>
+              profiles.collect {
+                case p: JSONObject if p.get("type").nonEmpty && p.get("connectors").isEmpty =>
+                  p
+              }
+            case _ =>
+              Nil
         case _ =>
-          None
-    end if
+          Nil
+    if legacyProfiles.nonEmpty then
+      val converted = legacyProfiles.map(p => convertLegacyProfile(p).toJSON).mkString(",\n")
+      throw StatusCode
+        .INVALID_ARGUMENT
+        .newException(s"""${configPath} uses the pre-2026.2.0 flat profile format, which is no longer supported.
+             |Each profile now holds a `connectors` array of named connections. Replace the flat profile(s) with:
+             |${converted}""".stripMargin)
 
-  end getProfile
+  // Wrap all fields except `name` into a single connector named after the connection type.
+  private def convertLegacyProfile(profile: JSONObject): JSONObject =
+    val profileName = profile
+      .get("name")
+      .collect { case s: JSONString =>
+        s
+      }
+      .getOrElse(JSONString("default"))
+    val connectorName = profile
+      .get("type")
+      .collect { case JSONString(s) =>
+        s
+      }
+      .getOrElse("generic")
+    val connector = JSONObject(
+      ("name" -> JSONString(connectorName)) +: profile.v.filterNot(_._1 == "name")
+    )
+    JSONObject(Seq("name" -> profileName, "connectors" -> JSONArray(IndexedSeq(connector))))
+
+  // Walk the parsed JSON and replace $VAR / ${VAR} occurrences inside string
+  // values with values from the process env. Operating on the parsed tree (not
+  // the raw text) means JSONC comments like `// uses ${TD_API_KEY}` and
+  // metadata keys like `"$schema"` don't trigger env lookup, and the env
+  // values bypass JSON escaping entirely (Weaver consumes JSONString directly).
+  private def expandEnvVarsInStrings(value: JSONValue, configPath: String): JSONValue =
+    value match
+      case JSONString(s) =>
+        JSONString(interpolate(s, configPath))
+      case JSONObject(pairs) =>
+        JSONObject(
+          pairs.map { case (k, v) =>
+            k -> expandEnvVarsInStrings(v, configPath)
+          }
+        )
+      case JSONArray(items) =>
+        JSONArray(items.map(expandEnvVarsInStrings(_, configPath)))
+      case other =>
+        other
+
+  // Substitute $VAR / ${VAR} occurrences in a single string literal.
+  // Throws WvletLangException(INVALID_ARGUMENT) for any unresolved variable so
+  // typos in config never silently produce a profile pointing at the wrong host.
+  private def interpolate(text: String, configPath: String): String = envVarPattern.replaceAllIn(
+    text,
+    m =>
+      val envVar = Option(m.group(1)).getOrElse(m.group(2))
+      val value  = sys
+        .env
+        .getOrElse(
+          envVar,
+          throw StatusCode
+            .INVALID_ARGUMENT
+            .newException(
+              s"Environment variable '${envVar}' is not set but required in profile configuration at ${configPath}"
+            )
+        )
+      // Escape regex backreferences ($, \) so values like passwords with $ chars don't blow up.
+      java.util.regex.Matcher.quoteReplacement(value)
+  )
 
 end Profile

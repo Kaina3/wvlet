@@ -17,22 +17,26 @@ jobs:
     name: Build Python wheels
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # Fetch all tags for setuptools_scm
       
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
       
       # First, try to download native library artifacts from latest workflow
       - name: Download native library artifacts from latest workflow
-        uses: dawidd6/action-download-artifact@v12
+        uses: dawidd6/action-download-artifact@v28
         continue-on-error: true
         id: download-artifacts
         with:
           workflow: native.yml
+          # Only native.yml's nightly and dispatched runs build every platform and upload
+          # wvc-lib; search back to the newest one on main instead of the latest run
+          branch: main
+          search_artifacts: true
           workflow_conclusion: success
           name: wvc-lib
           path: native-libs/
@@ -165,7 +169,7 @@ jobs:
         run: ls -la sdks/python/dist/
       
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: python-distributions
           path: sdks/python/dist/
@@ -186,20 +190,20 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
-        python-version: ['3.9', '3.11', '3.13']
+        python-version: ['3.11', '3.13', '3.14']
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # Fetch all tags for setuptools_scm
       
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       
       - name: Download built wheels
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: python-distributions
           path: dist/
@@ -256,7 +260,7 @@ jobs:
       id-token: write  # For PyPI trusted publishing
     steps:
       - name: Download built distributions
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: python-distributions
           path: dist/

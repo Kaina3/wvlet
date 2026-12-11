@@ -13,17 +13,9 @@
  */
 package wvlet.lang.cli
 
-import wvlet.airspec.AirSpec
-import java.io.ByteArrayOutputStream
+import wvlet.uni.test.UniTest
 
-class WvletREPLMainTest extends AirSpec:
-
-  private def captureStdout(body: => Unit): String =
-    val out = new ByteArrayOutputStream()
-    Console.withOut(out) {
-      body
-    }
-    out.toString
+class WvletREPLMainTest extends UniTest:
 
   test("detect sbt") {
     WvletMain.isInSbt shouldBe true

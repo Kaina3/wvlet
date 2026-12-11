@@ -1,20 +1,31 @@
 ---
-sidebar_label: Interactive Shell (wv)
+description: "Use the interactive Wvlet shell (wvlet, or its wv alias) to explore data and run flow-style queries against DuckDB, Trino, and other engines."
+sidebar_label: Interactive Shell (REPL)
 sidebar_position: 2
 ---
 
 # Interactive Shell
 
-Wvlet Shell (`wv` command) launches an interactive query editor for the console. In the shell, you can write SQL queries, run them, and see the results interactively.
+Run `wvlet` with no arguments on a terminal (or `wvlet repl`) to launch an interactive query editor for the console. In the shell, you can write SQL queries, run them, and see the results interactively. The shell comes with every [distribution](install.md): npm and the JVM CLI, where `wv` is an alias of `wvlet repl`.
 
 ![wvlet shell](/img/demo.gif)
+
+:::note
+On the JVM CLI, line editing, history, and completion need Java 22 or later. On older JVMs, the shell reads input line by line without editing.
+:::
+
+The npm `wvlet` runs the same shell on the in-process wvlet engine, DuckDB, and Trino. Snowflake and other JDBC connectors, and flows, need the [Homebrew or release-package `wvlet`](install.md#homebrew-recommended).
+
+Ctrl-C during a query cancels only that query on every CLI, and tables saved earlier in the session stay available. On the npm `wvlet`, the query stops at its next batch (wvlet engine), at once (DuckDB), or at its next result page (Trino, which is also asked to abort it); if a query doesn't stop, a second Ctrl-C exits `wvlet`.
+
+Queries run on the in-process [wvlet engine](../engines/wvlet-engine.md) by default. Start the shell with `wvlet repl -t duckdb` to run on DuckDB instead (needed for `sql"..."` / `execute` statements and `.duckdb` files), or with `wvlet repl -p <name>` to use a [profile](cli-reference.md#profile-configuration).
 
 ## Commands
 
 By typing `help` in the shell, you can see the list of available commands:
 
 ```bash
-$ wv 
+$ wvlet
 wv> help
 [commands]
  help       : Show this help message
@@ -27,7 +38,23 @@ wv> help
  col-width  : Set the maximum column width to display (default: 150)
  git        : Run a git command in the shell
  gh         : Run a GitHub command in the shell
+ ! (command): Run a shell command, e.g., ! ls
 ```
+
+### Running Shell Commands
+
+Start a line with `!` to run it in your shell (`sh`, or `cmd` on Windows) without leaving the REPL, e.g., to find a file to query:
+
+```bash
+wv> ! ls data/
+orders.parquet  customers.csv
+wv> from 'data/orders.parquet' count;
+```
+
+- Pipes and globs work, e.g., `! head -3 data/customers.csv | cut -d, -f1`.
+- Ctrl-C stops the command and returns to the `wv>` prompt.
+- Each command runs in a new shell, so `! cd dir` does not change the REPL's folder.
+- Interactive programs, such as editors and pagers, are not supported: the REPL shows the command's output after it finishes.
 
 ## Shortcut Keys
 
@@ -39,23 +66,25 @@ Wvlet shell basically uses [GNU readline](https://readline.kablamo.org/emacs.htm
 |---|----------------------------------------------------------------------------------|
 | ctrl-a | Home: Move to the beginning of the line                                          |
 | ctrl-e | End: Move to the end of the line                                                 |
-| ctrl-j a | Move to the beginning of the query                                               |
-| ctrl-j e | Move to the end of the query                                                     |
+| ctrl-j ctrl-a | Move to the beginning of the query                                          |
+| ctrl-j ctrl-e | Move to the end of the query                                                |
 | ctrl-p | Up                                                                               | 
 | ctrl-n | Down                                                                             |
 | ctrl-f | Right                                                                            |
 | ctrl-b | Left                                                                             |
 | ctrl-r | Search the history. Type ctrl+r again to continue to search the previous history | 
 | ctrl-k | Delete until the end of line from the cursor position                            | 
+| tab | Complete a file path inside a quoted string, e.g., `from 'data/<tab>`            |
 
 ### Running Queries
 
 | Keys | Description |
 |---|---|
 | ctrl-j ctrl-r | Run the whole query | 
-| ctrl-j ctrl-t | Test run the query fragment up to the line with debug mode |
+| ctrl-j ctrl-t | Test run the query fragment up to the line with debug mode, showing the result above the query |
 | ctrl-j ctrl-d | Describe the schema of the current line of the query fragment |
 | ctrl-c | Cancel the current query, or exit the shell |
+| ctrl-d | Exit the shell (on an empty line) |
 
 ## Switching Database Context
 

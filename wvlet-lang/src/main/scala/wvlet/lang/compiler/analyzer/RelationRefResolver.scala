@@ -1,0 +1,478 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.compiler.analyzer
+
+import wvlet.lang.api.Span
+import wvlet.lang.catalog.Catalog.TableName
+import wvlet.lang.compiler.CatalogSite
+import wvlet.lang.compiler.Context
+import wvlet.lang.compiler.ContextLogSupport
+import wvlet.lang.compiler.ModelSymbolInfo
+import wvlet.lang.compiler.Name
+import wvlet.lang.compiler.RelationAliasSymbolInfo
+import wvlet.lang.compiler.Symbol
+import wvlet.lang.compiler.ValSymbolInfo
+import wvlet.lang.compiler.analyzer.duckdb.DuckDB
+import wvlet.lang.compiler.ContextUtil.*
+import wvlet.lang.compiler.typer.TableShapeDeclaredAsType
+import wvlet.lang.model.DataType
+import wvlet.lang.model.DataType.EmptyRelationType
+import wvlet.lang.model.DataType.SchemaType
+import wvlet.lang.model.DataType.UnresolvedRelationType
+import wvlet.lang.model.RelationType
+import wvlet.lang.model.expr.*
+import wvlet.lang.model.plan.*
+
+/**
+  * Resolution of table, model, and data-file references into concrete scan nodes. Compilation of
+  * `.wv`/`.sql` file imports stays in the Typer because it requires re-running the phase on the
+  * referenced unit.
+  */
+object RelationRefResolver extends ContextLogSupport:
+
+  private def lookupType(name: Name, context: Context): Option[Symbol] = context.findSymbolByName(
+    name
+  )
+
+  private def lookup(qName: NameExpr, context: Context): Option[Symbol] =
+    qName match
+      case i: Identifier =>
+        lookupType(i.toTermName, context)
+      case d: DotRef =>
+        // Qualified names resolve through schema-bound table types (resolveTableType),
+        // connector-qualified references, or the default catalog
+        None
+      case _ =>
+        None
+
+  /**
+    * Resolve a TableRef into a ModelScan, Values (table value constant), aliased relation, or
+    * TableScan using the symbols in scope and the catalog
+    */
+  def resolveTableRef(ref: TableRef)(using context: Context): Relation =
+    def resolveAsTable: Relation = resolveTableType(ref, context)
+      .orElse(resolveConnectorQualifiedRef(ref, context))
+      .getOrElse(resolveFromDefaultCatalog(ref, context))
+
+    ref.pin match
+      case Some(pin) =>
+        // A pinned read names a stored table at a version, never a model or a local relation
+        resolveAt(ref, pin, context)
+      case None =>
+        resolveUnpinned(ref, resolveAsTable)
+
+  private def resolveAt(ref: TableRef, pin: TablePin, context: Context): Relation =
+    if nameParts(ref.name).length > 3 then
+      ref
+    else
+      val tableName = TableName.parse(ref.name.fullName)
+      context.catalog.findTableAt(tableName, context.defaultSchema, pin) match
+        case Some(tbl) =>
+          // A catalog may name the version's table on its own (e.g. `t@120`); the reference keeps
+          // its name for column qualifiers
+          val scan = TableScan(
+            tableName.copy(name = tbl.name),
+            tbl.schemaType,
+            tbl.schemaType.fields,
+            ref.span,
+            pin = Some(pin)
+          )
+          if tbl.name == tableName.name then
+            scan
+          else
+            AliasedRelation(scan, NameExpr.fromString(tableName.name, ref.span), None, ref.span)
+        case None =>
+          ref
+
+  private def resolveUnpinned(ref: TableRef, resolveAsTable: => Relation)(using
+      context: Context
+  ): Relation =
+    lookup(ref.name, context) match
+      case Some(sym) if sym.isCompleting =>
+        // A reference to a definition whose lazy completion is in progress, i.e. a recursive
+        // model reference. Leave it unresolved here so that model expansion can report the
+        // recursion with the full reference path
+        ref
+      case Some(sym) =>
+        // Reading symbolInfo forces the lazy completion of the definition (typing it in its
+        // defining context), so cross-unit references resolve independently of unit order
+        sym.symbolInfo match
+          case mi: ModelSymbolInfo =>
+            mi.dataType match
+              case r: RelationType =>
+                ModelScan(
+                  TableName(ref.name.fullName),
+                  Nil,
+                  resolveNominalRelationType(r, context),
+                  ref.span,
+                  connector = modelConnector(sym)
+                )
+              case _ =>
+                ref
+          case v: ValSymbolInfo =>
+            // Check if this is a table value constant by looking at the dataType
+            v.dataType match
+              case schemaType: DataType.SchemaType =>
+                // Handle table value constants: val t1(id, val) = [[...]]
+                // The expression is an ArrayConstructor containing rows (each row is also an
+                // ArrayConstructor)
+                v.expr match
+                  case arr: ArrayConstructor =>
+                    // arr.values contains the rows - use them directly. The declared schema
+                    // (val t1(id, name) = ...) carries no column types, so refine them from
+                    // the first row's values
+                    Values(arr.values, refineSchemaFromRows(schemaType, arr.values), arr.span)
+                  case other =>
+                    ref
+              case _ =>
+                // Regular val definition, not a table value constant
+                ref
+          case relAlias: RelationAliasSymbolInfo =>
+            // Replace alias to the referenced query
+            sym.tree match
+              case r: Relation =>
+                r
+              case _ =>
+                ref
+          case _ =>
+            // The name resolved to a term symbol that is not a relation definition, e.g. the
+            // target of a `save to <table>` statement. Such a symbol carries no schema, so
+            // resolve through the table declaration or the catalog instead; otherwise row and
+            // trait methods of a declared table would not resolve on a direct scan (#2010)
+            resolveAsTable
+      case None =>
+        resolveAsTable
+    end match
+  end resolveUnpinned
+
+  /**
+    * Expand a nominal relation type (e.g. a model's declared type annotation `model m: users`)
+    * through the referenced type declaration, so a scan of the model carries the declared columns
+    * and resolves them (and the declaration's row/trait methods) like a direct table scan (#2010)
+    */
+  private def resolveNominalRelationType(r: RelationType, context: Context): RelationType =
+    r match
+      case u: UnresolvedRelationType if u.typeName != Name.NoTypeName =>
+        lookupType(u.typeName, context)
+          .map(_.symbolInfo.dataType)
+          .collectFirst { case tpe: SchemaType =>
+            tpe
+          }
+          .getOrElse(r)
+      case _ =>
+        r
+
+  /**
+    * Resolve a table reference through a type definition, so table schemas described as source
+    * (e.g. an imported static catalog, #1881) type-check without a live catalog connection. A plain
+    * `type orders = {...}` matches only a bare `from orders` reference; a schema-bound
+    * `type orders in <catalog>.<schema> = {...}` also matches schema/catalog-qualified references
+    * and compiles to a scan of the bound location
+    */
+  private def resolveTableType(ref: TableRef, context: Context): Option[Relation] =
+    nameParts(ref.name) match
+      case Nil =>
+        None
+      case parts if parts.init.headOption.flatMap(context.connectorCatalog).isDefined =>
+        // Connector names shadow catalog/schema names, and connector-qualified scans carry
+        // routing metadata (connectorName) that bound types must not drop; leave the
+        // reference to resolveConnectorQualifiedRef
+        None
+      case parts =>
+        val qualifier = parts.init
+        val leaf      = parts.last
+        lookupType(Name.typeName(leaf), context).flatMap { sym =>
+          sym.symbolInfo.dataType match
+            case tpe: SchemaType =>
+              tableBindingOf(sym) match
+                case Some(binding) if bindingMatches(qualifier, binding, context) =>
+                  context.logTrace(s"Found a table type for ${leaf} bound to ${binding}")
+                  warnTypeSpelledTableShape(sym, leaf, ref, context)
+                  val tableName = TableName(Some(binding.catalog), Some(binding.schema), leaf)
+                  Some(TableScan(tableName, tpe, tpe.fields, ref.span))
+                case None if qualifier.isEmpty =>
+                  context.logTrace(s"Found a table type for ${leaf}: ${tpe}")
+                  warnTypeSpelledTableShape(sym, leaf, ref, context)
+                  Some(TableScan(TableName(None, None, leaf), tpe, tpe.fields, ref.span))
+                case _ =>
+                  // The reference qualifier does not point to the type's bound location;
+                  // leave it to connector/catalog resolution
+                  None
+            case _ =>
+              None
+        }
+
+  /**
+    * Deprecation warning when a table reference resolves through a relation-shaped `type`
+    * definition (#1998): `table <name> [in <catalog>.<schema>] = {...}` is the canonical spelling
+    * for stored-relation declarations. Method-only `type` definitions (interfaces) never trigger
+    * this — only bodies that carry columns do
+    */
+  private def warnTypeSpelledTableShape(
+      sym: Symbol,
+      leaf: String,
+      ref: TableRef,
+      context: Context
+  ): Unit =
+    sym.tree match
+      case t: TypeDef if !t.isTableDef && t.elems.exists(_.isInstanceOf[FieldDef]) =>
+        context.addTyperError(
+          TableShapeDeclaredAsType(leaf, t.tableBinding.map((c, s) => s"${c}.${s}"), ref.span)
+        )
+      case _ =>
+
+  /**
+    * The table location that a type is bound to via `type <name> in <catalog>.<schema>`.
+    * Single-part contexts (e.g. `type string in duckdb`, or dialects extending them like
+    * `td_trino`) keep their dialect-scope meaning and never bind tables
+    */
+  private case class TableBinding(catalog: String, schema: String):
+    override def toString: String = s"${catalog}.${schema}"
+
+  private def tableBindingOf(sym: Symbol): Option[TableBinding] =
+    sym.tree match
+      case t: TypeDef =>
+        t.tableBinding.map((catalog, schema) => TableBinding(catalog, schema))
+      case _ =>
+        None
+
+  private def bindingMatches(
+      qualifier: List[String],
+      binding: TableBinding,
+      context: Context
+  ): Boolean =
+    TableBindings.qualifierMatches(qualifier, (binding.catalog, binding.schema))(using context)
+
+  /**
+    * Resolve `from <connector>.<table>`, `from <connector>.<schema>.<table>`, or `from
+    * <connector>.<catalog>.<schema>.<table>` where the leading identifier names a connector
+    * activated by the current profile, or a database imported on the in-process engine. Connector
+    * names are checked only after symbol lookup (models, CTEs, aliases) has failed, and shadow
+    * schema names of the default catalog. The 4-part form addresses engines spanning multiple
+    * catalogs (e.g. Trino) and resolves through the connector entry's catalog provider.
+    */
+  private def resolveConnectorQualifiedRef(ref: TableRef, context: Context): Option[Relation] =
+    // Decompose the DotRef structurally (not by splitting fullName) so quoted identifiers
+    // containing dots keep their boundaries
+    nameParts(ref.name) match
+      case connectorName :: rest if rest.nonEmpty =>
+        context
+          .connectorCatalog(connectorName)
+          .flatMap { entry =>
+            val target =
+              rest match
+                case table :: Nil =>
+                  Some((entry.catalog, entry.defaultSchema, table))
+                case schema :: table :: Nil =>
+                  Some((entry.catalog, schema, table))
+                case catalog :: schema :: table :: Nil =>
+                  // connector.catalog.schema.table (4-part, #1867)
+                  entry.catalogFor(catalog).map(cat => (cat, schema, table))
+                case _ =>
+                  None
+            target.flatMap { (catalog, schema, table) =>
+              catalog
+                .findTable(schema, table)
+                .map { tbl =>
+                  val tableName = TableName(Some(catalog.catalogName), Some(schema), table)
+                  TableScan(
+                    tableName,
+                    tbl.schemaType,
+                    tbl.schemaType.fields,
+                    ref.span,
+                    connectorName = Option.when(entry.site == CatalogSite.Connector)(connectorName)
+                  )
+                }
+            }
+          }
+      case _ =>
+        None
+
+  // The individual identifier parts of a qualified name, or Nil when the expression contains
+  // anything other than a plain identifier chain
+  private def nameParts(e: Expression): List[String] =
+    e match
+      case i: Identifier =>
+        List(i.leafName)
+      case DotRef(qualifier, name: Identifier, _, _) =>
+        nameParts(qualifier) match
+          case Nil =>
+            Nil
+          case parts =>
+            parts :+ name.leafName
+      case _ =>
+        Nil
+
+  private def resolveFromDefaultCatalog(ref: TableRef, context: Context): Relation =
+    if nameParts(ref.name).length > 3 then
+      // A 4-part name resolves only through a connector (connector.catalog.schema.table); when
+      // that fails, leave the reference unresolved instead of failing TableName.parse, so the
+      // error reported downstream points at the reference itself
+      ref
+    else
+      val tableName = TableName.parse(ref.name.fullName)
+      context.catalog.findTable(tableName, context.defaultSchema) match
+        case Some(tbl) =>
+          TableScan(tableName, tbl.schemaType, tbl.schemaType.fields, ref.span)
+        case None =>
+          context
+            .workEnv
+            .errorLogger
+            .debug(s"Unresolved table ref: ${ref.name.fullName}: ${context.scope.getAllEntries}")
+          ref
+  end resolveFromDefaultCatalog
+
+  /**
+    * Fill in unresolved column types of a table-value-constant schema from the literal values of
+    * the first row. Also used by SymbolLabeler so that references through the val's symbol (e.g.
+    * alias-qualified columns in joins) see the refined column types
+    */
+  def refineSchemaFromRows(schema: SchemaType, rows: List[Expression]): SchemaType =
+    if schema.isResolved then
+      schema
+    else
+      rows.headOption match
+        case Some(row: ArrayConstructor) if row.values.length == schema.columnTypes.length =>
+          val refined = schema
+            .columnTypes
+            .zip(row.values)
+            .map { (col, v) =>
+              if col.dataType.isResolved then
+                col
+              else
+                DataType.NamedType(col.name, v.dataType)
+            }
+          schema.copy(columnTypes = refined)
+        case _ =>
+          schema
+
+  /**
+    * Resolve a table function call (e.g. a parameterized model reference) into a ModelScan
+    */
+  def resolveTableFunctionCall(ref: TableFunctionCall)(using context: Context): Relation =
+    lookup(ref.name, context) match
+      case Some(sym) if sym.isCompleting =>
+        // A recursive parameterized-model reference; leave unresolved (see resolveTableRef)
+        ref
+      case Some(sym) =>
+        val si = sym.symbolInfo
+        si.tpe match
+          case r: RelationType =>
+            context.logTrace(s"Resolved model ref: ${ref.name.fullName} as ${r}")
+            ModelScan(
+              TableName(sym.name.name),
+              ref.args,
+              resolveNominalRelationType(r, context),
+              ref.span,
+              connector = modelConnector(sym)
+            )
+          case _ =>
+            ref
+      case None =>
+        context.logTrace(s"Unresolved model ref: ${ref.name.fullName}")
+        ref
+
+  /** The connector of `model <name> in <connector>` */
+  private def modelConnector(sym: Symbol): Option[String] =
+    sym.tree match
+      case md: ModelDef =>
+        md.connector.map(_.fullName)
+      case _ =>
+        None
+
+  /**
+    * Attach the model schema to an unresolved ModelScan
+    */
+  def resolveModelScan(m: ModelScan)(using context: Context): Relation =
+    context.findTermSymbolByName(m.name.fullName) match
+      case Some(sym) if !sym.isCompleting && sym.isModelDef =>
+        // isModelDef forces the lazy completion, so sym.tree is the typed model definition
+        sym.tree match
+          case md: ModelDef =>
+            val newModelScan = m.copy(
+              schema = resolveNominalRelationType(md.relationType, context),
+              connector = md.connector.map(_.fullName)
+            )
+            newModelScan.symbol = md.child.symbol
+            newModelScan
+          case _ =>
+            m
+      case _ =>
+        m
+
+  /**
+    * Resolve a data-file reference (json/jsonl/parquet/csv/tsv, optionally gz/zst compressed, or a
+    * local path whose schema the default catalog's engine knows) into a FileScan by analyzing the
+    * file schema. References to `.wv`/`.sql` files are not handled here.
+    */
+  def resolveDataFileRef(f: FileRef)(using context: Context): Option[Relation] =
+    def asWritten = scanOfCatalogFile(f.filePath, f.span)
+    DataFilePath.parse(f.filePath) match
+      case Some(dataFile) if isTableMetadata(f.filePath) =>
+        asWritten.orElse(analyzeDataFile(f, dataFile))
+      case Some(dataFile) if DataFilePath.isRemote(f.filePath) =>
+        asWritten.orElse(analyzeDataFile(f, dataFile))
+      case Some(dataFile) =>
+        analyzeDataFile(f, dataFile) match
+          case Some(a) if a.schema == EmptyRelationType =>
+            // A folder or a glob, which DuckDB's schemaOf doesn't describe. The engine will read
+            // the analyzed path, which is resolved against the working folder
+            scanOfCatalogFile(a.filePath, f.span).orElse(Some(a))
+          case Some(a) =>
+            Some(a)
+          case None =>
+            // No DuckDB on this platform
+            asWritten
+      case None =>
+        // A folder, a glob, or an Iceberg table
+        asWritten
+
+  // An Iceberg table's metadata, which is not a JSON data file
+  private def isTableMetadata(path: String): Boolean = path.toLowerCase.endsWith(".metadata.json")
+
+  /**
+    * The path is kept as asked, so that the engine that told its schema also looks it up again. The
+    * schema is not kept in the FileSchemaCache: it depends on the catalog, and the engine keeps
+    * footers on its own. Compiling opens no remote path: a catalog tells the schema only of a
+    * remote file that its host already downloaded
+    */
+  private def scanOfCatalogFile(path: String, span: Span)(using
+      context: Context
+  ): Option[FileScan] = context
+    .catalog
+    .findFileSchema(path)
+    .map(s => FileScan(SingleQuoteString(path, span), s, s.fields, span))
+
+  private def analyzeDataFile(f: FileRef, dataFile: DataFilePath)(using
+      context: Context
+  ): Option[FileScan] =
+    val file =
+      if DuckDBAnalyzer.usesJsonAnalyzer(f.filePath, dataFile) then
+        // JSONAnalyzer reads the file itself, so fail early with FILE_NOT_FOUND when missing
+        Some(context.getDataFile(f.filePath))
+      else if DuckDB.isAvailable then
+        Some(context.dataFilePath(f.filePath))
+      else
+        // No DuckDB on this platform (e.g. Scala.js without libduckdb)
+        None
+    file.map { path =>
+      val relationType =
+        context
+          .global
+          .fileSchemaCache
+          .getOrElseUpdate(path)(DuckDBAnalyzer.guessSchema(path, Some(dataFile)))
+      FileScan(SingleQuoteString(path, f.span), relationType, relationType.fields, f.span)
+    }
+
+end RelationRefResolver

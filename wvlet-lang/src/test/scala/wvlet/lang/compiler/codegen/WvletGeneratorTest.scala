@@ -1,0 +1,428 @@
+package wvlet.lang.compiler.codegen
+
+import wvlet.uni.test.UniTest
+import wvlet.lang.compiler.parser.ParserPhase
+import wvlet.lang.compiler.CompilationUnit
+
+class WvletGeneratorTest extends UniTest:
+
+  private def print(wv: String): String =
+    val unit = CompilationUnit.fromWvletString(wv)
+    val plan = ParserPhase.parseOnly(unit)
+    WvletGenerator().print(plan)
+
+  test("should round-trip the forms of test") {
+    for t <- Seq(
+        "test _.rows should be exactly [[1], [2]]",
+        "test _.rows should not be exactly [[1]]",
+        "test _.rows should be {[1, 'a'], [2, 'b']}",
+        "test _.rows should not be {[1]}",
+        "test _.rows should be exactly {[1], [2]}",
+        "test _.types should be ['int']"
+      )
+    do
+      val printed = print(s"from t\n${t}")
+      // `rows` is printed in backquotes
+      printed shouldContain t.substring(t.indexOf("should"))
+      print(printed).replace("`", "") shouldBe printed.replace("`", "")
+  }
+
+  test("should keep columns named exactly") {
+    print("from t select exactly, x as exactly2 where exactly = 1") shouldContain "exactly"
+  }
+
+  private def fromSql(sql: String): String = WvletGenerator().print(
+    ParserPhase.parseOnly(CompilationUnit.fromSqlString(sql))
+  )
+
+  test("should keep the files that SQL reads") {
+    fromSql("select a from 'x.parquet'") shouldContain "from 'x.parquet'"
+    fromSql("select a from 'it''s.json' as t where a > 1") shouldContain "it"
+    fromSql("select * from 'a.csv' a join 'b.csv' b on a.id = b.id") shouldContain "join 'b.csv'"
+    fromSql("select * from t where id in (select id from 'x.json')") shouldContain "'x.json'"
+  }
+
+  test("should keep SQL's unnest") {
+    for (sql, expected) <- Seq(
+        "select x from t cross join unnest(t.xs) as u(x)" -> "unnest(t.xs) as u(x)",
+        "select * from t cross join unnest(t.xs)"         -> "cross join unnest(t.xs)",
+        "select * from unnest(array[1, 2]) as t(x)"       -> "unnest([1, 2]) as t(x)",
+        "select * from unnest(array[1, 2])"               -> "unnest([1, 2])",
+        "select * from a where x in (select y from unnest(array[1, 2]) as t(y))" ->
+          "unnest([1, 2]) as t(y)"
+      )
+    do
+      val wv = fromSql(sql)
+      wv shouldContain expected
+      wv shouldNotContain "Unsupported"
+      // A function name is printed in backquotes
+      print(wv).replace("`", "") shouldContain expected
+  }
+
+  test("should keep the operands of signs and postfix forms of SQL") {
+    for (sql, expected) <- Seq(
+        "- - a"                              -> "-(-a)",
+        "- + a"                              -> "-(+a)",
+        "- - - a"                            -> "-(-(-a))",
+        "- (a + b)"                          -> "-(a + b)",
+        "1 - - a"                            -> "1 - -a",
+        "cast(a + b as integer)"             -> "(a + b)::int",
+        "cast(+ a + a as integer)"           -> "(+a + a)::int",
+        "cast(- a as integer)"               -> "(-a)::int",
+        "cast(a = b as integer)"             -> "(a = b)::int",
+        "cast(a and b as integer)"           -> "(a and b)::int",
+        "cast(not a as integer)"             -> "(not a)::int",
+        "cast(a is null as integer)"         -> "(a is null)::int",
+        "cast(a in (1, 2) as integer)"       -> "(a in (1, 2))::int",
+        "cast(a between 1 and 2 as integer)" -> "(a between 1 and 2)::int",
+        "cast(a like 'x' as integer)"        -> "(a like 'x')::int",
+        "- cast(a as integer)"               -> "-a::int",
+        "cast((a + b) as integer)"           -> "(a + b)::int",
+        "cast(f(a) as integer)"              -> "f(a)::int",
+        "extract(year from a + b)"           -> "(a + b).extract('year')",
+        "extract(year from a)"               -> "a.extract('year')"
+      )
+    do
+      val printed = fromSql(s"select ${sql} as x from t").linesIterator.mkString(" ")
+      (sql, printed) shouldMatch {
+        case (_, p: String) if p.contains(s"select ${expected} as x") =>
+      }
+      printed.contains("--") shouldBe false
+      // The printed query is read as it was meant
+      print(printed).linesIterator.mkString(" ").replace("`", "") shouldBe printed
+  }
+
+  test("should keep the structure of SQL where Wvlet reads it otherwise") {
+    def converted(sql: String) =
+      val printed = fromSql(sql)
+      // Printed again, the query is the same
+      print(printed).replace("`", "") shouldBe printed.replace("`", "")
+      printed.linesIterator.map(_.trim).mkString(" ").replaceAll(" +", " ").replace("`", "")
+    for (sql, expected) <- Seq(
+        "select a = b from t"                                              -> "select (a = b)",
+        "select a = b as c from t"                                         -> "select (a = b) as c",
+        "select a = null from t"                                           -> "select (a = (null))",
+        "select count(*) from t group by a = b"                            -> "group by (a = b)",
+        "select case when p then case when q then 1 end else 2 end from t" ->
+          "case when p then (case when q then 1) else 2",
+        "select case case a when 1 then 2 end when 2 then 3 end from t" ->
+          "case (case a when 1 then 2) when 2 then 3",
+        "select case when p then 1 else case when q then 2 end end from t" ->
+          "else (case when q then 2)",
+        "select cast(s as varchar)[2] from t"              -> "(s::string)[2]",
+        "select extract(year from cast(s as date)) from t" -> "(s::date).extract('year')",
+        "select cast(cast(s as varchar) as date) from t"   -> "s::string::date",
+        "select a from t where s not rlike 'x' is null"    ->
+          "where (not regexp_matches(s, 'x')) is null",
+        "select a from t where s not rlike 'x'" -> "where not regexp_matches(s, 'x')",
+        "select a from t where a = b"           -> "where a = b"
+      )
+    do
+      val c = converted(sql)
+      if !c.contains(expected) then
+        fail(s"${sql}: ${c}")
+  }
+
+  test("should convert SQL that Wvlet has no form of to templates") {
+    for (sql, expected) <- Seq(
+        "select a from t where a is distinct from b" -> "where sql\"${a} is distinct from ${b}\"",
+        "select a from t where a is not distinct from b + 1" ->
+          "where sql\"${a} is not distinct from ${b + 1}\"",
+        "select try_cast(a as decimal(10,2)) from t" ->
+          "select sql\"try_cast(${a} as decimal(10,2))\"",
+        "select try_cast(a as varchar) from t" -> "select sql\"try_cast(${a} as varchar)\"",
+        "select try_cast(a as bigint) from t"  -> "select sql\"try_cast(${a} as bigint)\"",
+        "select a from t join u using (a, b)"  -> "on a, b",
+        "select a from t join u using (a)"     -> "on a"
+      )
+    do
+      val printed = fromSql(sql)
+      printed shouldContain expected
+      print(printed) shouldBe printed
+  }
+
+  test("should read braces inside the holes of templates") {
+    for q <- Seq(
+        "from t\nselect sql\"f(${{ from u }})\" as x, y",
+        "from t\nselect sql\"f(${if a then b else c})\" as x, y",
+        "from t\nselect sql\"f(${sql\"g(${a})\"}, ${b})\" as x, y",
+        "from t\nselect sql\"f(${{a: {b: 1}}})\" as x, y",
+        "from t\nselect sql\"\"\"f(${{a: 1}})\n g\"\"\" as x, y"
+      )
+    do
+      val printed = print(q)
+      printed shouldContain "as x"
+      printed.trim.endsWith("y") shouldBe true
+      print(printed) shouldBe printed
+  }
+
+  test("should not convert a TRY_CAST to a type that has no common name") {
+    intercept[wvlet.lang.api.WvletLangException] {
+      fromSql("select try_cast(a as row(x integer)) from t")
+    }.statusCode shouldBe wvlet.lang.api.StatusCode.NOT_IMPLEMENTED
+  }
+
+  test("should preserve names of named function arguments") {
+    val printed = print("""from t
+        |select approx_percentile(price, percentile = 0.95)""".stripMargin)
+    printed shouldContain "percentile = 0.95"
+
+    // The printed query should parse back to the same named argument
+    val reprinted = print(printed)
+    reprinted shouldContain "percentile = 0.95"
+  }
+
+  test("should print positional and named arguments together") {
+    val printed = print("""from t
+        |select f(a, b, mode = 'fast')""".stripMargin)
+    printed shouldContain "f(a, b, mode = 'fast')"
+  }
+
+  test("should keep distinct arguments without names") {
+    val printed = print("""from t
+        |select count(distinct user_id)""".stripMargin)
+    printed shouldContain "count(distinct user_id)"
+  }
+
+  test("should print run flow arguments") {
+    val printed = print("run flow F('a', min_id = 10)")
+    printed shouldContain "run flow F('a', min_id = 10)"
+
+    // The printed statement should parse back to the same flow call
+    print(printed) shouldContain "run flow F('a', min_id = 10)"
+  }
+
+  test("should print a run flow statement without arguments as a bare name") {
+    val printed = print("run flow F")
+    printed shouldContain "run flow F"
+    printed.contains("F()") shouldBe false
+  }
+
+  test("should print call statement arguments in name: value form") {
+    val printed = print("call slack.post_message(channel: '#reports', text: 'hello')")
+    printed shouldContain "call slack.post_message(channel: '#reports', text: 'hello')"
+
+    // The printed statement should parse back to the same tool call
+    print(printed) shouldContain "call slack.post_message(channel: '#reports', text: 'hello')"
+  }
+
+  test("should round-trip schema statements with trailing modifiers") {
+    val printed = print("""create schema staging if not exists
+        |drop schema staging if exists""".stripMargin)
+    printed shouldContain "create schema staging if not exists"
+    printed shouldContain "drop schema staging if exists"
+    print(printed) shouldContain "create schema staging if not exists"
+  }
+
+  test("should round-trip a table shape declaration as `table`, not `type`") {
+    val printed = print("""table users = {
+        |  id: int
+        |  name: string
+        |}""".stripMargin)
+    printed shouldContain "table users"
+    printed shouldContain "id: int"
+    printed.contains("type users") shouldBe false
+    print(printed) shouldContain "table users"
+  }
+
+  test("should round-trip table field defaults (#1997)") {
+    val printed = print("""table users = {
+        |  id: int
+        |  active: boolean = true
+        |  created_at: timestamp = now()
+        |}""".stripMargin)
+    printed shouldContain "active: boolean = true"
+    printed shouldContain "= now()"
+    print(printed) shouldContain "active: boolean = true"
+  }
+
+  test("should round-trip table field constraints (#1997)") {
+    val printed = print("""table users = {
+        |  id: int primary key
+        |  email: string unique not null
+        |  active: boolean not null = true
+        |}""".stripMargin)
+    printed shouldContain "id: int primary key"
+    printed shouldContain "email: string unique not null"
+    printed shouldContain "active: boolean not null = true"
+    print(printed) shouldContain "id: int primary key"
+  }
+
+  test("should round-trip a model with a type annotation") {
+    val printed = print("""model rm_all: rm_users = {
+        |  from rm_users
+        |}""".stripMargin)
+    printed shouldContain "model rm_all: rm_users"
+    print(printed) shouldContain "model rm_all: rm_users"
+  }
+
+  test("should round-trip schema locations, schema options, and cascade drops") {
+    val printed = print(
+      """create schema sales in 's3://bucket/sales/' if not exists with owner: 'etl'
+        |drop schema staging if exists with cascade: true""".stripMargin
+    )
+    printed shouldContain
+      "create schema sales in 's3://bucket/sales/' if not exists with owner: 'etl'"
+    printed shouldContain "drop schema staging if exists with cascade: true"
+    print(printed) shouldContain "drop schema staging if exists with cascade: true"
+  }
+
+  test("should round-trip a like-based table declaration") {
+    val printed = print("""table users = {
+        |  id: int
+        |}
+        |table users_backup like users""".stripMargin)
+    printed shouldContain "table users_backup like users"
+    print(printed) shouldContain "table users_backup like users"
+  }
+
+  test("should round-trip a trait declaration as `trait`, not `type`") {
+    val printed = print("""trait ip_address in duckdb extends string = {
+        |  def country_name: string = sql"'N/A'"
+        |}""".stripMargin)
+    printed shouldContain "trait ip_address in duckdb extends string"
+    printed.contains("type ip_address") shouldBe false
+    print(printed) shouldContain "trait ip_address in duckdb extends string"
+  }
+
+  test("should round-trip comma-separated mixin parent lists (#2012)") {
+    val printed = print("""type timestamped = {
+        |  created_at: string
+        |}
+        |trait auditable = {
+        |  def tag: string = sql"'a'"
+        |}
+        |table events extends timestamped, auditable = {
+        |  id: int
+        |}
+        |trait combined extends auditable, string = {
+        |  def tag2: string = sql"'b'"
+        |}""".stripMargin)
+    printed shouldContain "table events extends timestamped, auditable"
+    printed shouldContain "trait combined extends auditable, string"
+    print(printed) shouldContain "table events extends timestamped, auditable"
+    print(printed) shouldContain "trait combined extends auditable, string"
+  }
+
+  test("should round-trip a table declaration with an `in` binding") {
+    val printed = print("""table events in mydb.analytics = {
+        |  id: int
+        |  label: string
+        |}""".stripMargin)
+    printed shouldContain "table events in mydb.analytics"
+    print(printed) shouldContain "table events in mydb.analytics"
+  }
+
+  test("should round-trip table actions") {
+    val printed = print("""create table users
+        |truncate users
+        |drop table users if exists""".stripMargin)
+    printed shouldContain "create table users"
+    printed shouldContain "truncate users"
+    printed shouldContain "drop table users if exists"
+    print(printed) shouldContain "drop table users if exists"
+  }
+
+  test("should round-trip save to with the if not exists modifier") {
+    val printed = print("""from t
+        |save to snapshot if not exists""".stripMargin)
+    printed shouldContain "save to snapshot if not exists"
+    print(printed) shouldContain "save to snapshot if not exists"
+  }
+
+  test("should round-trip a reshape block") {
+    val printed = print("""reshape users {
+        |  add email: string
+        |  rename name as full_name
+        |  exclude age
+        |  cast age as long
+        |}""".stripMargin)
+    printed shouldContain "reshape users"
+    printed shouldContain "add email: string"
+    printed shouldContain "rename name as full_name"
+    printed shouldContain "exclude age"
+    printed shouldContain "cast age as long"
+    print(printed) shouldContain "cast age as long"
+  }
+
+  test("should round-trip rename statements") {
+    val printed = print("""rename table users to customers
+        |rename schema staging to archive""".stripMargin)
+    printed shouldContain "rename table users to customers"
+    printed shouldContain "rename schema staging to archive"
+    print(printed) shouldContain "rename table users to customers"
+  }
+
+  test("should round-trip save as view in flow and block forms") {
+    val printed = print("""from t
+        |save as view active_users""".stripMargin)
+    printed shouldContain "save as view active_users"
+    print(printed) shouldContain "save as view active_users"
+
+    val block = print("""save as view v2 {
+        |  from t
+        |}""".stripMargin)
+    block shouldContain "save as view v2"
+  }
+
+  test("should round-trip drop view") {
+    val printed = print("drop view v1 if exists")
+    printed shouldContain "drop view v1 if exists"
+    print(printed) shouldContain "drop view v1 if exists"
+  }
+
+  test("should round-trip a flow update") {
+    val printed = print("""from users
+        |where id = 2
+        |update status = 'dormant', name = 'x'""".stripMargin)
+    printed shouldContain "update status = 'dormant', name = 'x'"
+    print(printed) shouldContain "update status = 'dormant', name = 'x'"
+  }
+
+  test("should round-trip keyed append") {
+    val printed = print("""from staged
+        |append to users on id, name""".stripMargin)
+    printed shouldContain "append to users on id, name"
+    print(printed) shouldContain "append to users on id, name"
+  }
+
+  test("should round-trip SQL-equivalent create table forms") {
+    val printed = print("""create table users if not exists
+        |create or replace table users""".stripMargin)
+    printed shouldContain "create table users if not exists"
+    printed shouldContain "create or replace table users"
+    print(printed) shouldContain "create or replace table users"
+  }
+
+  test("should round-trip a database attachment") {
+    // `use '<path>' as x` is the older spelling of the import
+    val printed = print("use 'archive.duckdb' as archive")
+    printed shouldContain "import database 'archive.duckdb' as archive"
+    print(printed) shouldContain "import database 'archive.duckdb' as archive"
+  }
+
+  test("should round-trip a database attachment with options") {
+    val printed = print("import 'postgres://host/db' as pg with read_only: true")
+    printed shouldContain "import database 'postgres://host/db' as pg with read_only: true"
+    print(printed) shouldContain "import database 'postgres://host/db' as pg with read_only: true"
+  }
+
+  test("should keep plain use statements as schema/connector switches") {
+    val printed = print("use memory.main")
+    printed shouldContain "use memory.main"
+    printed.contains("attach") shouldBe false
+  }
+
+  test("should parse block-form save and append statements") {
+    val printed = print("""save to snapshot {
+        |  from t
+        |}""".stripMargin)
+    printed shouldContain "save to snapshot"
+
+    val appended = print("""append to users(id, name) {
+        |  from t
+        |}""".stripMargin)
+    appended shouldContain "append to users(id, name)"
+  }
+
+end WvletGeneratorTest

@@ -13,7 +13,7 @@
  */
 package wvlet.lang.model.plan
 
-import wvlet.airframe.ulid.ULID
+import wvlet.uni.util.ULID
 import wvlet.lang.api.Span.NoSpan
 import wvlet.lang.api.Span
 import wvlet.lang.api.StatusCode
@@ -24,7 +24,7 @@ import wvlet.lang.compiler.TermName
 import wvlet.lang.model.*
 import wvlet.lang.model.DataType.*
 import wvlet.lang.model.expr.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import scala.collection.immutable.ListMap
 
@@ -191,21 +191,62 @@ trait TableInput extends Relation with LeafPlan:
   // def columnNames: Option[Seq[NamedType]]
 
 /**
+  * A version of a table or database that a read pins: `at version 120` (a catalog version), `at
+  * snapshot month_close` (a named version), or `at branch exp` (the latest version of a branch)
+  */
+enum TablePin:
+  case AtVersion(version: Long)
+  case AtSnapshot(name: String)
+  case AtBranch(name: String)
+
+  /** The Wvlet spelling, e.g. `at version 120` */
+  def wvlet: String =
+    this match
+      case AtVersion(v) =>
+        s"at version ${v}"
+      case AtSnapshot(n) =>
+        s"at snapshot ${n}"
+      case AtBranch(n) =>
+        s"at branch ${n}"
+
+/**
   * Reference to a table structured data (tables or other query results)
   * @param name
   * @param nodeLocation
+  * @param pin
+  *   the version to read (`from t at version 120`); None reads the latest
   */
-case class TableRef(name: QualifiedName, span: Span) extends TableInput:
+case class TableRef(name: QualifiedName, span: Span, pin: Option[TablePin] = None)
+    extends TableInput:
   override def sqlExpr: Expression = name
   // TODO Fix to generate a correct Wvlet expression for double-quoted or dot-separated table names
-  override def toString: String           = s"TableRef(${name})"
-  override val relationType: RelationType = UnresolvedRelationType(name.fullName)
+  override def toString: String =
+    pin match
+      case Some(p) =>
+        s"TableRef(${name} ${p.wvlet})"
+      case None =>
+        s"TableRef(${name})"
+
+  override def relationType: RelationType =
+    // A reference to a locally-scoped relation (e.g. a CTE alias or a flow stage) keeps its
+    // TableRef node and carries the referenced relation type in the tpe field
+    tpe match
+      case r: RelationType if r.isResolved =>
+        r
+      case _ =>
+        UnresolvedRelationType(name.fullName)
 
 case class TableFunctionCall(name: NameExpr, args: List[FunctionArg], span: Span)
     extends TableInput:
   override def sqlExpr: Expression        = FunctionApply(name, args, None, None, None, span)
   override def toString: String           = s"TableFunctionCall(${name}, ${args})"
-  override val relationType: RelationType = UnresolvedRelationType(name.fullName)
+  override def relationType: RelationType =
+    // A table function with a derivable schema (e.g. unnest) carries it in the tpe field
+    tpe match
+      case r: RelationType if r.isResolved =>
+        r
+      case _ =>
+        UnresolvedRelationType(name.fullName)
 
 case class FileRef(path: StringLiteral, span: Span) extends TableInput:
   def filePath: String                    = path.unquotedValue
@@ -230,7 +271,11 @@ case class FileScan(
     else
       ProjectedType(schema.typeName, columns, schema)
 
-case class RawSQL(sql: Expression, span: Span) extends TableInput:
+/**
+  * Raw SQL sent to a connector unparsed: the active connector, or `connector` when pinned with
+  * `sql"..." in <connector>`
+  */
+case class RawSQL(sql: Expression, span: Span, connector: Option[String] = None) extends TableInput:
   override def sqlExpr: Expression        = sql
   override val relationType: RelationType = UnresolvedRelationType(RelationType.newRelationTypeName)
 
@@ -257,6 +302,15 @@ case class Sort(child: Relation, orderBy: List[SortItem], span: Span) extends Fi
 
 case class Limit(child: Relation, limit: LongLiteral, span: Span) extends FilteringRelation:
   override def toString: String = s"Limit[${limit.value}](${child})"
+
+/**
+  * A `limit` whose row count is an expression other than an integer literal, such as a val, a model
+  * argument, or a `def` parameter. GenSQL.expand folds it into [[Limit]] once those names are
+  * bound, so code generators and the engine only see literal limits.
+  */
+case class UnresolvedLimit(child: Relation, limit: Expression, span: Span)
+    extends FilteringRelation:
+  override def toString: String = s"UnresolvedLimit[${limit}](${child})"
 
 case class Offset(child: Relation, rows: LongLiteral, span: Span) extends FilteringRelation:
   override def toString: String = s"Offset[${rows.value}](${child})"
@@ -367,12 +421,42 @@ case class Transform(child: Relation, transformItems: List[Attribute], span: Spa
       if inputRelation.fields.exists(p => p.name.name != x.fullName) then
         newColumns += NamedType(Name.termName(x.nameExpr.leafName), x.dataType)
     }
-    val pt = ProjectedType(
-      Name.typeName(RelationType.newRelationTypeName),
+    RelationType.projectColumns(
       newColumns.result() ++ child.relationType.fields,
       child.relationType
     )
-    pt
+
+/**
+  * Application of a partial query to an input relation. This is an intermediate representation that
+  * gets resolved by the Typer to inline the partial query body.
+  *
+  * Example: `from users | is_active` becomes PartialQueryApply(TableRef(users), is_active, ...)
+  *
+  * @param child
+  *   The input relation
+  * @param partialQueryRef
+  *   Reference to the partial query (identifier or function call with args)
+  * @param args
+  *   Arguments if the partial query is parameterized
+  * @param span
+  *   Source location
+  */
+case class PartialQueryApply(
+    child: Relation,
+    partialQueryRef: NameExpr,
+    args: List[Expression],
+    span: Span
+) extends UnaryRelation:
+  override def toString: String =
+    if args.isEmpty then
+      s"PartialQueryApply[${partialQueryRef.fullName}](${child})"
+    else
+      s"PartialQueryApply[${partialQueryRef.fullName}(${args.mkString(", ")})](${child})"
+
+  // The relation type will be determined after the partial query is resolved
+  override def relationType: RelationType = child.relationType
+
+// Flow-related classes have been moved to flow.scala
 
 case class AddColumnsToRelation(child: Relation, newColumns: List[Attribute], span: Span)
     extends UnaryRelation
@@ -390,12 +474,7 @@ case class AddColumnsToRelation(child: Relation, newColumns: List[Attribute], sp
       newColumns.map { x =>
         NamedType(Name.termName(x.nameExpr.leafName), x.dataType)
       }
-    val pt = ProjectedType(
-      Name.typeName(RelationType.newRelationTypeName),
-      cols.result(),
-      child.relationType
-    )
-    pt
+    RelationType.projectColumns(cols.result(), child.relationType)
 
 case class PrependColumnsToRelation(child: Relation, newColumns: List[Attribute], span: Span)
     extends UnaryRelation
@@ -412,12 +491,24 @@ case class PrependColumnsToRelation(child: Relation, newColumns: List[Attribute]
         NamedType(Name.termName(x.nameExpr.leafName), x.dataType)
       }
     cols ++= inputRelationType.fields
-    val pt = ProjectedType(
-      Name.typeName(RelationType.newRelationTypeName),
-      cols.result(),
-      child.relationType
-    )
-    pt
+    RelationType.projectColumns(cols.result(), child.relationType)
+
+/**
+  * `*` with the given star modifiers, used by column operators whose input columns are unknown
+  */
+private def allColumnsWithModifiers(
+    operatorName: String,
+    input: RelationType,
+    excludes: List[NameExpr],
+    renames: List[Alias],
+    span: Span
+): AllColumnsWithModifiers = AllColumnsWithModifiers(
+  operatorName,
+  input.unknownColumnSource.getOrElse("the input"),
+  excludes,
+  renames,
+  span
+)
 
 case class ExcludeColumnsFromRelation(child: Relation, columnNames: List[NameExpr], span: Span)
     extends Selection
@@ -428,18 +519,19 @@ case class ExcludeColumnsFromRelation(child: Relation, columnNames: List[NameExp
     .fields
     .filterNot(f => columnNames.exists(_.leafName == f.name.name))
 
-  override def selectItems: List[Attribute] = outputColumns.map { c =>
-    val name = NameExpr.fromString(c.toSQLAttributeName, span)
-    SingleColumn(NameExpr.EmptyName, name, span)
-  }
+  override def selectItems: List[Attribute] =
+    if inputRelationType.hasUnknownColumns then
+      List(allColumnsWithModifiers("exclude", inputRelationType, columnNames, Nil, span))
+    else
+      outputColumns.map { c =>
+        val name = NameExpr.fromString(c.toSQLAttributeName, span)
+        SingleColumn(NameExpr.EmptyName, name, span)
+      }
 
-  override lazy val relationType: RelationType =
-    val pt = ProjectedType(
-      Name.typeName(RelationType.newRelationTypeName),
-      outputColumns,
-      child.relationType
-    )
-    pt
+  override lazy val relationType: RelationType = RelationType.projectColumns(
+    outputColumns,
+    child.relationType
+  )
 
 case class RenameColumnsFromRelation(child: Relation, columnAliases: List[Alias], span: Span)
     extends Selection
@@ -458,7 +550,13 @@ case class RenameColumnsFromRelation(child: Relation, columnAliases: List[Alias]
       }
     renamedColumns.result()
 
-  override def selectItems: List[Attribute] = inputRelationType
+  override def selectItems: List[Attribute] =
+    if inputRelationType.hasUnknownColumns then
+      List(allColumnsWithModifiers("rename", inputRelationType, Nil, columnAliases, span))
+    else
+      knownSelectItems
+
+  private def knownSelectItems: List[Attribute] = inputRelationType
     .fields
     .map { f =>
       columnMapping.get(f.name) match
@@ -485,12 +583,7 @@ case class RenameColumnsFromRelation(child: Relation, columnAliases: List[Alias]
             case None =>
               f
         }
-    val pt = ProjectedType(
-      Name.typeName(RelationType.newRelationTypeName),
-      newColumns.result(),
-      child.relationType
-    )
-    pt
+    RelationType.projectColumns(newColumns.result(), child.relationType)
 
 end RenameColumnsFromRelation
 
@@ -502,10 +595,20 @@ case class ShiftColumns(
 ) extends Selection:
   override def toString: String = s"Shift[${shiftItems.mkString(", ")}](${child})"
 
-  override def selectItems: List[Attribute] = outputColumns.map { c =>
-    val name = NameExpr.fromString(c.toSQLAttributeName, span)
-    SingleColumn(NameExpr.EmptyName, name, span)
-  }
+  override def selectItems: List[Attribute] =
+    if inputRelationType.hasUnknownColumns then
+      // Name the shifted columns explicitly and keep the other, unknown columns with a star
+      val shifted = shiftItems.map(c => SingleColumn(NameExpr.EmptyName, c, span))
+      val rest    = allColumnsWithModifiers("shift", inputRelationType, shiftItems, Nil, span)
+      if isLeftShift then
+        shifted :+ rest
+      else
+        rest :: shifted
+    else
+      outputColumns.map { c =>
+        val name = NameExpr.fromString(c.toSQLAttributeName, span)
+        SingleColumn(NameExpr.EmptyName, name, span)
+      }
 
   private def outputColumns: List[NamedType] =
     var inputFields: ListMap[String, NamedType] = inputRelationType
@@ -520,6 +623,9 @@ case class ShiftColumns(
         case Some(f) =>
           preferredColumns += f
           inputFields -= si.leafName
+        case None if inputRelationType.hasUnknownColumns =>
+          // One of the unknown input columns
+          preferredColumns += NamedType(Name.termName(si.leafName), DataType.UnknownType)
         case None =>
       // skip
     }
@@ -531,8 +637,7 @@ case class ShiftColumns(
     else
       remainingColumns ++ preferredColumns.result()
 
-  override lazy val relationType: RelationType = ProjectedType(
-    Name.typeName(RelationType.newRelationTypeName),
+  override lazy val relationType: RelationType = RelationType.projectColumns(
     outputColumns,
     child.relationType
   )
@@ -559,8 +664,28 @@ case class GroupBy(child: Relation, groupingKeys: List[GroupingKey], span: Span)
       case k =>
         NamedType(Name.NoName, k.dataType)
     },
-    child.relationType
+    child.relationType,
+    groupingKeys.flatMap(k => keyColumn(k.child))
   )
+
+  private def keyColumn(key: Expression): Option[DataType.KeyColumn] =
+    val input = child.relationType
+
+    def column(relation: Option[String], r: RelationType, name: NameExpr) = r
+      .fields
+      .find(_.name.name == name.leafName)
+      .map(DataType.KeyColumn(relation, _))
+
+    key match
+      case id: Identifier =>
+        column(None, input, id)
+      case DotRef(relation: Identifier, name, _, _) =>
+        RelationType
+          .findRelation(input, relation.unquotedValue)
+          .flatMap(column(Some(relation.unquotedValue), _, name))
+      case _ =>
+        // A computed key, or a field of a struct
+        None
 
 end GroupBy
 
@@ -818,13 +943,10 @@ case class Join(
             if !joinColumns.contains(f.name) then
               mergedColumns += f
           }
-        ProjectedType(
+        ConcatType(
           Name.typeName(RelationType.newRelationTypeName),
-          mergedColumns.result(),
-          ConcatType(
-            Name.typeName(RelationType.newRelationTypeName),
-            List(left.relationType, right.relationType)
-          )
+          List(left.relationType, right.relationType),
+          Some(mergedColumns.result())
         )
       case _ =>
         ConcatType(
@@ -928,6 +1050,41 @@ case class Concat(left: Relation, right: Relation, span: Span) extends SetOperat
 case class Dedup(child: Relation, span: Span) extends FilteringRelation:
   override def toString = s"Dedup(${child})"
 
+/**
+  * `connected_components(src, dst)`: the connected components of the undirected graph whose edges
+  * are the (src, dst) rows of the child, as one (node, component) row per node, where component is
+  * the smallest node of the node's component. Rows with a NULL endpoint are dropped, so a node
+  * without edges appears only through a self edge (node, node)
+  */
+case class ConnectedComponents(child: Relation, src: Expression, dst: Expression, span: Span)
+    extends UnaryRelation:
+  override def toString = s"ConnectedComponents(${src}, ${dst}, ${child})"
+
+  // A def: the key type is known only after the typer types src
+  override def relationType: RelationType = ProjectedType(
+    Name.typeName(ConnectedComponents.name),
+    List(
+      NamedType(Name.termName(ConnectedComponents.nodeColumn), src.dataType),
+      NamedType(Name.termName(ConnectedComponents.componentColumn), src.dataType)
+    ),
+    child.relationType
+  )
+
+/**
+  * `cast as X`: gives the input rows the type-class mapping X of an `extend X as ...` statement, so
+  * an operator such as `connected_components` can take its columns from X. The Typer checks the
+  * mapping against the input and removes this node; it never reaches SQL generation.
+  */
+case class CastAs(child: Relation, target: NameExpr, span: Span) extends UnaryRelation:
+  override def toString                   = s"CastAs[${target.fullName}](${child})"
+  override def relationType: RelationType = child.relationType
+
+object ConnectedComponents:
+  /** The name of the operator, which a partial query of the same name shadows */
+  val name: String            = "connected_components"
+  val nodeColumn: String      = "node"
+  val componentColumn: String = "component"
+
 case class Intersect(left: Relation, right: Relation, isDistinct: Boolean, span: Span)
     extends SetOperation:
   override def toSQLOp: String =
@@ -1028,8 +1185,17 @@ case class LateralView(
   * @param columns
   *   projected columns
   */
-case class TableScan(name: TableName, schema: RelationType, columns: List[NamedType], span: Span)
-    extends TableInput
+case class TableScan(
+    name: TableName,
+    schema: RelationType,
+    columns: List[NamedType],
+    span: Span,
+    // Set when the reference was resolved through a profile connector name
+    // (`from <connector>.<table>`), so the executor can verify the query runs on that engine
+    connectorName: Option[String] = None,
+    // The version to read (`from t at version 120`); None reads the latest
+    pin: Option[TablePin] = None
+) extends TableInput
     with HasTableName:
 
   override def sqlExpr: Expression = NameExpr.fromString(name.fullName, span)
@@ -1055,7 +1221,9 @@ case class ModelScan(
     name: TableName,
     modelArgs: List[FunctionArg],
     schema: RelationType,
-    span: Span
+    span: Span,
+    // The connector of `model <name> in <connector>`, which runs the model's body
+    connector: Option[String] = None
 ) extends Relation
     with LeafPlan
     with HasTableName:
@@ -1109,6 +1277,53 @@ case class IncrementalAppend(
 ) extends UnaryRelation:
   override def relationType: RelationType = child.relationType
 
+/**
+  * CallTool invokes an MCP-shaped tool of a profile connector, or a procedure of a database's
+  * catalog, ad hoc:
+  * {{{
+  * call slack.post_message(channel: '#reports', text: 'daily report done')
+  * call prod.compact()
+  * call compact()
+  * }}}
+  *
+  * It is a leaf relation whose output is a single-row invocation summary (connector, tool, status,
+  * content), so the result can be piped through query operators or verified with test statements
+  *
+  * @param qualifier
+  *   The profile connector exposing the tool, or an imported database; None for the current
+  *   database
+  * @param toolName
+  *   The tool or procedure to invoke
+  * @param args
+  *   Named arguments bound to the tool's input schema
+  * @param span
+  *   Source location
+  */
+case class CallTool(
+    qualifier: Option[NameExpr],
+    toolName: NameExpr,
+    args: List[FunctionArg],
+    span: Span
+) extends Relation
+    with LeafPlan:
+  override def children: List[LogicalPlan] = Nil
+  override def relationType: RelationType  = CallTool.resultType
+
+object CallTool:
+  /**
+    * The relation type of a tool-call result: one row describing the invocation outcome
+    */
+  val resultType: SchemaType = SchemaType(
+    None,
+    Name.typeName("tool_call"),
+    List(
+      NamedType(Name.termName("connector"), DataType.StringType),
+      NamedType(Name.termName("tool"), DataType.StringType),
+      NamedType(Name.termName("status"), DataType.StringType),
+      NamedType(Name.termName("content"), DataType.StringType)
+    )
+  )
+
 enum ShowType:
   case models
   case tables
@@ -1126,6 +1341,7 @@ enum ShowType:
   case grants
   case stats
   case branches
+  case versions
   case currentRoles
   case roleGrants
   case session
@@ -1161,7 +1377,7 @@ case class Show(showType: ShowType, inExpr: NameExpr, likePattern: Option[Expres
             NamedType(Name.termName("name"), DataType.StringType)
           )
         )
-      case ShowType.catalogs =>
+      case ShowType.catalogs | ShowType.databases =>
         SchemaType(
           parent = None,
           typeName = Name.typeName("catalog"),
@@ -1185,6 +1401,36 @@ case class Show(showType: ShowType, inExpr: NameExpr, likePattern: Option[Expres
           columnTypes = List[NamedType](
             NamedType(Name.termName("name"), DataType.StringType),
             NamedType(Name.termName("description"), DataType.StringType)
+          )
+        )
+      case ShowType.branches =>
+        SchemaType(
+          parent = None,
+          typeName = Name.typeName("branch"),
+          columnTypes = List[NamedType](
+            NamedType(Name.termName("name"), DataType.StringType),
+            NamedType(Name.termName("parent"), DataType.StringType),
+            NamedType(Name.termName("fork_version"), DataType.LongType),
+            NamedType(Name.termName("version"), DataType.LongType),
+            NamedType(Name.termName("current"), DataType.BooleanType),
+            NamedType(Name.termName("last_commit_millis"), DataType.LongType),
+            NamedType(Name.termName("own_files"), DataType.LongType),
+            NamedType(Name.termName("own_bytes"), DataType.LongType)
+          )
+        )
+      case ShowType.versions =>
+        SchemaType(
+          parent = None,
+          typeName = Name.typeName("version"),
+          columnTypes = List[NamedType](
+            NamedType(Name.termName("version"), DataType.LongType),
+            NamedType(
+              Name.termName("time"),
+              DataType.TimestampType(DataType.TimestampField.TIMESTAMP, withTimeZone = true)
+            ),
+            NamedType(Name.termName("change"), DataType.StringType),
+            NamedType(Name.termName("row_count"), DataType.LongType),
+            NamedType(Name.termName("author"), DataType.StringType)
           )
         )
       case ShowType.createView =>
@@ -1219,14 +1465,53 @@ case class Describe(child: Relation, span: Span) extends RelationInspector:
       ListMap("column_name" -> f.name.name, "column_type" -> f.dataType.typeDescription)
     }
 
-case class Sample(child: Relation, method: Option[SamplingMethod], size: SamplingSize, span: Span)
-    extends FilteringRelation:
+/**
+  * Sample rows of `child`. With [[SamplingMethod.rendezvous]], `keys` are the sampling keys and
+  * `seed` the hash seed: a row is kept when the hash of its keys falls under the sampling rate, so
+  * that every relation sampled by the same keys, rate, and seed keeps the same key values
+  */
+case class Sample(
+    child: Relation,
+    method: Option[SamplingMethod],
+    size: SamplingSize,
+    span: Span,
+    keys: List[Expression] = Nil,
+    seed: Long = 0L
+) extends FilteringRelation:
   override def relationType: RelationType = child.relationType
 
 enum SamplingMethod:
   case reservoir
   case system
   case bernoulli
+
+  /**
+    * Key-consistent (rendezvous) sampling: keep the rows whose keys hash under the sampling rate.
+    * Rows of different relations with the same key values are kept or dropped together, so joins
+    * over sampled relations see the same keys, and sampling by a privacy unit (e.g., a user id)
+    * keeps or drops all rows of the unit. With a row count `k`, keep instead at most `k` rows of
+    * each key: the rows whose hash of all their columns is the smallest, which bounds the rows (or,
+    * after a `group by` of the key, the groups) each privacy unit contributes
+    */
+  case rendezvous
+
+/** Hash thresholds of [[SamplingMethod.rendezvous]] */
+object RendezvousSampling:
+  /** The number of hash bits compared with the threshold */
+  val HashBits: Int = 53
+
+  /**
+    * The threshold of the top [[HashBits]] bits of the unsigned 64-bit key hash: a row is kept when
+    * `(hash >>> (64 - HashBits)) < threshold(percentage)`. 0 keeps no rows, and `1 << HashBits`
+    * keeps every row with non-null keys
+    */
+  def threshold(percentage: Double): Long =
+    if percentage.isNaN || percentage <= 0 then
+      0L
+    else if percentage >= 100 then
+      1L << HashBits
+    else
+      math.floor(percentage / 100 * (1L << HashBits).toDouble).toLong
 
 enum SamplingSize:
   case Rows(rows: Long)                 extends SamplingSize

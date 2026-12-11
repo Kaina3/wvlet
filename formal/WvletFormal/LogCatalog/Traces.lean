@@ -1,0 +1,460 @@
+/-
+Licensed under the Apache License, Version 2.0.
+
+Conformance traces for the L-Store catalog model, exported as JSON so that a Scala test can replay
+them against a committer and versioned relations. Each case submits batches of transactions; batch
+k is committed at seq k. For each batch the fixture gives which transactions the committer
+accepts (`validateBatch`), and for every N from 0 to the last seq the tables and files a read at N
+sees (`readCat` over the versioned rows, which `catalog_read_replay` proves equal to replaying
+records 1..N).
+
+The cases are hand-written scenarios (recreate of a dropped name, rename then reuse of the old
+name, a name taken twice in one batch, a drop inside the transaction that created the table, a
+transaction rejected as a whole, appends in one batch), plus every choice of three single-op
+transactions in batches 2 and 3 from six operations, after `create a` in batch 1.
+
+`pruning` lists `mayMatch` of the pruning model (`Pruning.mayMatch`, proved sound by
+`mayMatch_sound`) over a grid of a file's row count, its statistics of column 0 (none, or each
+choice of unknown or known min and max, and of no or all nulls), and predicates on column 0, alone
+or with a range on column 1 that the file's column 1 statistics exclude.
+
+`partitionSets` are runs of the partition-set model (`PartitionSets.runS`, which `run_vis` proves equal to the
+pointer bookkeeping of `PartitionSets.Tbl`, and `attach_as_add` to the same run with inline files): a
+table created at seq 1, then one operation per seq from 2, each an add, an attach, a retire, a
+retire-all, or a clone that later operations go to. For each step the fixture gives whether it
+applies and the visible file ids after it, `expiry` gives for each floor (the operations applied
+at it) the files and partition-set pointers expiry keeps (`Expiry.keepIds` and `Expiry.keepPtrs`,
+which `expire_keeps` and `expire_keeps_ptr` prove hold every one a retained read uses), `dropped`
+gives, for the table dropped after the last operation while the drop is protected, the files expiry
+keeps past the drop (`Expiry.dropFloor`, `dropped_keeps`) and the files a restore reads
+(`restore_after_expire`), and `roots` gives for each prefix of the operations
+the root a compaction after it writes (`Roots.rootAt`): its bound (the first operation it doesn't
+cover) and the ids of its live and history files, which `read_root` proves give every read the
+statistics of full replay. `rewriteRuns` are runs of the rewrite model (`Rewrite.run`, of which
+`rows_every_version`, `rewrite_after_delete`, `delete_after_rewrites`, and
+`delete_accepted_unless_overlap` hold) on a table created at seq 1: appends, rewrites, and deletes
+under `NoMatchingFileSince` with the rewrite skip, one per seq from 2, each file holding the values
+of column 0 the run gives it; for each step the fixture gives whether it is accepted and the live
+files and their rows. `partitionSetPruning` lists `mayMatch` of a pointer over two
+files (`PartitionSets.pointerFile`, proved never to skip a pointer holding a matching row) for each pair
+of the pruning grid's statistics and each range on column 0.
+
+`horizon` lists, for horizons 0 to 5, pinned versions (none, a snapshot at 1, snapshots at 2 and 4),
+and past reads at versions 1 to 5, whether the horizon commit rule accepts the read
+(`Horizon.pastOk`, which `validate_root` proves makes validation the same on a pruned root).
+-/
+import WvletFormal.LogCatalog.Commit
+import WvletFormal.LogCatalog.Pruning
+import WvletFormal.LogCatalog.PartitionSets
+import WvletFormal.LogCatalog.Roots
+import WvletFormal.LogCatalog.Expiry
+import WvletFormal.LogCatalog.Schema
+import WvletFormal.LogCatalog.Rewrite
+import WvletFormal.LogCatalog.Horizon
+
+namespace Wvlet.LogCatalog.Traces
+
+open Wvlet.LogCatalog
+
+private def jstr (s : String) : String := "\"" ++ s ++ "\""
+
+private def jobj (fields : List (String × String)) : String :=
+  "{" ++ ", ".intercalate (fields.map fun (k, v) => jstr k ++ ": " ++ v) ++ "}"
+
+private def jarr (items : List String) : String := "[" ++ ", ".intercalate items ++ "]"
+
+def jid (i : Id) : String := jarr [toString i.1, toString i.2.1, toString i.2.2]
+
+def jop : Op → String
+  | .create n => jobj [("op", jstr "create"), ("name", jstr n)]
+  | .drop t => jobj [("op", jstr "drop"), ("table", jid t)]
+  | .rename t n => jobj [("op", jstr "rename"), ("table", jid t), ("name", jstr n)]
+  | .append t => jobj [("op", jstr "append"), ("table", jid t)]
+
+/-- Whether the committer accepts each transaction, as `validateBatch` decides. -/
+def accepted (c : Cat) (seq n : Nat) : List Tx → List Bool
+  | [] => []
+  | tx :: txs =>
+    if validTx c seq n 0 tx then true :: accepted (applyTx c seq n 0 tx) seq (n + 1) txs
+    else false :: accepted c seq n txs
+
+/-- Commit each batch in turn: the records and the accepted flags. -/
+def commitAll (batches : List (List Tx)) : List (List Tx) × List (List Bool) :=
+  let step := fun (acc : Cat × Nat × List (List Tx) × List (List Bool)) (txs : List Tx) =>
+    let (c, seq, records, flags) := acc
+    let seq' := seq + 1
+    let r := validateBatch c seq' 0 txs
+    (replayRecord c seq' 0 r, seq', records ++ [r], flags ++ [accepted c seq' 0 txs])
+  let (_, _, records, flags) := batches.foldl step (Cat.empty, 0, [], [])
+  (records, flags)
+
+def jread (c : Cat) (N : Nat) : String :=
+  jobj [("seq", toString N),
+    ("tables", jarr (c.tables.map fun (i, n) => jarr [jid i, jstr n])),
+    ("files", jarr (c.files.map fun (i, t) => jarr [jid i, jid t]))]
+
+def caseJson (name : String) (batches : List (List Tx)) : String :=
+  let (records, flags) := commitAll batches
+  let v := versioned records
+  let reads := (List.range (batches.length + 1)).map fun N => jread (readCat v N) N
+  jobj [("name", jstr name),
+    ("batches", jarr (batches.map fun txs => jarr (txs.map fun tx => jarr (tx.map jop)))),
+    ("accepted", jarr (flags.map fun fs => jarr (fs.map toString))),
+    ("reads", jarr reads)]
+
+def A : Id := (1, 0, 0)
+def B : Id := (1, 1, 0)
+
+def scenarios : List (String × List (List Tx)) :=
+  [("recreate a dropped name",
+      [[[.create "a"]], [[.append A]], [[.drop A]], [[.create "a"]], [[.append (4, 0, 0)]]]),
+    ("rename, then reuse the old name",
+      [[[.create "a"]], [[.rename A "b"]], [[.create "a"]], [[.drop A]]]),
+    ("rename to a taken name is rejected",
+      [[[.create "a"], [.create "b"]], [[.rename A "b"]], [[.rename B "c"], [.rename A "b"]]]),
+    ("one name created twice in a batch",
+      [[[.create "a"], [.create "a"], [.create "c"]]]),
+    ("create and drop in one transaction",
+      [[[.create "a", .drop A]], [[.create "a"]]]),
+    ("a transaction is rejected as a whole",
+      [[[.create "a"]], [[.append A, .drop A, .append A]], [[.append A, .create "b"]]]),
+    ("a drop before an append in one batch",
+      [[[.create "a"]], [[.drop A], [.append A], [.create "a"]]]),
+    ("appends in one batch never conflict",
+      [[[.create "a"], [.create "b"]], [[.append A], [.append B], [.append A, .append B]]]),
+    ("swap two names in one transaction",
+      [[[.create "a"], [.create "b"]], [[.rename A "t", .rename B "a", .rename A "b"]]]),
+    ("drop of an unknown or dropped table is rejected",
+      [[[.create "a"]], [[.drop (9, 0, 0)], [.drop A]], [[.drop A]], [[.rename A "a"]]]),
+    ("a dropped name is free later in the batch",
+      [[[.create "a"]], [[.drop A], [.create "a"], [.append (2, 1, 0)]]]),
+    ("rename to the same name is rejected",
+      [[[.create "a"]], [[.rename A "a"]]]),
+    ("an empty batch takes a seq",
+      [[[.create "a"]], [], [[.drop A]]])]
+
+/-- Six single-op transactions over A, created in batch 1, and the first table of batch 2. -/
+def alphabet : List Op :=
+  [.create "a", .create "b", .drop A, .rename A "b", .append A, .append (2, 0, 0)]
+
+def generated : List (String × List (List Tx)) :=
+  alphabet.flatMap fun x => alphabet.flatMap fun y => alphabet.map fun z =>
+    ("generated", [[[.create "a"]], [[x], [y]], [[z]]])
+
+/-! ### Pruning -/
+
+def jopt : Option Int → String
+  | none => "null"
+  | some x => toString x
+
+def statOptions : List (Option Pruning.Stat) :=
+  none :: ([none, some 2].flatMap fun mn => [none, some 5].flatMap fun mx =>
+    [0, 3].map fun nl => some { col := 0, min := mn, max := mx, nulls := nl })
+
+def rangeOptions : List Pruning.Range :=
+  [none, some 1, some 3, some 6].flatMap fun lo =>
+    [none, some 1, some 4, some 6].map fun hi => { col := 0, lo := lo, hi := hi }
+
+/-- Column 1 holds 1..9, so a range below 1 on it excludes the file. -/
+def col1 : Pruning.Stat := { col := 1, min := some 1, max := some 9, nulls := 0 }
+
+def pruningCases : List (Nat × List Pruning.Stat × List Pruning.Range) :=
+  [0, 3].flatMap fun n => statOptions.flatMap fun st => rangeOptions.flatMap fun r =>
+    let stats := st.toList
+    [(n, stats, [r]), (n, stats ++ [col1], [r, { col := 1, lo := none, hi := some 0 }])]
+
+def pruningJson : Nat × List Pruning.Stat × List Pruning.Range → String
+  | (n, stats, p) =>
+    let f : Pruning.File := { rows := List.replicate n [], stats := stats }
+    jobj [("rows", toString n),
+      ("stats", jarr (stats.map fun s =>
+        jarr [toString s.col, jopt s.min, jopt s.max, toString s.nulls])),
+      ("predicate", jarr (p.map fun r => jarr [toString r.col, jopt r.lo, jopt r.hi])),
+      ("mayMatch", toString (Pruning.mayMatch f p))]
+
+/-! ### Partition sets -/
+
+
+def jsetOp : PartitionSets.Op Unit → String
+  | .add fs => jobj [("op", jstr "add"), ("files", toString fs.length)]
+  | .attach fs => jobj [("op", jstr "attach"), ("files", toString fs.length)]
+  | .retire i => jobj [("op", jstr "retire"), ("file", jarr [toString i.1, toString i.2])]
+  | .retireAll => jobj [("op", jstr "retire_all")]
+  | .clone => jobj [("op", jstr "clone")]
+
+/-- Whether each operation applies, and the visible file ids after it. -/
+def setSteps : List (PartitionSets.FileId × Unit) → Nat → List (PartitionSets.Op Unit) →
+    List (Bool × List (PartitionSets.FileId × Unit))
+  | _, _, [] => []
+  | s, n, op :: ops =>
+    let ok := op.valid s
+    let s' := if ok then PartitionSets.stepS s n op else s
+    (ok, s') :: setSteps s' (n + 1) ops
+
+def jids (s : List (PartitionSets.FileId × Unit)) : String :=
+  jarr (s.map fun (i, _) => jarr [toString i.1, toString i.2])
+
+def setCaseJson (name : String) (ops : List (PartitionSets.Op Unit)) : String :=
+  let steps := setSteps [] 2 ops
+  jobj [("name", jstr name),
+    ("ops", jarr (ops.map jsetOp)),
+    ("valid", jarr (steps.map fun (ok, _) => toString ok)),
+    ("reads", jarr (steps.map fun (_, s) => jids s)),
+    ("roots", jarr ((List.range (ops.length + 1)).map fun k =>
+      let r := Roots.rootAt 2 (ops.take k)
+      jobj [("bound", toString r.bound), ("live", jids r.live), ("hist", jids r.hist)])),
+    ("expiry", jarr ((List.range (ops.length + 1)).map fun f =>
+      jobj [("floor", toString f),
+        ("files", jarr ((Expiry.keepIds 2 ops f []).eraseDups.map fun i =>
+          jarr [toString i.1, toString i.2])),
+        ("sets", jarr ((Expiry.keepPtrs (PartitionSets.Op.clone :: ops) (f + 1) []).eraseDups.map toString))])),
+    ("dropped", let d := ops.length
+      jobj [("files", jarr ((Expiry.keepIds 2 ops (Expiry.dropFloor (d + 1) d true) []).eraseDups.map
+          fun i => jarr [toString i.1, toString i.2])),
+        ("restored", jids (PartitionSets.runS [] 2 (ops.take d)))])]
+
+def files (k : Nat) : List Unit := List.replicate k ()
+
+def setScenarios : List (String × List (PartitionSets.Op Unit)) :=
+  [("retire one file of a pointer, then all",
+      [.attach (files 3), .retire (2, 1), .retire (2, 1), .retireAll, .attach (files 1)]),
+    ("a clone retires inherited inline and pointer files",
+      [.add (files 2), .attach (files 2), .clone, .retire (2, 0), .retire (3, 1), .retireAll,
+        .add (files 1)]),
+    ("a clone of a clone",
+      [.attach (files 2), .clone, .attach (files 1), .clone, .retire (2, 0), .retire (4, 0),
+        .retireAll]),
+    ("an empty pointer", [.attach [], .add (files 1), .retire (2, 0), .retireAll]),
+    ("retire a file past the pointer's end", [.attach (files 2), .retire (2, 2), .retire (2, 1)])]
+
+/-- Operations at seqs 4..6 after an add (seq 2) and an attach of three files (seq 3). -/
+def setAlphabet : List (PartitionSets.Op Unit) :=
+  [.add (files 1), .attach (files 2), .retire (2, 0), .retire (3, 1), .retire (3, 3), .retireAll,
+    .clone, .attach []]
+
+def setGenerated : List (String × List (PartitionSets.Op Unit)) :=
+  setAlphabet.flatMap fun x => setAlphabet.flatMap fun y => setAlphabet.map fun z =>
+    ("generated", [.add (files 1), .attach (files 3), x, y, z])
+
+def setPruningJson : Option Pruning.Stat × Option Pruning.Stat × Pruning.Range → String
+  | (a, b, r) =>
+    let file := fun (st : Option Pruning.Stat) =>
+      ({ rows := List.replicate 3 [], stats := st.toList } : Pruning.File)
+    let fs := [file a, file b]
+    let jfile := fun (st : Option Pruning.Stat) =>
+      jobj [("rows", "3"), ("stats", jarr (st.toList.map fun s =>
+        jarr [toString s.col, jopt s.min, jopt s.max, toString s.nulls]))]
+    jobj [("files", jarr [jfile a, jfile b]),
+      ("predicate", jarr [jarr [toString r.col, jopt r.lo, jopt r.hi]]),
+      ("mayMatch", toString (Pruning.mayMatch (PartitionSets.pointerFile [0] fs) [r]))]
+
+def setPruningCases : List (Option Pruning.Stat × Option Pruning.Stat × Pruning.Range) :=
+  statOptions.flatMap fun a => statOptions.flatMap fun b => rangeOptions.map fun r => (a, b, r)
+
+def jty : Schema.Ty → String
+  | .int => jstr "int"
+  | .long => jstr "long"
+  | .double => jstr "double"
+  | .str => jstr "string"
+
+def jstep : Schema.Step → String
+  | .write => jobj [("step", jstr "write")]
+  | .change (.add n t) => jobj [("step", jstr "add"), ("name", jstr n), ("type", jty t)]
+  | .change (.drop n) => jobj [("step", jstr "drop"), ("name", jstr n)]
+  | .change (.rename a b) => jobj [("step", jstr "rename"), ("from", jstr a), ("to", jstr b)]
+  | .change (.widen n t) => jobj [("step", jstr "widen"), ("name", jstr n), ("type", jty t)]
+
+def jval : Schema.Val → String
+  | none => "null"
+  | some v => toString v
+
+/-- Whether a step applies to the state: a write always does. -/
+def applies (st : Schema.St) : Schema.Step → Bool
+  | .write => true
+  | .change c => (Schema.apply st.next st.cur c).isSome
+
+/-- The rows a read sees, each file read by id, by the first column's value. -/
+def schemaRows (st : Schema.St) : List (List Schema.Val) :=
+  let rows := st.files.map fun p => Schema.read p.1 st.cur
+  rows.mergeSort fun x y => (x.head?.join.getD 0) ≤ (y.head?.join.getD 0)
+
+def schemaSteps : Schema.St → List Schema.Step → List String
+  | _, [] => []
+  | st, x :: xs =>
+    let ok := applies st x
+    let st' := Schema.step st x
+    jobj [("applied", toString ok),
+      ("columns", jarr (st'.cur.map fun c => jarr [jstr c.name, jty c.ty])),
+      ("rows", jarr ((schemaRows st').map fun r => jarr (r.map jval)))] :: schemaSteps st' xs
+
+def schemaStart : Schema.Schema := [⟨0, "a", .long⟩, ⟨1, "b", .int⟩]
+
+def schemaCaseJson (name : String) (steps : List Schema.Step) : String :=
+  jobj [("name", jstr name), ("steps", jarr (steps.map jstep)),
+    ("after", jarr (schemaSteps (Schema.start schemaStart) steps))]
+
+def schemaScenarios : List (String × List Schema.Step) :=
+  let w := Schema.Step.write
+  let ch := Schema.Step.change
+  [("rename, add, widen, drop, add again",
+      [w, ch (.rename "b" "bb"), w, ch (.add "c" .str), w, ch (.widen "bb" .long), w,
+        ch (.drop "c"), w, ch (.add "c" .str), w]),
+    ("drop and add a column of the same name", [w, ch (.drop "b"), w, ch (.add "b" .int), w]),
+    ("rename back and forth", [w, ch (.rename "b" "c"), w, ch (.rename "c" "b"), w]),
+    ("swap names through a third", [w, ch (.add "c" .int), w, ch (.rename "b" "x"),
+      ch (.rename "c" "b"), ch (.rename "x" "c"), w]),
+    ("widen int to long to double", [w, ch (.widen "b" .long), w, ch (.widen "b" .double), w]),
+    ("refused changes", [w, ch (.drop "z"), ch (.add "a" .int), ch (.rename "b" "a"),
+      ch (.widen "a" .int), w])]
+
+def schemaAlphabet : List Schema.Change :=
+  [.add "c" .str, .add "b" .int, .drop "b", .drop "c", .rename "b" "bb", .rename "bb" "b",
+    .widen "b" .long, .widen "b" .double]
+
+def changeName : Schema.Change → String
+  | .add n _ => s!"add {n}"
+  | .drop n => s!"drop {n}"
+  | .rename a b => s!"rename {a} {b}"
+  | .widen n .long => s!"widen {n} long"
+  | .widen n _ => s!"widen {n} double"
+
+def schemaGenerated : List (String × List Schema.Step) :=
+  schemaAlphabet.flatMap fun x => schemaAlphabet.map fun y =>
+    (s!"generated {changeName x}, {changeName y}",
+      [.write, .change x, .write, .change y, .write])
+
+
+/-! ### Rewrite runs -/
+
+/-- An operation of a rewrite run, with the values of column 0 of each file it adds. -/
+inductive ROp where
+  | append (files : List (List Int))
+  | rewrite (srcs : List Rewrite.Key) (files : List (List Int))
+  | delete (base : Nat) (lo hi : Int) (retire : List Rewrite.Key) (files : List (List Int))
+
+def ROp.files : ROp → List (List Int)
+  | .append fs => fs
+  | .rewrite _ fs => fs
+  | .delete _ _ _ _ fs => fs
+
+def ROp.toOp : ROp → Rewrite.Op
+  | .append fs => .append fs.length
+  | .rewrite srcs fs => .rewrite srcs fs.length
+  | .delete b lo hi r fs => .delete b [⟨0, some lo, some hi⟩] r fs.length
+
+/-- A file of rows holding the values, with exact statistics. -/
+def fileOf (vals : List Int) : Pruning.File :=
+  { rows := vals.map fun v => [some v],
+    stats := match vals.min?, vals.max? with
+      | some a, some b => [⟨0, some a, some b, 0⟩]
+      | _, _ => [] }
+
+/-- The files of a run that starts at seq 2: file `n` of the operation at seq `q`. -/
+def runFiles (ops : List ROp) (k : Rewrite.Key) : Pruning.File :=
+  fileOf (((ops.getD (k.1 - 2) (.append [])).files).getD k.2 [])
+
+def jkey (k : Rewrite.Key) : String := jarr [toString k.1, toString k.2]
+
+def jints (vs : List Int) : String := jarr (vs.map toString)
+
+def jrop : ROp → String
+  | .append fs => jobj [("op", jstr "append"), ("files", jarr (fs.map jints))]
+  | .rewrite srcs fs =>
+    jobj [("op", jstr "rewrite"), ("srcs", jarr (srcs.map jkey)), ("files", jarr (fs.map jints))]
+  | .delete b lo hi r fs =>
+    jobj [("op", jstr "delete"), ("base", toString b), ("lo", toString lo), ("hi", toString hi),
+      ("retire", jarr (r.map jkey)), ("files", jarr (fs.map jints))]
+
+def rewriteSteps (F : Rewrite.Key → Pruning.File) : Rewrite.State → Nat → List ROp → List String
+  | _, _, [] => []
+  | s, q, op :: ops =>
+    let ok := Rewrite.valid F s op.toOp
+    let s' := Rewrite.step F s q op.toOp
+    let rows := (Rewrite.rowsS F s').filterMap fun r => (r.head?).join
+    jobj [("accepted", toString ok), ("files", jarr ((Rewrite.keys s').map jkey)),
+      ("rows", jints rows)] :: rewriteSteps F s' (q + 1) ops
+
+def rewriteCaseJson (name : String) (ops : List ROp) : String :=
+  jobj [("name", jstr name), ("ops", jarr (ops.map jrop)),
+    ("steps", jarr (rewriteSteps (runFiles ops) [] 2 ops))]
+
+def rewriteScenarios : List (String × List ROp) :=
+  [("appends and a rewrite keep the rows",
+      [.append [[1]], .append [[2]], .append [[3]], .rewrite [(2, 0), (3, 0), (4, 0)] [[1, 2, 3]],
+        .append [[4]]]),
+    ("a rewrite into two files",
+      [.append [[1]], .append [[2]], .append [[3]], .rewrite [(2, 0), (3, 0), (4, 0)] [[1, 2], [3]]]),
+    ("a rewrite of a retired file is rejected",
+      [.append [[1]], .append [[5]], .delete 3 5 5 [(3, 0)] [], .rewrite [(2, 0), (3, 0)] [[1, 5]]]),
+    ("a rewrite after a delete of other files is accepted",
+      [.append [[1]], .append [[5]], .append [[7]], .delete 4 7 7 [(4, 0)] [],
+        .rewrite [(2, 0), (3, 0)] [[1, 5]]]),
+    ("a delete after a rewrite of its base's files is accepted",
+      [.append [[1]], .append [[9]], .append [[5]], .rewrite [(2, 0), (3, 0)] [[1, 9]],
+        .delete 4 4 6 [(4, 0)] []]),
+    ("a delete after a rewrite of a file it retires is rejected",
+      [.append [[1]], .append [[5]], .rewrite [(2, 0), (3, 0)] [[1, 5]],
+        .delete 3 5 5 [(3, 0)] []]),
+    ("a rewrite of a file added after the delete's base is checked by statistics",
+      [.append [[1]], .append [[9]], .rewrite [(2, 0), (3, 0)] [[1, 9]], .delete 2 4 10 [] []]),
+    ("a second rewrite of a rewritten file keeps the skip",
+      [.append [[1]], .append [[9]], .append [[3]], .append [[5]],
+        .rewrite [(2, 0), (3, 0)] [[1, 9]], .rewrite [(6, 0), (4, 0)] [[1, 9, 3]],
+        .delete 5 5 5 [(5, 0)] []]),
+    ("a rewrite with a source after the base loses the skip",
+      [.append [[1]], .append [[9]], .append [[3]], .rewrite [(2, 0), (4, 0)] [[1, 3]],
+        .delete 3 2 2 [] []]),
+    ("an append after the base that may match is a conflict",
+      [.append [[1]], .append [[5]], .delete 2 5 5 [] []]),
+    ("rewrites after appends never conflict",
+      [.append [[1]], .append [[2]], .append [[3]], .rewrite [(2, 0), (3, 0)] [[1, 2]],
+        .append [[4]], .rewrite [(4, 0), (5, 0)] [[3, 4]], .rewrite [(6, 0), (7, 0)] [[1, 2, 3, 4]]])]
+
+/-- Rewrites and deletes from a base of three appends, in both orders. -/
+def rewriteAlphabet : List (List Rewrite.Key × List (List Int)) :=
+  [([(2, 0), (3, 0)], [[1, 5]]), ([(3, 0), (4, 0)], [[5, 9]]), ([(2, 0)], [[1]])]
+
+def deleteAlphabet : List ROp :=
+  [.delete 4 5 5 [(3, 0)] [], .delete 4 9 9 [(4, 0)] [], .delete 4 4 6 [(3, 0)] [],
+    .delete 4 2 3 [] [], .delete 4 0 9 [(2, 0), (3, 0), (4, 0)] []]
+
+def rewriteGenerated : List (String × List ROp) :=
+  let base : List ROp := [.append [[1]], .append [[5]], .append [[9]]]
+  rewriteAlphabet.zipIdx.flatMap fun ((srcs, fs), i) => deleteAlphabet.zipIdx.flatMap fun (d, j) =>
+    [(s!"generated rewrite {i}, then delete {j}", base ++ [.rewrite srcs fs, d]),
+      (s!"generated delete {j}, then rewrite {i}", base ++ [d, .rewrite srcs fs])]
+
+/-- Horizons, pinned versions, and past reads of the horizon commit rule (`Horizon.pastOk`). -/
+def horizonCases : List (Nat × List Nat × Nat) :=
+  (List.range 6).flatMap fun h => [[], [1], [2, 4]].flatMap fun pins =>
+    (List.range 5).map fun n => (h, pins, n + 1)
+
+def horizonJson : Nat × List Nat × Nat → String
+  | (h, pins, n) =>
+    jobj [("horizon", toString h), ("pins", jarr (pins.map toString)), ("seq", toString n),
+      ("ok", toString (Horizon.pastOk h pins n))]
+
+/-- The fixture document. -/
+def fixture : String :=
+  let cases := (scenarios ++ generated).map fun (n, b) => caseJson n b
+  "{\n" ++
+  "  \"generatedBy\": \"formal: lake exe log-catalog-traces (do not edit by hand)\",\n" ++
+  "  \"cases\": [\n" ++ ",\n".intercalate (cases.map ("    " ++ ·)) ++ "\n  ],\n" ++
+  "  \"pruning\": [\n" ++
+    ",\n".intercalate (pruningCases.map fun c => "    " ++ pruningJson c) ++ "\n  ],\n" ++
+  "  \"partitionSets\": [\n" ++
+    ",\n".intercalate ((setScenarios ++ setGenerated).map fun (n, ops) =>
+      "    " ++ setCaseJson n ops) ++ "\n  ],\n" ++
+  "  \"partitionSetPruning\": [\n" ++
+    ",\n".intercalate (setPruningCases.map fun c => "    " ++ setPruningJson c) ++ "\n  ],\n" ++
+  "  \"schemaRuns\": [\n" ++
+    ",\n".intercalate ((schemaScenarios ++ schemaGenerated).map fun (n, steps) =>
+      "    " ++ schemaCaseJson n steps) ++ "\n  ],\n" ++
+  "  \"rewriteRuns\": [\n" ++
+    ",\n".intercalate ((rewriteScenarios ++ rewriteGenerated).map fun (n, ops) =>
+      "    " ++ rewriteCaseJson n ops) ++ "\n  ],\n" ++
+  "  \"horizon\": [\n" ++
+    ",\n".intercalate (horizonCases.map fun c => "    " ++ horizonJson c) ++ "\n  ]\n" ++
+  "}\n"
+
+end Wvlet.LogCatalog.Traces

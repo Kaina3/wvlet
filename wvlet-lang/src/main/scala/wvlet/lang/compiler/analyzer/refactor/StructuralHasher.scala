@@ -15,7 +15,7 @@ package wvlet.lang.compiler.analyzer.refactor
 
 import wvlet.lang.model.plan.*
 import wvlet.lang.model.expr.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import scala.util.hashing.MurmurHash3
 
@@ -25,18 +25,23 @@ import scala.util.hashing.MurmurHash3
   * @param ignoreLiterals
   *   If true, literal values are ignored (treated as wildcards)
   * @param ignoreIdentifiers
-  *   If true, identifier names are ignored (treated as wildcards)
-  *   This allows detecting patterns with different column names as duplicates
+  *   If true, identifier names are ignored (treated as wildcards) This allows detecting patterns
+  *   with different column names as duplicates
   * @param ignoreAliases
   *   If true, alias names are ignored
   * @param normalizeCommutative
   *   If true, commutative operations are normalized (sorted)
+  * @param ignoreInListSize
+  *   If true (and literals are ignored), an IN list consisting only of literals is hashed as one
+  *   value set regardless of its length, so `x IN (1, 2)` and `x IN (1, 2, 3)` have the same hash
   */
 case class HashConfig(
     ignoreLiterals: Boolean = true,
-    ignoreIdentifiers: Boolean = true,  // Changed to true: treat different column names as same pattern
+    ignoreIdentifiers: Boolean =
+      true, // Changed to true: treat different column names as same pattern
     ignoreAliases: Boolean = true,
-    normalizeCommutative: Boolean = true
+    normalizeCommutative: Boolean = true,
+    ignoreInListSize: Boolean = false
 )
 
 object HashConfig:
@@ -59,6 +64,20 @@ object HashConfig:
     normalizeCommutative = true
   )
 
+  /**
+    * For materialized-view candidates: column and table names are significant, literal values
+    * (including IN lists of any length) are not. Matches AntiUnifyConfig.valueOnly.
+    */
+  val valueOnly: HashConfig = HashConfig(
+    ignoreLiterals = true,
+    ignoreIdentifiers = false,
+    ignoreAliases = true,
+    normalizeCommutative = true,
+    ignoreInListSize = true
+  )
+
+end HashConfig
+
 /**
   * Computes structural hash of LogicalPlan and Expression nodes.
   *
@@ -70,43 +89,55 @@ object StructuralHasher extends LogSupport:
   /**
     * Compute structural hash of a LogicalPlan node
     */
-  def hash(plan: LogicalPlan, config: HashConfig = HashConfig.default): Int =
-    hashPlan(plan, config)
+  def hash(plan: LogicalPlan, config: HashConfig = HashConfig.default): Int = hashPlan(plan, config)
 
   /**
     * Compute structural hash of an Expression node
     */
-  def hashExpr(expr: Expression, config: HashConfig = HashConfig.default): Int =
-    hashExpression(expr, config)
+  def hashExpr(expr: Expression, config: HashConfig = HashConfig.default): Int = hashExpression(
+    expr,
+    config
+  )
 
   private def hashPlan(plan: LogicalPlan, config: HashConfig): Int =
     plan match
       // === Leaf nodes ===
       case t: TableRef =>
-        combineHash("TableRef", if config.ignoreIdentifiers then 0 else t.name.fullName.hashCode)
+        combineHash(
+          "TableRef",
+          if config.ignoreIdentifiers then
+            0
+          else
+            t.name.fullName.hashCode
+        )
 
       case t: TableScan =>
-        combineHash("TableScan", if config.ignoreIdentifiers then 0 else t.name.fullName.hashCode)
+        combineHash(
+          "TableScan",
+          if config.ignoreIdentifiers then
+            0
+          else
+            t.name.fullName.hashCode
+        )
 
       case t: FileScan =>
-        combineHash("FileScan", if config.ignoreIdentifiers then 0 else t.path.hashCode)
+        combineHash(
+          "FileScan",
+          if config.ignoreIdentifiers then
+            0
+          else
+            t.path.hashCode
+        )
 
       case v: Values =>
-        combineHash(
-          "Values",
-          v.rows.map(r => hashExpression(r, config)).hashCode
-        )
+        combineHash("Values", v.rows.map(r => hashExpression(r, config)).hashCode)
 
       case e: EmptyRelation =>
         combineHash("EmptyRelation")
 
       // === Unary relations ===
       case f: Filter =>
-        combineHash(
-          "Filter",
-          hashPlan(f.child, config),
-          hashExpression(f.filterExpr, config)
-        )
+        combineHash("Filter", hashPlan(f.child, config), hashExpression(f.filterExpr, config))
 
       case p: Project =>
         combineHash(
@@ -141,7 +172,10 @@ object StructuralHasher extends LogSupport:
         combineHash(
           "Limit",
           hashPlan(l.child, config),
-          if config.ignoreLiterals then 0 else hashExpression(l.limit, config)
+          if config.ignoreLiterals then
+            0
+          else
+            hashExpression(l.limit, config)
         )
 
       case d: Distinct =>
@@ -151,53 +185,42 @@ object StructuralHasher extends LogSupport:
         combineHash(
           "AliasedRelation",
           hashPlan(a.child, config),
-          if config.ignoreAliases then 0 else a.alias.fullName.hashCode
+          if config.ignoreAliases then
+            0
+          else
+            a.alias.fullName.hashCode
         )
 
       // === Binary relations ===
       case j: Join =>
-        val leftHash  = hashPlan(j.left, config)
-        val rightHash = hashPlan(j.right, config)
-        val condHash  = hashJoinCriteria(j.cond, config)
+        val leftHash    = hashPlan(j.left, config)
+        val rightHash   = hashPlan(j.right, config)
+        val condHash    = hashJoinCriteria(j.cond, config)
         val childHashes =
           if config.normalizeCommutative && isCommutativeJoin(j.joinType) then
             Seq(leftHash, rightHash).sorted
           else
             Seq(leftHash, rightHash)
-        combineHash(
-          "Join",
-          j.joinType.toString.hashCode,
-          childHashes(0),
-          childHashes(1),
-          condHash
-        )
+        combineHash("Join", j.joinType.toString.hashCode, childHashes(0), childHashes(1), condHash)
 
       case u: Union =>
-        combineHash(
-          "Union",
-          hashPlan(u.left, config),
-          hashPlan(u.right, config)
-        )
+        combineHash("Union", hashPlan(u.left, config), hashPlan(u.right, config))
 
       case i: Intersect =>
-        combineHash(
-          "Intersect",
-          hashPlan(i.left, config),
-          hashPlan(i.right, config)
-        )
+        combineHash("Intersect", hashPlan(i.left, config), hashPlan(i.right, config))
 
       case e: Except =>
-        combineHash(
-          "Except",
-          hashPlan(e.left, config),
-          hashPlan(e.right, config)
-        )
+        combineHash("Except", hashPlan(e.left, config), hashPlan(e.right, config))
 
       // === Other relations ===
       case m: ModelScan =>
         combineHash(
           "ModelScan",
-          if config.ignoreAliases then 0 else m.name.fullName.hashCode,
+          if config.ignoreAliases then
+            0
+          else
+            m.name.fullName.hashCode
+          ,
           m.modelArgs.map(a => hashFunctionArg(a, config)).hashCode
         )
 
@@ -250,19 +273,28 @@ object StructuralHasher extends LogSupport:
         combineHash("AllColumns", a.nameExpr.fullName.hashCode)
 
       case p: NamedParameter =>
-        combineHash("NamedParameter", if config.ignoreIdentifiers then 0 else p.name.hashCode)
+        combineHash(
+          "NamedParameter",
+          if config.ignoreIdentifiers then
+            0
+          else
+            p.name.hashCode
+        )
 
       // === Arithmetic expressions ===
       case arith: ArithmeticBinaryExpr =>
         val leftHash  = hashExpression(arith.left, config)
         val rightHash = hashExpression(arith.right, config)
         // Normalize commutative operations (Add, Multiply)
-        val (lh, rh) = arith.exprType match
-          case BinaryExprType.Add | BinaryExprType.Multiply =>
-            if config.normalizeCommutative && leftHash > rightHash then (rightHash, leftHash)
-            else (leftHash, rightHash)
-          case _ =>
-            (leftHash, rightHash)
+        val (lh, rh) =
+          arith.exprType match
+            case BinaryExprType.Add | BinaryExprType.Multiply =>
+              if config.normalizeCommutative && leftHash > rightHash then
+                (rightHash, leftHash)
+              else
+                (leftHash, rightHash)
+            case _ =>
+              (leftHash, rightHash)
         combineHash("ArithmeticBinaryExpr", arith.exprType.toString.hashCode, lh, rh)
 
       // === Comparison expressions ===
@@ -278,11 +310,7 @@ object StructuralHasher extends LogSupport:
         combineHash("LessThan", hashExpression(l.left, config), hashExpression(l.right, config))
 
       case l: LessThanOrEq =>
-        combineHash(
-          "LessThanOrEq",
-          hashExpression(l.left, config),
-          hashExpression(l.right, config)
-        )
+        combineHash("LessThanOrEq", hashExpression(l.left, config), hashExpression(l.right, config))
 
       case g: GreaterThan =>
         combineHash("GreaterThan", hashExpression(g.left, config), hashExpression(g.right, config))
@@ -322,25 +350,24 @@ object StructuralHasher extends LogSupport:
         )
 
       case i: In =>
+        combineHash("In", hashExpression(i.a, config), hashInList(i.list, config))
+      case i: NotIn =>
+        combineHash("NotIn", hashExpression(i.a, config), hashInList(i.list, config))
+      case b: NotBetween =>
         combineHash(
-          "In",
-          hashExpression(i.a, config),
-          i.list.map(e => hashExpression(e, config)).hashCode
+          "NotBetween",
+          hashExpression(b.e, config),
+          hashExpression(b.a, config),
+          hashExpression(b.b, config)
         )
+      case l: NotLike =>
+        combineHash("NotLike", hashExpression(l.left, config), hashExpression(l.right, config))
 
       case l: Like =>
-        combineHash(
-          "Like",
-          hashExpression(l.left, config),
-          hashExpression(l.right, config)
-        )
+        combineHash("Like", hashExpression(l.left, config), hashExpression(l.right, config))
 
       case c: Cast =>
-        combineHash(
-          "Cast",
-          hashExpression(c.expr, config),
-          c.castType.toString.hashCode
-        )
+        combineHash("Cast", hashExpression(c.expr, config), c.castType.toString.hashCode)
 
       case f: FunctionApply =>
         combineHash(
@@ -361,7 +388,10 @@ object StructuralHasher extends LogSupport:
         combineHash(
           "SingleColumn",
           hashExpression(s.expr, config),
-          if config.ignoreAliases then 0 else s.nameExpr.fullName.hashCode
+          if config.ignoreAliases then
+            0
+          else
+            s.nameExpr.fullName.hashCode
         )
 
       case i: IfExpr =>
@@ -374,15 +404,26 @@ object StructuralHasher extends LogSupport:
 
       // === Default fallback ===
       case other =>
-        combineHash(other.getClass.getSimpleName)
+        // Include the children so that e.g. (a = 1) and (b = 1) are not hashed as the same
+        combineHash(
+          other.getClass.getSimpleName,
+          other.children.map(c => hashExpression(c, config)).hashCode
+        )
 
-  private def hashFunctionArg(arg: FunctionArg, config: HashConfig): Int =
-    combineHash(
-      "FunctionArg",
-      arg.name.map(_.hashCode).getOrElse(0),
-      hashExpression(arg.value, config),
-      arg.isDistinct.hashCode
-    )
+  private def hashInList(list: List[Expression], config: HashConfig): Int =
+    if config.ignoreLiterals && config.ignoreInListSize && list.nonEmpty &&
+      list.forall(_.isInstanceOf[Literal])
+    then
+      combineHash("LiteralList")
+    else
+      list.map(e => hashExpression(e, config)).hashCode
+
+  private def hashFunctionArg(arg: FunctionArg, config: HashConfig): Int = combineHash(
+    "FunctionArg",
+    arg.name.map(_.hashCode).getOrElse(0),
+    hashExpression(arg.value, config),
+    arg.isDistinct.hashCode
+  )
 
   private def hashAttribute(attr: Attribute, config: HashConfig): Int =
     attr match
@@ -390,27 +431,28 @@ object StructuralHasher extends LogSupport:
         combineHash(
           "SingleColumn",
           hashExpression(s.expr, config),
-          if config.ignoreAliases then 0 else s.nameExpr.fullName.hashCode
+          if config.ignoreAliases then
+            0
+          else
+            s.nameExpr.fullName.hashCode
         )
       case a: AllColumns =>
         combineHash("AllColumns", a.nameExpr.fullName.hashCode)
       case other =>
         hashExpression(other, config)
 
-  private def hashSortItem(item: SortItem, config: HashConfig): Int =
-    combineHash(
-      "SortItem",
-      hashExpression(item.sortKey, config),
-      item.ordering.map(_.toString.hashCode).getOrElse(0),
-      item.nullOrdering.map(_.toString.hashCode).getOrElse(0)
-    )
+  private def hashSortItem(item: SortItem, config: HashConfig): Int = combineHash(
+    "SortItem",
+    hashExpression(item.sortKey, config),
+    item.ordering.map(_.toString.hashCode).getOrElse(0),
+    item.nullOrdering.map(_.toString.hashCode).getOrElse(0)
+  )
 
-  private def hashWhenClause(clause: WhenClause, config: HashConfig): Int =
-    combineHash(
-      "WhenClause",
-      hashExpression(clause.condition, config),
-      hashExpression(clause.result, config)
-    )
+  private def hashWhenClause(clause: WhenClause, config: HashConfig): Int = combineHash(
+    "WhenClause",
+    hashExpression(clause.condition, config),
+    hashExpression(clause.result, config)
+  )
 
   private def hashJoinCriteria(criteria: JoinCriteria, config: HashConfig): Int =
     criteria match
@@ -423,12 +465,11 @@ object StructuralHasher extends LogSupport:
       case other =>
         combineHash(other.getClass.getSimpleName)
 
-  private def hashPivotKey(pivotKey: PivotKey, config: HashConfig): Int =
-    combineHash(
-      "PivotKey",
-      hashExpression(pivotKey.name, config),
-      pivotKey.values.map(v => hashExpression(v, config)).hashCode
-    )
+  private def hashPivotKey(pivotKey: PivotKey, config: HashConfig): Int = combineHash(
+    "PivotKey",
+    hashExpression(pivotKey.name, config),
+    pivotKey.values.map(v => hashExpression(v, config)).hashCode
+  )
 
   private def normalizeCommutative(
       left: Expression,
@@ -438,20 +479,29 @@ object StructuralHasher extends LogSupport:
     val lh = hashExpression(left, config)
     val rh = hashExpression(right, config)
     if config.normalizeCommutative then
-      if lh <= rh then (lh, rh) else (rh, lh)
+      if lh <= rh then
+        (lh, rh)
+      else
+        (rh, lh)
     else
       (lh, rh)
 
   private def isCommutativeJoin(joinType: JoinType): Boolean =
     joinType match
-      case JoinType.InnerJoin | JoinType.CrossJoin => true
-      case _                                       => false
+      case JoinType.InnerJoin | JoinType.CrossJoin =>
+        true
+      case _ =>
+        false
 
-  private def combineHash(parts: Any*): Int =
-    MurmurHash3.orderedHash(parts.map {
-      case s: String => s.hashCode
-      case i: Int    => i
-      case other     => other.hashCode
-    })
+  private def combineHash(parts: Any*): Int = MurmurHash3.orderedHash(
+    parts.map {
+      case s: String =>
+        s.hashCode
+      case i: Int =>
+        i
+      case other =>
+        other.hashCode
+    }
+  )
 
 end StructuralHasher

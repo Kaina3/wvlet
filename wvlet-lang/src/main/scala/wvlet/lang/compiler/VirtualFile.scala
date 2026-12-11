@@ -13,16 +13,10 @@
  */
 package wvlet.lang.compiler
 
-import wvlet.log.io.IOUtil
-
-import java.io.File
-import java.nio.file.Files
-import java.nio.file.Path
-import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 /**
-  * An abstraction over local files or files in remote GitHub repositories
+  * An abstraction over local files and in-memory sources
   */
 trait VirtualFile extends Ordered[VirtualFile]:
   /**
@@ -125,22 +119,6 @@ case class LocalFile(path: String) extends VirtualFile:
     else
       Nil
 
-/**
-  * TODO: Download GitHub archive to .cache/wvlet/repository/github/${owner}/${repo}/${ref} and
-  * provide file paths
-  * @param owner
-  * @param repo
-  * @param ref
-  */
-case class GitHubArchive(owner: String, repo: String, ref: String) extends VirtualFile:
-  def name: String                   = s"github:${owner}/${repo}@${ref}"
-  override def path: String          = s"https://github.com/${owner}/${repo}"
-  override def exists: Boolean       = ???
-  override def isDirectory: Boolean  = true
-  override def listFiles             = ???
-  override def lastUpdatedAt: Long   = ???
-  override def contentString: String = ???
-
 case class MemoryFile(path: String, contentString: String) extends VirtualFile:
   val lastUpdatedAt                 = System.currentTimeMillis()
   override def name: String         = path.split("/").last
@@ -156,24 +134,3 @@ case object EmptyFile extends VirtualFile:
   override def listFiles: List[VirtualFile] = Nil
   override def lastUpdatedAt: Long          = 0
   override def contentString: String        = ""
-
-/**
-  * A file in a resource folder or a jar file
-  * @param path
-  */
-case class FileInResource(path: String) extends VirtualFile:
-  val lastUpdatedAt: Long                   = System.currentTimeMillis()
-  override def name: String                 = path.split("/").last
-  override def exists: Boolean              = true
-  override def isDirectory: Boolean         = false
-  override def listFiles: List[VirtualFile] = Nil
-  override def contentString: String        = SourceIO.readAsString(path)
-
-case class URIResource(url: java.net.URI) extends VirtualFile:
-  val lastUpdatedAt: Long                   = System.currentTimeMillis()
-  override def name: String                 = url.getPath.split("/").last
-  override def path: String                 = url.getPath
-  override def exists: Boolean              = true
-  override def isDirectory: Boolean         = false
-  override def listFiles: List[VirtualFile] = Nil
-  override def contentString: String        = SourceIO.readAsString(url)

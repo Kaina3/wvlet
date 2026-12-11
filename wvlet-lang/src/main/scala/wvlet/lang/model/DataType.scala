@@ -25,7 +25,13 @@ import wvlet.lang.model.DataType.NamedType
 import wvlet.lang.model.DataType.PrimitiveType
 import wvlet.lang.model.DataType.TypeParameter
 import wvlet.lang.model.expr.NameExpr
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
+import wvlet.uni.msgpack.spi.Packer
+import wvlet.uni.msgpack.spi.Unpacker
+import wvlet.uni.msgpack.spi.ValueType
+import wvlet.uni.weaver.Weaver
+import wvlet.uni.weaver.WeaverConfig
+import wvlet.uni.weaver.WeaverContext
 
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -94,6 +100,17 @@ sealed abstract class RelationType(
   def fields: List[NamedType]
   def find(f: Name => Boolean): Option[NamedType] = fields.find(x => f(x.name))
 
+  /**
+    * True when [[fields]] lists only some of the columns, e.g., for a table with no known schema.
+    * Column operators such as exclude or rename then cannot expand to an explicit column list
+    */
+  def hasUnknownColumns: Boolean = false
+
+  /**
+    * The name of the relation whose columns are unknown, used in error messages
+    */
+  def unknownColumnSource: Option[String] = None
+
   override def bind(typeArgMap: Map[TypeName, DataType]): RelationType = this
 
   override def typeDescription: String =
@@ -112,6 +129,56 @@ object RelationType:
     // ULID.newULIDString
     s"_t${typeCount}"
 
+  /**
+    * The type of a column-preserving operator (add, exclude, rename, ...) that outputs `columns`
+    * from `input`. Stays open when the input columns are unknown
+    */
+  def projectColumns(columns: List[DataType.NamedType], input: RelationType): RelationType =
+    val name = Name.typeName(newRelationTypeName)
+    if input.hasUnknownColumns then
+      DataType.OpenProjectedType(name, columns, input)
+    else
+      DataType.ProjectedType(name, columns, input)
+
+  /**
+    * Find the relation visible as `name` (a table name or an alias) to an expression that reads
+    * `input`, e.g. `t` of `t.id` after `from A as t`. After a group by, the columns of the relation
+    * are arrays, except for the grouping keys
+    */
+  def findRelation(input: DataType, name: String): Option[RelationType] =
+    input match
+      case DataType.AliasedType(alias, base) =>
+        // An alias hides the names inside
+        Option.when(alias.name.equalsIgnoreCase(name))(base)
+      case DataType.ConcatType(_, inputs, _) =>
+        firstOf(inputs, name)
+      case RelationTypeList(_, inputs) =>
+        // The inputs of a join condition
+        firstOf(inputs, name)
+      case a: DataType.AggregationType =>
+        findRelation(a.valueType, name).map { r =>
+          val columns = r
+            .fields
+            .map { f =>
+              a.keyColumns
+                .find(_.isColumnOf(name, f.name))
+                .map(_.column)
+                .getOrElse(DataType.NamedType(f.name, DataType.ArrayType(f.dataType)))
+            }
+          DataType.SchemaType(None, r.typeName, columns)
+        }
+      case r: RelationType if r.typeName.name.equalsIgnoreCase(name) =>
+        Some(r)
+      case _ =>
+        None
+
+  private def firstOf(inputs: List[RelationType], name: String): Option[RelationType] = inputs
+    .iterator
+    .flatMap(findRelation(_, name))
+    .nextOption()
+
+end RelationType
+
 case class RelationTypeList(override val typeName: TypeName, inputRelationTypes: List[RelationType])
     extends RelationType(typeName, Nil):
   override def isResolved: Boolean = inputRelationTypes.forall(_.isResolved)
@@ -125,6 +192,40 @@ case class RelationTypeList(override val typeName: TypeName, inputRelationTypes:
   }
 
 object DataType extends LogSupport:
+  /**
+    * Serialize DataType as a single parseable string so that JSON/MessagePack round-trips preserve
+    * the concrete type (e.g., decimal(10,2), array(string), timestamp with time zone). Without
+    * this, derived weavers fall back to a structural encoding of the abstract class that degrades
+    * to a bare type name on read (#1891). `toString` is used because it keeps timestamp time-zone
+    * information, unlike `sqlExpr`; the trailing `?` that `typeDescription` appends for unresolved
+    * types is stripped before parsing.
+    */
+  given weaver: Weaver[DataType] =
+    new Weaver[DataType]:
+      override def pack(p: Packer, v: DataType, config: WeaverConfig): Unit =
+        if v == null then
+          p.packNil
+        else
+          p.packString(v.toString)
+
+      override def unpack(u: Unpacker, context: WeaverContext): Unit =
+        u.getNextValueType match
+          case ValueType.STRING =>
+            try
+              val s = u.unpackString
+              context.setObject(parse(s.stripSuffix("?")))
+            catch
+              case NonFatal(e) =>
+                context.setError(e)
+          case ValueType.NIL =>
+            u.unpackNil
+            context.setNull
+          case other =>
+            u.skipValue
+            context.setError(
+              IllegalArgumentException(s"Cannot convert ${other} to DataType, expected STRING")
+            )
+
   def parse(s: String): DataType =
     try
       if s == null || s.isEmpty then
@@ -137,6 +238,9 @@ object DataType extends LogSupport:
 
   private[lang] def parse(s: String, typeParams: List[TypeParameter]): DataType = DataTypeParser
     .parse(s, typeParams)
+
+  private[lang] def parseSqlType(s: String, typeParams: List[TypeParameter]): DataType =
+    DataTypeParser.parseSqlType(s, typeParams)
 
   def unapply(str: String): Option[DataType] = Try(parse(str)).toOption
 
@@ -153,6 +257,8 @@ object DataType extends LogSupport:
             "double"
       case StringType =>
         "varchar"
+      case DurationType =>
+        DurationType.sqlExpr
       case other =>
         other.typeName.toString.toLowerCase
 
@@ -231,6 +337,9 @@ object DataType extends LogSupport:
     override def isResolved: Boolean     = false
     override def fields: List[NamedType] = List.empty
 
+    override def hasUnknownColumns: Boolean          = true
+    override def unknownColumnSource: Option[String] = Some(fullName)
+
   case class AliasedType(alias: TypeName, baseType: RelationType)
       extends RelationType(baseType.typeName, Nil):
     override def toString = s"${alias}:=${baseType}"
@@ -239,6 +348,9 @@ object DataType extends LogSupport:
     override def typeDescription: String = typeName.name
     override def isResolved: Boolean     = baseType.isResolved
     override def resolved: RelationType  = baseType
+
+    override def hasUnknownColumns: Boolean          = baseType.hasUnknownColumns
+    override def unknownColumnSource: Option[String] = baseType.unknownColumnSource
 
   case class ProjectedType(
       override val typeName: TypeName,
@@ -250,15 +362,35 @@ object DataType extends LogSupport:
     override def isResolved: Boolean     = projectedColumns.forall(_.isResolved)
 
   /**
+    * The output of a column-preserving operator over an input with unknown columns: `knownColumns`
+    * plus the input's other, unknown columns
+    */
+  case class OpenProjectedType(
+      override val typeName: TypeName,
+      knownColumns: List[NamedType],
+      baseType: RelationType
+  ) extends RelationType(typeName, Nil):
+    override def fields: List[NamedType]             = knownColumns
+    override def isResolved: Boolean                 = knownColumns.forall(_.isResolved)
+    override def hasUnknownColumns: Boolean          = true
+    override def unknownColumnSource: Option[String] = baseType.unknownColumnSource
+    override def typeDescription: String             =
+      s"${typeName}(${(knownColumns.map(_.typeDescription) :+ "*").mkString(", ")})"
+
+  /**
     * Aggregateed record types: (key1, key2, ...) -> [record1*]
     * @param typeName
     * @param groupingKeyTypes
     * @param valueType
+    * @param keyColumns
+    *   the input columns that the keys read as is, e.g. `s` of `group by t.s as k`, which have one
+    *   value in each group
     */
   case class AggregationType(
       override val typeName: TypeName,
       groupingKeyTypes: List[NamedType],
-      valueType: RelationType
+      valueType: RelationType,
+      keyColumns: List[KeyColumn] = Nil
   ) extends RelationType(typeName, Nil):
 
     private lazy val aggregatedFields: List[NamedType] = valueType
@@ -269,17 +401,35 @@ object DataType extends LogSupport:
 
     override def find(f: Name => Boolean): Option[NamedType] =
       // Resolve aggregated fields as well
-      super.find(f).orElse(aggregatedFields.find(x => f(x.name)))
+      super
+        .find(f)
+        .orElse(keyColumns.map(_.column).find(x => f(x.name)))
+        .orElse(aggregatedFields.find(x => f(x.name)))
 
     override def fields: List[NamedType] =
       groupingKeyTypes :+ NamedType(Name.termName("_"), ArrayType(valueType))
 
     override def isResolved: Boolean = groupingKeyTypes.forall(_.isResolved) && valueType.isResolved
 
-  case class ConcatType(override val typeName: TypeName, inputTypes: List[RelationType])
-      extends RelationType(typeName, Nil):
+  /**
+    * An input column read as is by a grouping key, with the relation name it was qualified with
+    */
+  case class KeyColumn(relation: Option[String], column: NamedType):
+    def isColumnOf(relationName: String, columnName: Name): Boolean =
+      column.name == columnName && relation.forall(_.equalsIgnoreCase(relationName))
 
-    override def fields: List[NamedType] = inputTypes.flatMap(_.fields)
+  /**
+    * The columns of joined relations
+    * @param mergedColumns
+    *   the columns of a join on the same columns, which appear once
+    */
+  case class ConcatType(
+      override val typeName: TypeName,
+      inputTypes: List[RelationType],
+      mergedColumns: Option[List[NamedType]] = None
+  ) extends RelationType(typeName, Nil):
+
+    override def fields: List[NamedType] = mergedColumns.getOrElse(inputTypes.flatMap(_.fields))
     override def isResolved: Boolean     = inputTypes.forall(_.isResolved)
 
 //  /**
@@ -344,12 +494,6 @@ object DataType extends LogSupport:
 
     override def isResolved: Boolean = typeParams.forall(_.isResolved)
 
-  case class IntervalDayTimeType(from: String, to: String)
-      extends DataType(Name.typeName("interval"), Nil):
-    override def toString: String = s"interval from ${from} to ${to}"
-
-    override def isResolved: Boolean = true
-
   enum TimestampField:
     case TIME      extends TimestampField
     case TIMESTAMP extends TimestampField
@@ -388,6 +532,7 @@ object DataType extends LogSupport:
     StringType,
     JsonType,
     DateType,
+    DurationType,
     BinaryType
   )
 
@@ -407,7 +552,9 @@ object DataType extends LogSupport:
         "utf8"      -> StringType,
         "varbinary" -> BinaryType,
         "sql"       -> SQLExprType,
-        "timestamp" -> TimestampType(TimestampField.TIMESTAMP, withTimeZone = false)
+        "timestamp" -> TimestampType(TimestampField.TIMESTAMP, withTimeZone = false),
+        // DuckDB and PostgreSQL's short name for TIMESTAMP WITH TIME ZONE
+        "timestamptz" -> TimestampType(TimestampField.TIMESTAMP, withTimeZone = true)
       ).map { case (k, v) =>
         Name.typeName(k) -> v
       }
@@ -436,7 +583,12 @@ object DataType extends LogSupport:
 
   val knownTypeNames: Set[String] = (
     primitiveTypeTable.map(_._1.name) ++ knownGenericTypeNames.map(_.name) ++
-      Set("array", "map", "row", "struct")
+      // decimal and time are parsed with dedicated grammar rules, so they are not in the
+      // primitive type table, but they must not be mistaken for type variables when they
+      // appear nested in type parameters, e.g., array(decimal(10,2)). record has no dedicated
+      // grammar (it parses as GenericType), but recognizing the name keeps nested forms like
+      // array(record(int,string)) parseable
+      Set("array", "map", "row", "struct", "decimal", "time", "record")
   ).toSet
 
   def isKnownTypeName(s: String): Boolean = knownTypeNames.contains(s)
@@ -514,7 +666,15 @@ object DataType extends LogSupport:
         case _ =>
           throw IllegalArgumentException(s"Invalid DecimalType parameters (${precision}, ${scale})")
 
-  case object JsonType   extends PrimitiveType("json")
+  case object JsonType extends PrimitiveType("json")
+
+  /**
+    * A length of time, such as `'7 days':duration`. SQL engines call it INTERVAL, so SQL type names
+    * `interval` map here and generated SQL renders it as `interval`
+    */
+  case object DurationType extends PrimitiveType("duration"):
+    override def sqlExpr: String = "interval"
+
   case object BinaryType extends PrimitiveType("binary")
 
   case class ArrayType(elemType: DataType) extends DataType(Name.typeName("array"), List(elemType)):

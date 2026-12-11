@@ -1,13 +1,19 @@
 package wvlet.lang.api.v1.query
 
-import wvlet.airframe.ulid.ULID
 import wvlet.lang.api.SourceLocation
 import wvlet.lang.api.StatusCode
 
 import java.time.Instant
 
+/**
+  * The state of a submitted query.
+  *
+  * @param queryId
+  *   Server-issued id `yyyyMMdd_HHmmss_<seq>_<server>` (UTC creation time, per-server sequence,
+  *   server instance id), e.g. `20261127_155437_00042_x7k2p`
+  */
 case class QueryInfo(
-    queryId: ULID,
+    queryId: String,
     // For pagination
     pageToken: String,
     status: QueryStatus,
@@ -28,10 +34,12 @@ case class QueryInfo(
 case class QueryResult(
     schema: Seq[Column],
     rows: Seq[Seq[Any]],
-    actualTotalRows: Option[Int] = None
+    actualTotalRows: Option[Int] = None,
+    /** The query stopped early: it has more than `actualTotalRows` rows */
+    hasMoreRows: Boolean = false
 ):
   def totalRows: Int       = actualTotalRows.getOrElse(rows.size)
-  def isTruncated: Boolean = actualTotalRows.exists(_ >= rows.size)
+  def isTruncated: Boolean = hasMoreRows || totalRows > rows.size
 
 case class Column(name: String, typeName: String)
 

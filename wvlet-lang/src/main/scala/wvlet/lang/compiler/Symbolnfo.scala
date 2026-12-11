@@ -19,10 +19,12 @@ import Type.FunctionType
 import Type.PackageType
 import wvlet.lang.compiler.Symbol.NoSymbol
 import wvlet.lang.model.expr.Expression
+import wvlet.lang.model.plan.DefArg
 import wvlet.lang.model.plan.DefContext
 import wvlet.lang.model.plan.EmptyRelation
 import wvlet.lang.model.plan.LogicalPlan
-import wvlet.log.LogSupport
+import wvlet.lang.model.plan.Relation
+import wvlet.uni.log.LogSupport
 
 enum SymbolType:
   case Undefined
@@ -36,21 +38,25 @@ enum SymbolType:
   case Relation
   case Query
   case Expression
+  case PartialQueryDef
+  case FlowDef
 
 /**
-  * SymbolInfo is the result of resolving a name (Symbol) during the compilation phase.
+  * SymbolInfo is the result of resolving a name (Symbol) during the compilation phase. SymbolInfo
+  * is immutable: replacing the resolution result of a symbol (e.g., re-defining a model in REPL)
+  * assigns a new SymbolInfo to the Symbol instead of mutating the existing one
   *
   * @param symbol
   * @param owner
   * @param name
-  * @param dataType
+  * @param tpe
   */
 class SymbolInfo(
     val symbolType: SymbolType,
     val owner: Symbol,
     val symbol: Symbol,
     val name: Name,
-    private var _tpe: Type
+    val tpe: Type
 ):
   override def toString(): String =
     if owner.isDefined then
@@ -58,14 +64,17 @@ class SymbolInfo(
     else
       s"[${symbolType}] ${name}: ${tpe}"
 
-  private var _declScope: Scope | Null = null
-  def declScope: Scope                 = _declScope
-  def declScope_=(s: Scope): Unit      = _declScope = s
+  /**
+    * The scope of the symbols declared inside this symbol (e.g., models in a package, methods in a
+    * type definition)
+    */
+  def declScope: Scope = Scope.NoScope
 
-  def tpe: Type                    = _tpe
-  def withType(t: Type): this.type =
-    _tpe = t
-    this
+  /**
+    * The compilation unit where this symbol is defined. Symbols that are not tied to a single
+    * source definition (e.g., packages, builtin symbols) return CompilationUnit.empty
+    */
+  def compilationUnit: CompilationUnit = CompilationUnit.empty
 
   def dataType =
     tpe match
@@ -73,8 +82,6 @@ class SymbolInfo(
         t
       case _ =>
         DataType.UnknownType
-
-  def withDataType(d: DataType): this.type = withType(d)
 
   def findMember(name: Name): Symbol = NoSymbol
   def members: List[Symbol]          = Nil
@@ -89,7 +96,7 @@ class PackageSymbolInfo(
     override val tpe: PackageType,
     packageScope: Scope
 ) extends SymbolInfo(SymbolType.Package, owner, symbol, name, tpe):
-  this.declScope = packageScope
+  override def declScope: Scope = packageScope
 
   override def toString: String =
     if owner.isNoSymbol then
@@ -113,9 +120,10 @@ class TypeSymbolInfo(
     override val name: Name,
     tpe: DataType,
     override val typeParams: Seq[DataType],
-    typeScope: Scope
-) extends SymbolInfo(SymbolType.TypeDef, symbol, owner, name, tpe):
-  this.declScope = typeScope
+    typeScope: Scope,
+    override val compilationUnit: CompilationUnit
+) extends SymbolInfo(SymbolType.TypeDef, owner, symbol, name, tpe):
+  override def declScope: Scope = typeScope
 
   override def toString: String               = s"${owner}.${name}: ${dataType}"
   override def findMember(name: Name): Symbol = typeScope.lookupSymbol(name).getOrElse(NoSymbol)
@@ -127,10 +135,15 @@ case class MethodSymbolInfo(
     override val name: Name,
     ft: FunctionType,
     body: Option[Expression],
-    defContexts: List[DefContext]
+    defContexts: List[DefContext],
+    override val compilationUnit: CompilationUnit,
+    argDefaults: Map[TermName, Expression] = Map.empty
 ) extends SymbolInfo(SymbolType.MethodDef, owner, symbol, name, ft)
     with LogSupport:
   override def toString: String = s"${owner}.${name}: ${ft}"
+
+  /** True if the method can be called without arguments, i.e., every parameter has a default */
+  def isCallableWithoutArgs: Boolean = ft.args.forall(a => argDefaults.contains(a.name))
 
   def bind(typeArgMap: Map[TypeName, DataType]): MethodSymbolInfo =
     val newFT = ft.bind(typeArgMap)
@@ -141,17 +154,74 @@ case class ModelSymbolInfo(
     override val symbol: Symbol,
     override val name: Name,
     override val tpe: DataType,
-    compilationUnit: CompilationUnit
-) extends SymbolInfo(SymbolType.ModelDef, symbol, owner, name, tpe):
+    override val compilationUnit: CompilationUnit
+) extends SymbolInfo(SymbolType.ModelDef, owner, symbol, name, tpe):
   override def toString: String = s"model ${owner}.${name}: ${dataType}"
 
+/**
+  * Symbol info for partial query definitions. Partial queries are reusable query fragments (where,
+  * select, etc.) that can be applied via pipe.
+  *
+  * @param owner
+  *   The owning symbol (typically package)
+  * @param symbol
+  *   The symbol for this partial query
+  * @param name
+  *   The name of the partial query
+  * @param params
+  *   Parameters for the partial query
+  * @param body
+  *   The relation body (operators like Filter, Project, etc. with EmptyRelation as input)
+  * @param compilationUnit
+  *   The compilation unit where this is defined
+  */
+case class PartialQuerySymbolInfo(
+    override val owner: Symbol,
+    override val symbol: Symbol,
+    override val name: Name,
+    params: List[DefArg],
+    body: Relation,
+    override val compilationUnit: CompilationUnit
+) extends SymbolInfo(SymbolType.PartialQueryDef, owner, symbol, name, DataType.UnknownType):
+  override def toString: String = s"partial ${owner}.${name}(${params.map(_.name).mkString(", ")})"
+
+/**
+  * Symbol info for flow definitions. Flows are orchestration containers of stages that are
+  * triggered explicitly (run flow), by schedules, or by dependencies.
+  *
+  * @param owner
+  *   The owning symbol (typically package)
+  * @param symbol
+  *   The symbol for this flow
+  * @param name
+  *   The name of the flow
+  * @param compilationUnit
+  *   The compilation unit where this flow is defined
+  */
+case class FlowSymbolInfo(
+    override val owner: Symbol,
+    override val symbol: Symbol,
+    override val name: Name,
+    override val compilationUnit: CompilationUnit
+) extends SymbolInfo(SymbolType.FlowDef, owner, symbol, name, DataType.UnknownType):
+  override def toString: String = s"flow ${owner}.${name}"
+
+/**
+  * A name bound to an expression: a val, a for-loop variable, a lambda parameter, or an argument of
+  * a model
+  *
+  * @param isModelArgument
+  *   True for an argument in the context where GenSQL expands a model's body
+  */
 case class ValSymbolInfo(
     override val owner: Symbol,
     override val symbol: Symbol,
     override val name: Name,
     override val tpe: DataType,
-    expr: Expression
-) extends SymbolInfo(SymbolType.ValDef, Symbol.NoSymbol, symbol, name, tpe):
+    expr: Expression,
+    override val compilationUnit: CompilationUnit,
+    isModelArgument: Boolean = false
+) extends SymbolInfo(SymbolType.ValDef, owner, symbol, name, tpe):
   override def toString: String =
     tpe match
       case schemaType: DataType.SchemaType =>
@@ -163,23 +233,26 @@ case class ValSymbolInfo(
         s"bounded ${name}: ${dataType} = ${expr}"
 
 case class MultipleSymbolInfo(s1: SymbolInfo, s2: SymbolInfo)
-    extends SymbolInfo(s1.symbolType, s1.owner, s1.symbol, s1.name, s1.tpe)
+    extends SymbolInfo(s1.symbolType, s1.owner, s1.symbol, s1.name, s1.tpe):
+  override def compilationUnit: CompilationUnit = s1.compilationUnit
 
 case class RelationAliasSymbolInfo(
     override val owner: Symbol,
     override val symbol: Symbol,
     override val name: Name,
-    compilationUnit: CompilationUnit
+    override val compilationUnit: CompilationUnit
 ) extends SymbolInfo(SymbolType.Relation, owner, symbol, name, DataType.UnknownType)
 
 case class SavedRelationSymbolInfo(
     override val owner: Symbol,
     override val symbol: Symbol,
-    override val name: Name
+    override val name: Name,
+    override val compilationUnit: CompilationUnit
 ) extends SymbolInfo(SymbolType.Relation, owner, symbol, name, DataType.UnknownType)
 
 case class QuerySymbol(
     override val owner: Symbol,
     override val symbol: Symbol,
-    override val name: Name
+    override val name: Name,
+    override val compilationUnit: CompilationUnit
 ) extends SymbolInfo(SymbolType.Query, owner, symbol, name, DataType.UnknownType)

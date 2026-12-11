@@ -1,5 +1,8 @@
 name-template: 'v$RESOLVED_VERSION'
 tag-template: 'v$RESOLVED_VERSION'
+# This config is consumed by the autolabeler in
+# .github/workflows/issue-labeler.yml. Actual releases are produced by
+# .github/workflows/release.yml.
 categories:
   - title: '🔥 Breaking Changes'
     labels:

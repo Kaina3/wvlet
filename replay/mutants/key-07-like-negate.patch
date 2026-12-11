@@ -1,0 +1,11 @@
+--- a/wvlet-engine/src/main/scala/wvlet/lang/engine/expr/VExpr.scala
++++ b/wvlet-engine/src/main/scala/wvlet/lang/engine/expr/VExpr.scala
+@@ -924,7 +924,7 @@ case class LikeExpr(
+   // The escape character changes what the pattern matches: `'a!%' escape '!'` matches `a%` only
+   def sig: String =
+     val esc = escape.map(e => s",escape=${VExpr.valueSig(e.toString)}").getOrElse("")
+-    s"like(${child.sig},${VExpr.valueSig(pattern)},${negate},${caseInsensitive}${esc})"
++    s"like(${child.sig},${VExpr.valueSig(pattern)},${caseInsensitive}${esc})"
+ 
+   def id: ExprId = ExprId.of("like", ptype, (pattern, negate, caseInsensitive, escape), Seq(child))
+ 

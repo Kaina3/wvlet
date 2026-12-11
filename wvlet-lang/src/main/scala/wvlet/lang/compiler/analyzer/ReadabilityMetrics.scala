@@ -18,17 +18,15 @@ object ReadabilityMetrics:
       top_repeated: List[(String, Int)]
   )
 
-  case class Metrics(
-      DRY: Double,
-      SN: Double,
-      PR: Double,
-      JI: Double
-  )
+  case class Metrics(DRY: Double, SN: Double, PR: Double, JI: Double)
 
   private def clamp01(x: Double): Double =
-    if x < 0.0 then 0.0
-    else if x > 1.0 then 1.0
-    else x
+    if x < 0.0 then
+      0.0
+    else if x > 1.0 then
+      1.0
+    else
+      x
 
   /**
     * Compute SN/PR/JI from a LogicalPlan.
@@ -37,9 +35,9 @@ object ReadabilityMetrics:
     */
   def compute(plan: LogicalPlan): Metrics =
     val dry = computeDRY(plan)
-    val sn = computeSN(plan)
-    val pr = computePR(plan)
-    val ji = computeJI(plan)
+    val sn  = computeSN(plan)
+    val pr  = computePR(plan)
+    val ji  = computeJI(plan)
     Metrics(DRY = dry, SN = sn, PR = pr, JI = ji)
 
   // -----------------
@@ -49,11 +47,10 @@ object ReadabilityMetrics:
   /**
     * DRY = 1 - duplicates / total_nodes
     *
-    * duplicates: number of duplicated subplans (counting occurrences beyond the first)
-    * total_nodes: number of unique LogicalPlan nodes (by reference identity) in the plan
+    * duplicates: number of duplicated subplans (counting occurrences beyond the first) total_nodes:
+    * number of unique LogicalPlan nodes (by reference identity) in the plan
     */
-  def computeDRY(plan: LogicalPlan): Double =
-    computeDRYDebug(plan).DRY
+  def computeDRY(plan: LogicalPlan): Double = computeDRYDebug(plan).DRY
 
   def computeDRYDebug(plan: LogicalPlan, topK: Int = 10): DryDebug =
     // Collect unique LogicalPlan node instances to avoid double-counting shared nodes (DAG).
@@ -68,7 +65,13 @@ object ReadabilityMetrics:
 
     val total = nodes.size
     if total <= 0 then
-      DryDebug(DRY = 1.0, total_nodes = 0, duplicate_nodes = 0, distinct_subplans = 0, top_repeated = Nil)
+      DryDebug(
+        DRY = 1.0,
+        total_nodes = 0,
+        duplicate_nodes = 0,
+        distinct_subplans = 0,
+        top_repeated = Nil
+      )
     else
       val counts  = scala.collection.mutable.HashMap.empty[String, Int]
       val samples = scala.collection.mutable.HashMap.empty[String, String]
@@ -84,15 +87,18 @@ object ReadabilityMetrics:
       val duplicateNodes = counts.valuesIterator.map(c => Math.max(0, c - 1)).sum
       val dry            = clamp01(1.0 - (duplicateNodes.toDouble / total.toDouble))
 
-      val topRepeated =
-        counts.iterator
-          .collect { case (h, c) if c > 1 =>
+      val topRepeated = counts
+        .iterator
+        .collect {
+          case (h, c) if c > 1 =>
             val label = s"${samples.getOrElse(h, "?")}:${h.take(8)}"
             (label, c)
-          }
-          .toList
-          .sortBy { case (_, c) => -c }
-          .take(Math.max(0, topK))
+        }
+        .toList
+        .sortBy { case (_, c) =>
+          -c
+        }
+        .take(Math.max(0, topK))
 
       DryDebug(
         DRY = dry,
@@ -101,16 +107,19 @@ object ReadabilityMetrics:
         distinct_subplans = counts.size,
         top_repeated = topRepeated
       )
+    end if
+
+  end computeDRYDebug
 
   /**
     * Compute a "structural hash" for a LogicalPlan.
     *
     * Key insight for DRY differentiation:
-    * - Two subqueries with identical AST shape but different identifiers/literals
-    *   (e.g., `f_0ac1e IS NOT NULL` vs `f_7e62e IS NOT NULL`) should be considered
-    *   duplicates because they represent the SAME PATTERN.
-    * - We achieve this by normalizing identifiers and literals to placeholder tokens
-    *   before hashing, so only the structural skeleton matters.
+    *   - Two subqueries with identical AST shape but different identifiers/literals (e.g.,
+    *     `f_0ac1e IS NOT NULL` vs `f_7e62e IS NOT NULL`) should be considered duplicates because
+    *     they represent the SAME PATTERN.
+    *   - We achieve this by normalizing identifiers and literals to placeholder tokens before
+    *     hashing, so only the structural skeleton matters.
     */
   private def hashPlan(plan: LogicalPlan): String =
     // Cache hashes per node instance to avoid repeated hashing on shared nodes.
@@ -144,7 +153,8 @@ object ReadabilityMetrics:
 
         case lp: LogicalPlan =>
           val prev = cache.get(lp)
-          if prev != null then prev
+          if prev != null then
+            prev
           else
             val sig = productSignature(lp)
             val h   = sha256Hex(sig)
@@ -165,13 +175,12 @@ object ReadabilityMetrics:
 
     def productSignature(p: Product): String =
       val prefix = p.productPrefix
-      val parts = p.productIterator
-        .filterNot(_.isInstanceOf[Span])
-        .map(hashAny)
-        .mkString(",")
+      val parts  = p.productIterator.filterNot(_.isInstanceOf[Span]).map(hashAny).mkString(",")
       s"$prefix($parts)"
 
     hashAny(plan)
+
+  end hashPlan
 
   private def sha256Hex(s: String): String =
     val md = MessageDigest.getInstance("SHA-256")
@@ -205,10 +214,12 @@ object ReadabilityMetrics:
         case w: WithQuery =>
           // CTE definitions are treated as subqueries with half penalty.
           val ctePenalty =
-            w.queryDefs.map { qd =>
-              val d = depth + 1
-              (d.toDouble * 0.5) + traverseAny(qd.child, d, insideQuery = false)
-            }.sum
+            w.queryDefs
+              .map { qd =>
+                val d = depth + 1
+                (d.toDouble * 0.5) + traverseAny(qd.child, d, insideQuery = false)
+              }
+              .sum
           val bodyPenalty = traverseAny(w.queryBody, depth, insideQuery)
           ctePenalty + bodyPenalty
 
@@ -232,6 +243,8 @@ object ReadabilityMetrics:
 
     traverseAny(plan, depth = 0, insideQuery = false)
 
+  end subqueryPenalty
+
   // -----------------
   // PR (Predicate Readability)
   // -----------------
@@ -247,18 +260,17 @@ object ReadabilityMetrics:
       hasAnd: Boolean = false,
       hasOr: Boolean = false
   ):
-    def +(o: PredicateStats): PredicateStats =
-      PredicateStats(
-        numClauses = this.numClauses + o.numClauses,
-        numBoolOps = this.numBoolOps + o.numBoolOps,
-        maxDepth = Math.max(this.maxDepth, o.maxDepth),
-        hasNot = this.hasNot || o.hasNot,
-        functionCalls = this.functionCalls + o.functionCalls,
-        arithmeticOps = this.arithmeticOps + o.arithmeticOps,
-        nodeCount = this.nodeCount + o.nodeCount,
-        hasAnd = this.hasAnd || o.hasAnd,
-        hasOr = this.hasOr || o.hasOr
-      )
+    def +(o: PredicateStats): PredicateStats = PredicateStats(
+      numClauses = this.numClauses + o.numClauses,
+      numBoolOps = this.numBoolOps + o.numBoolOps,
+      maxDepth = Math.max(this.maxDepth, o.maxDepth),
+      hasNot = this.hasNot || o.hasNot,
+      functionCalls = this.functionCalls + o.functionCalls,
+      arithmeticOps = this.arithmeticOps + o.arithmeticOps,
+      nodeCount = this.nodeCount + o.nodeCount,
+      hasAnd = this.hasAnd || o.hasAnd,
+      hasOr = this.hasOr || o.hasOr
+    )
 
   def computePR(plan: LogicalPlan): Double =
     val filters = collectFilterExpressions(plan)
@@ -267,16 +279,15 @@ object ReadabilityMetrics:
     else
       val pc = predicateComplexity(filters)
       val ip = implicitPrecedenceRisk(filters)
-      val t = -(pc + ip)
+      val t  = -(pc + ip)
       val pr = 1.0 / (1.0 + Math.exp(-t))
       clamp01(pr)
 
   private def collectFilterExpressions(plan: LogicalPlan): List[Expression] =
     val buf = List.newBuilder[Expression]
 
-    plan.traverse {
-      case f: Filter =>
-        buf += f.filterExpr
+    plan.traverse { case f: Filter =>
+      buf += f.filterExpr
     }
 
     buf.result()
@@ -291,14 +302,20 @@ object ReadabilityMetrics:
     val c4 = 1.5
     val c5 = 3.0
 
-    val funcOpDensity =
-      (stats.functionCalls + stats.arithmeticOps).toDouble / Math.max(stats.nodeCount, 1)
+    val funcOpDensity = (stats.functionCalls + stats.arithmeticOps).toDouble /
+      Math.max(stats.nodeCount, 1)
 
     val rawPc =
       (c1 * stats.numClauses) +
         (c2 * stats.numBoolOps) +
-        (c3 * stats.maxDepth) +
-        (c4 * (if stats.hasNot then 1 else 0)) +
+        (c3 * stats.maxDepth) + (
+          c4 * (
+            if stats.hasNot then
+              1
+            else
+              0
+          )
+        ) +
         (c5 * funcOpDensity)
 
     // Normalize raw_pc to 0-1 range using empirical max=20.0 (same as Python)
@@ -328,7 +345,7 @@ object ReadabilityMetrics:
   private def summarizeExpr(e: Expression): PredicateStats =
     def loop(expr: Expression, depth: Int): PredicateStats =
       val childStats = expr.children.toList.map(ch => loop(ch, depth + 1))
-      val merged = childStats.foldLeft(PredicateStats())(_ + _)
+      val merged     = childStats.foldLeft(PredicateStats())(_ + _)
 
       val base =
         expr match
@@ -351,9 +368,14 @@ object ReadabilityMetrics:
             PredicateStats()
 
       // Every node contributes to nodeCount
-      (merged + base).copy(maxDepth = Math.max(merged.maxDepth, depth), nodeCount = merged.nodeCount + 1)
+      (merged + base).copy(
+        maxDepth = Math.max(merged.maxDepth, depth),
+        nodeCount = merged.nodeCount + 1
+      )
 
     loop(e, depth = 1)
+
+  end summarizeExpr
 
   // -----------------
   // JI (Join Intent Clarity)
@@ -366,13 +388,14 @@ object ReadabilityMetrics:
     else
       val J = joins.size.toDouble
 
-      val implicitJoins = joins.count(_.joinType == JoinType.ImplicitJoin).toDouble
+      val implicitJoins   = joins.count(_.joinType == JoinType.ImplicitJoin).toDouble
       val missingCriteria = joins.count(j => j.cond == NoJoinCriteria).toDouble
 
-      val (equi, total) = joins.foldLeft((0, 0)) { case ((eqAcc, totAcc), j) =>
-        val (eq, tot) = joinEquiStats(j.cond)
-        (eqAcc + eq, totAcc + tot)
-      }
+      val (equi, total) =
+        joins.foldLeft((0, 0)) { case ((eqAcc, totAcc), j) =>
+          val (eq, tot) = joinEquiStats(j.cond)
+          (eqAcc + eq, totAcc + tot)
+        }
 
       val equiRatio =
         if total > 0 then
@@ -380,20 +403,25 @@ object ReadabilityMetrics:
         else
           0.0
 
-      val pImpl = implicitJoins / J
+      val pImpl    = implicitJoins / J
       val pMissing = missingCriteria / J
-      val pOpaque = 1.0 - equiRatio
+      val pOpaque  = 1.0 - equiRatio
 
       val alpha = 0.4
-      val beta = 0.4
+      val beta  = 0.4
       val gamma = 0.2
 
       val penalty = (alpha * pImpl) + (beta * pMissing) + (gamma * pOpaque)
       clamp01(1.0 - penalty)
+    end if
+
+  end computeJI
 
   private def collectJoins(plan: LogicalPlan): List[Join] =
     val buf = List.newBuilder[Join]
-    plan.traverse { case j: Join => buf += j }
+    plan.traverse { case j: Join =>
+      buf += j
+    }
     buf.result()
 
   private def joinEquiStats(cond: JoinCriteria): (Int, Int) =
@@ -415,9 +443,10 @@ object ReadabilityMetrics:
   private def summarizeJoinExpr(e: Expression): JoinExprStats =
     def loop(x: Expression): JoinExprStats =
       val children = x.children.toList.map(loop)
-      val merged = children.foldLeft(JoinExprStats(0, 0)) { (a, b) =>
-        JoinExprStats(a.equiCount + b.equiCount, a.totalCount + b.totalCount)
-      }
+      val merged   =
+        children.foldLeft(JoinExprStats(0, 0)) { (a, b) =>
+          JoinExprStats(a.equiCount + b.equiCount, a.totalCount + b.totalCount)
+        }
 
       x match
         case Eq(_, _, _) =>
@@ -428,3 +457,5 @@ object ReadabilityMetrics:
           merged
 
     loop(e)
+
+end ReadabilityMetrics

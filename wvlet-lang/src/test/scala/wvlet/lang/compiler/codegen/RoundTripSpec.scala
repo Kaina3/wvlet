@@ -1,6 +1,6 @@
 package wvlet.lang.compiler.parser
 
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 import wvlet.lang.compiler.*
 import wvlet.lang.compiler.codegen.CodeFormatterConfig
 import wvlet.lang.compiler.codegen.SqlGenerator
@@ -14,7 +14,7 @@ import wvlet.lang.compiler.transform.RewriteExpr
   *   - parse the printed query again
   */
 abstract class RoundTripSpec(path: String, ignoredSpec: Map[String, String] = Map.empty)
-    extends AirSpec:
+    extends UniTest:
 
   for unit <- CompilationUnit.fromPath(path) do
     val specName = unit.relativeFilePath.replaceAll("/", ":")
@@ -54,6 +54,7 @@ end RoundTripSpec
 
 class RoundTripSpecBasic extends RoundTripSpec("spec/basic")
 class RoundTripSpecTPCH  extends RoundTripSpec("spec/tpch")
+class RoundTripSpecTPCDS extends RoundTripSpec("spec/tpcds")
 //class WvletRoundTripSpecSqlBasic
 //    extends RoundTripSpec(
 //      "spec/sql/basic",
@@ -66,7 +67,10 @@ class RoundTripSpecTPCH  extends RoundTripSpec("spec/tpch")
 class RoundTripSpecSqlBasic
     extends RoundTripSpec(
       "spec/sql/basic",
-      ignoredSpec = Map("row-map-types.sql" -> "Need to parse `type_name`[]")
+      ignoredSpec = Map(
+        "row-map-types.sql"           -> "Need to parse `type_name`[]",
+        "tablesample-unsupported.sql" -> "Sampling forms that are not parsed yet"
+      )
     )
 
 class RoundTripSpecSqlTPCH extends RoundTripSpec("spec/sql/tpc-h")

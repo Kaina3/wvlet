@@ -25,7 +25,7 @@ import wvlet.lang.compiler.ContextUtil.*
 import wvlet.lang.compiler.parser.TokenData
 import wvlet.lang.model.plan.LogicalPlan
 import wvlet.lang.model.Type.NoType
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * A base class for LogicalPlan and Expression
@@ -37,6 +37,24 @@ trait SyntaxTreeNode extends TreeNode with Product with LogSupport:
   private var _tpe: Type                       = NoType
   private var _comment: List[TokenData[?]]     = Nil
   private var _postComment: List[TokenData[?]] = Nil
+
+  private var _inSqlText: Boolean = false
+
+  /**
+    * Whether the node was parsed from a `sql"..."` text, whose offsets are in the text and not in a
+    * source file
+    */
+  def isInSqlText: Boolean = _inSqlText
+
+  /** Mark this node and the nodes under it as parsed from a `sql"..."` text */
+  def markInSqlText(): this.type =
+    collectAllNodes.foreach(_._inSqlText = true)
+    this
+
+  /** Mark this node alone, as one that replaces a node of a `sql"..."` text */
+  def withSqlTextMarkOf(n: SyntaxTreeNode): this.type =
+    _inSqlText ||= n._inSqlText
+    this
 
   def linePosition(using ctx: Context): LinePosition = ctx.sourceLocationAt(span).position
 
@@ -69,12 +87,22 @@ trait SyntaxTreeNode extends TreeNode with Product with LogSupport:
       }
     lst.result()
 
+  /**
+    * Copy the symbol, type, and comments of the given node into this node. This is the metadata
+    * half of replacing a node in the plan: when the source node is its symbol's definition tree,
+    * the definition link follows the replacement, so symbol.tree always points to the latest
+    * version of a rewritten definition. Copying a node that merely references the symbol (e.g. an
+    * identifier carrying the symbol of its definition) does not re-point the definition
+    */
   def copyMetadataFrom(t: SyntaxTreeNode): Unit =
     // Copy symbol, type, and comments
     _symbol = t._symbol
     _tpe = t._tpe
     _comment = t._comment
     _postComment = t._postComment
+    _inSqlText ||= t._inSqlText
+    if (_symbol ne Symbol.NoSymbol) && (_symbol.tree eq t) then
+      _symbol.tree = this
 
   def symbol: Symbol            = _symbol
   def symbol_=(s: Symbol): Unit = _symbol = s
@@ -111,10 +139,8 @@ trait SyntaxTreeNode extends TreeNode with Product with LogSupport:
       val newObj = getSingletonObject.getOrElse(newInstance(args*))
       newObj match
         case t: SyntaxTreeNode =>
-          if this.symbol.tree != null then
-            // Update the tree reference with the rewritten tree
-            this.symbol.tree = t
-          // Copy metadata to preserve symbol and comments
+          // Copy metadata to preserve symbol and comments, following the definition link when
+          // this node is the symbol's defining tree
           t.copyMetadataFrom(this)
         case _ =>
       newObj.asInstanceOf[this.type]

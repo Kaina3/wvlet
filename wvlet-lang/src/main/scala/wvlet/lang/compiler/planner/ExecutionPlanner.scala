@@ -26,6 +26,20 @@ object ExecutionPlanner extends Phase("execution-plan"):
       }
       ExecuteQuery(queryWithoutTests)
 
+    // Collect a trailing chain of test relations (in source order) and the tested relation below it
+    def collectTestChain(t: TestRelation): (List[TestRelation], Option[Relation]) =
+      val tests                               = List.newBuilder[TestRelation]
+      def iter(r: Relation): Option[Relation] =
+        r match
+          case tr: TestRelation =>
+            val ret = iter(tr.child)
+            tests += tr
+            ret
+          case other =>
+            Some(other)
+      val nonTestChild = iter(t)
+      (tests.result(), nonTestChild)
+
     def plan(l: LogicalPlan, evalQuery: Boolean): ExecutionPlan =
       l match
         case p: PackageDef =>
@@ -38,39 +52,50 @@ object ExecutionPlanner extends Phase("execution-plan"):
           ExecutionPlan(plans)
         case d: Debug =>
           val debugPlan = plan(d.debugExpr, evalQuery = true)
-          ExecuteDebug(d, debugPlan)
+          val plans     = List.newBuilder[ExecutionPlan]
+          plans += ExecuteDebug(d, debugPlan)
+          // A test after the block reads the block's input, which passes through
+          if evalQuery then
+            plans += queryExecutePlan(d)
+          ExecutionPlan(plans.result())
         case t: TestRelation =>
-          val plans = List.newBuilder[ExecutionPlan]
-          val tests = List.newBuilder[TestRelation]
-
-          def findNonTestRel(r: Relation): Option[Relation] =
-            r match
-              case tr: TestRelation =>
-                val ret = findNonTestRel(tr.child)
-                tests += tr
-                ret
-              case other =>
-                Some(other)
-          val nonTestChild = findNonTestRel(t.child)
-          tests += t
-
-          // For evaluating the test, need to evaluate the sub query
-          nonTestChild.foreach { c =>
-            plans += plan(c, evalQuery = true)
+          val (tests, nonTestChild) = collectTestChain(t)
+          val plans                 = List.newBuilder[ExecutionPlan]
+          // Execute the tested query only when its result is consumed: this test chain is the
+          // selected execution target, or the tests will read the result in a debug-run.
+          // Otherwise just recurse to plan nested test/debug statements
+          nonTestChild.foreach {
+            case save: Save if context.isDebugRun =>
+              // A save returns no rows: a test after it reads the saved query
+              plans += ExecuteSave(save, plan(save.inputRelation, evalQuery = true))
+            case c =>
+              plans += plan(c, evalQuery = evalQuery || context.isDebugRun)
           }
           if context.isDebugRun then
-            plans ++= tests.result().map(ExecuteTest(_))
+            plans ++= tests.map(ExecuteTest(_))
           ExecutionPlan(plans.result())
         case save: Save =>
           val queryPlan = plan(save.inputRelation, evalQuery = false)
           ExecuteSave(save, queryPlan)
         case q: Query =>
           val plans = List.newBuilder[ExecutionPlan]
-          if evalQuery then
-            plans += queryExecutePlan(q)
-
-          // Evaluate inner query, debug, and test expressions
-          plans += plan(q.child, false)
+          q.child match
+            case t: TestRelation if evalQuery && context.isDebugRun =>
+              // Trailing tests read this query's own result: plan nested test/debug statements
+              // first, run the (test-stripped) query once, then evaluate the trailing tests
+              // against that result — instead of executing the same query a second time
+              val (tests, nonTestChild) = collectTestChain(t)
+              nonTestChild.foreach { c =>
+                plans += plan(c, evalQuery = false)
+              }
+              plans += queryExecutePlan(q)
+              plans ++= tests.map(ExecuteTest(_))
+            case _ =>
+              // Evaluate inner query, debug, and test expressions first, so that the statement's
+              // own result comes last: CSV output and the server return the last table
+              plans += plan(q.child, false)
+              if evalQuery then
+                plans += queryExecutePlan(q)
           ExecutionPlan(plans.result())
         case r: Relation =>
           val plans = List.newBuilder[ExecutionPlan]
@@ -94,8 +119,27 @@ object ExecutionPlanner extends Phase("execution-plan"):
           ExecutionPlan(plans.result())
         case c: Command =>
           ExecuteCommand(c)
+        // DDL executes only for Wvlet sources. SQL files (spec/sql corpora) keep their
+        // historical parse-only planning: many contain engine-specific DDL forms that are
+        // not runnable on the active engine
+        case d: DDL if !unit.sourceFile.isSQL =>
+          ExecuteDDL(d)
+        case t: Truncate if !unit.sourceFile.isSQL =>
+          ExecuteDDL(t)
         case v: ValDef =>
           ExecuteValDef(v)
+        case f: ForLoop =>
+          // Each body statement is a top-level statement of its iteration
+          val bodyPlans = f.body.map(stmt => plan(stmt, evalQuery = true)).filter(!_.isEmpty)
+          ExecuteFor(f, ExecutionPlan(bodyPlans))
+        case t: TransactionBlock =>
+          val bodyPlans = t.body.map(stmt => plan(stmt, evalQuery = true)).filter(!_.isEmpty)
+          ExecuteTransaction(t, ExecutionPlan(bodyPlans))
+        case f: FlowDef if f eq targetPlan =>
+          // A flow runs only when its definition is the directly selected target statement.
+          // Flow definitions embedded in a compilation unit are declarations and do not run on
+          // whole-file execution; they are triggered explicitly, by schedules, or by dependencies
+          ExecuteFlow(f)
         case other =>
           if context.isContextCompilationUnit then
             trace(s"Unsupported logical plan: ${other}")

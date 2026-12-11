@@ -13,7 +13,12 @@
  */
 package wvlet.lang.compiler.typer
 
+import wvlet.lang.api.WvletLangException
 import wvlet.lang.compiler.Context
+import wvlet.lang.compiler.MethodSymbolInfo
+import wvlet.lang.compiler.Symbol
+import wvlet.lang.compiler.ValSymbolInfo
+import wvlet.lang.compiler.analyzer.FunctionInliner
 import wvlet.lang.model.plan.*
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.Type
@@ -23,6 +28,7 @@ import wvlet.lang.model.Type.ImportType
 import wvlet.lang.model.Type.PackageType
 import wvlet.lang.model.Type.FunctionType
 import wvlet.lang.model.DataType
+import wvlet.lang.model.RelationType
 import wvlet.lang.model.DataType.*
 
 /**
@@ -36,9 +42,33 @@ object TyperRules:
   /**
     * All typing rules for expressions
     */
-  def exprRules(using ctx: Context): PartialFunction[Expression, Expression] =
+  def exprRules(using ctx: Context): PartialFunction[Expression, Expression] = (
     literalRules orElse identifierRules orElse binaryOpRules orElse castRules orElse
-      caseExprRules orElse dotRefRules orElse functionApplyRules
+      caseExprRules orElse interpolatedStringRules orElse parenRules orElse arrayAccessRules orElse
+      dotRefRules orElse functionApplyRules orElse materializeStructuralTypeRules
+  ) andThen materializeStructuralType
+
+  /**
+    * Record a structurally computed dataType in the tpe field so that tpe becomes the
+    * authoritative, per-node type record (the first step of unifying the two fields, #71 / issue
+    * #392). Applies to nodes with a structural dataType override (e.g. SingleColumn delegating to
+    * its expression) that no dedicated typing rule covers yet
+    */
+  private def materializeStructuralType(e: Expression): Expression =
+    if !e.isTyped then
+      val dt = e.dataType
+      if dt.isResolved then
+        e.tpe = dt
+    e
+
+  /**
+    * Catch-all rule so that the materialization above runs for expression classes that no dedicated
+    * typing rule matches
+    */
+  private def materializeStructuralTypeRules: PartialFunction[Expression, Expression] = {
+    case e: Expression =>
+      e
+  }
 
   /**
     * All typing rules for relations. Sets tpe field from relationType.
@@ -78,17 +108,88 @@ object TyperRules:
     * Rules for typing identifiers
     */
   def identifierRules(using ctx: Context): PartialFunction[Expression, Expression] = {
+    case w: Wildcard =>
+      // A wildcard (*) selects the full input row, so it carries the input relation type
+      if ctx.inputType.isResolved then
+        w.tpe = ctx.inputType
+      w
+
     case id: Identifier =>
-      // Look up symbol from scope, imports, and global scope
+      // Look up symbol from scope, imports, and global scope. The lookup runs on every typing
+      // pass on purpose: a later pass may see a scope-local definition (e.g., a relation alias
+      // entered during typing) that must shadow a previously attached global symbol
+      def isFunctionDef(sym: Symbol): Boolean =
+        !sym.isCompleting && sym.symbolInfo.isInstanceOf[MethodSymbolInfo]
+      // Direct columns of the input relation, or virtual columns resolved through
+      // RelationType.find (e.g. aggregated array columns of a GroupBy input)
+      def inputColumn = ctx
+        .inputType
+        .fields
+        .find(_.name.name == id.unquotedValue)
+        .orElse(ctx.inputType.find(_.name == id.fullName))
+      // GenSQL puts the arguments in place of the names in a model's body before the body is typed
+      // again, so a name left there isn't one of them. A relation stays, as the name of its rows
+      def isModelArgument(sym: Symbol): Boolean =
+        !sym.isCompleting && (
+          sym.symbolInfo match
+            case v: ValSymbolInfo =>
+              v.isModelArgument && !v.dataType.isInstanceOf[RelationType]
+            case _ =>
+              false
+        )
+      // Only types of values: a null, any, or an unbound A says no more than the argument does
+      def hasKnownType(t: DataType): Boolean =
+        t match
+          case AnyType | NullType =>
+            false
+          case _: PrimitiveType | _: DecimalType | _: TimestampType =>
+            t.isResolved
+          case ArrayType(elemType) =>
+            hasKnownType(elemType)
+          case FixedSizeArrayType(elemType, _) =>
+            hasKnownType(elemType)
+          case MapType(keyType, valueType) =>
+            hasKnownType(keyType) && hasKnownType(valueType)
+          case _ =>
+            false
       ctx.findSymbolByName(id.toTermName) match
         case Some(sym) =>
-          id.symbol = sym // Attach symbol for named reference
-          id.tpe = sym.dataType
-          id
+          val shadowingColumn =
+            if isFunctionDef(sym) then
+              inputColumn
+            else if isModelArgument(sym) then
+              // Whatever the parameters of the models that read this one are called
+              inputColumn.filter(c => hasKnownType(c.dataType))
+            else
+              None
+          shadowingColumn match
+            case Some(column) =>
+              // A column of the input relation shadows a function definition of the same
+              // name: a bare identifier in a query denotes the column (function calls use
+              // parentheses), so an imported engine function named like a column (e.g. age)
+              // must not steal its typing
+              id.tpe = column.dataType
+              id
+            case None =>
+              id.symbol = sym // Attach symbol for named reference
+              // A reference to a function definition carries the full function signature
+              // (not a DataType), so an enclosing FunctionApply can take its return type
+              id.tpe =
+                if sym.isCompleting then
+                  // The symbol's own completion is running (e.g. a self-referencing
+                  // definition), so its type is not known yet
+                  DataType.UnknownType
+                else
+                  sym.symbolInfo match
+                    case m: MethodSymbolInfo =>
+                      m.ft
+                    case info =>
+                      info.dataType
+              id
 
         case None =>
           // Check input relation for column
-          ctx.inputType.fields.find(_.name.name == id.unquotedValue) match
+          inputColumn match
             case Some(field) =>
               id.tpe = field.dataType
               id
@@ -96,193 +197,180 @@ object TyperRules:
               // Unresolved identifier
               id.tpe = ErrorType(s"Unresolved identifier: ${id.unquotedValue}")
               id
+      end match
   }
 
   /**
-    * Rules for typing binary operations
+    * Rules for typing unary and binary operators. The result types come from the pure functions
+    * below, which the Lean model in formal/WvletFormal/Typer/Operators.lean mirrors
     */
   def binaryOpRules(using ctx: Context): PartialFunction[Expression, Expression] = {
-    // Arithmetic binary expressions
+    // A sign prefix (e.g. -5) keeps the numeric type of its operand
+    case op: ArithmeticUnaryExpr =>
+      op.tpe = unaryType(op.child.tpe)
+      op
     case op: ArithmeticBinaryExpr =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-
-      op.tpe =
-        (op.exprType, leftTpe, rightTpe) match
-          // Integer arithmetic
-          case (_, IntType, IntType) =>
-            IntType
-          case (_, LongType, LongType) =>
-            LongType
-          case (_, FloatType, FloatType) =>
-            FloatType
-          case (_, DoubleType, DoubleType) =>
-            DoubleType
-
-          // Mixed numeric types - promote to larger type
-          case (_, IntType, LongType) | (_, LongType, IntType) =>
-            LongType
-          case (_, IntType | LongType, DoubleType) | (_, DoubleType, IntType | LongType) =>
-            DoubleType
-          case (_, IntType | LongType, FloatType) | (_, FloatType, IntType | LongType) =>
-            FloatType
-          case (_, FloatType, DoubleType) | (_, DoubleType, FloatType) =>
-            DoubleType
-
-          // String concatenation for Add
-          case (BinaryExprType.Add, StringType, StringType) =>
-            StringType
-
-          // Type error
-          case _ =>
-            ErrorType(s"Type error in ${op.exprType}: $leftTpe ${op.exprType} $rightTpe")
-
+      op.tpe = arithmeticType(op.exprType, op.left.tpe, op.right.tpe)
       op
-
-    // Comparison operators - require comparable types
     case op: Eq =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-      // Equality is allowed for any types (including null checks)
-      op.tpe = BooleanType
+      op.tpe = equalityType(op.left.tpe, op.right.tpe)
       op
-
     case op: NotEq =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-      // Inequality is allowed for any types (including null checks)
-      op.tpe = BooleanType
+      op.tpe = equalityType(op.left.tpe, op.right.tpe)
       op
-
     case op: LessThan =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-      op.tpe =
-        (leftTpe, rightTpe) match
-          // Numeric comparisons
-          case (
-                IntType | LongType | FloatType | DoubleType,
-                IntType | LongType | FloatType | DoubleType
-              ) =>
-            BooleanType
-          // String comparisons
-          case (StringType, StringType) =>
-            BooleanType
-          // Same types (for custom types that support ordering)
-          case (l, r) if l == r && l != BooleanType =>
-            BooleanType
-          // NoType means untyped yet - allow it
-          case (NoType, _) | (_, NoType) =>
-            BooleanType
-          // Propagate errors
-          case (e: ErrorType, _) =>
-            e
-          case (_, e: ErrorType) =>
-            e
-          // Type mismatch
-          case _ =>
-            ErrorType(s"Cannot compare $leftTpe < $rightTpe: incompatible types")
+      op.tpe = comparisonType("<", op.left.tpe, op.right.tpe)
       op
-
     case op: LessThanOrEq =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-      op.tpe =
-        (leftTpe, rightTpe) match
-          case (
-                IntType | LongType | FloatType | DoubleType,
-                IntType | LongType | FloatType | DoubleType
-              ) =>
-            BooleanType
-          case (StringType, StringType) =>
-            BooleanType
-          case (l, r) if l == r && l != BooleanType =>
-            BooleanType
-          case (NoType, _) | (_, NoType) =>
-            BooleanType
-          case (e: ErrorType, _) =>
-            e
-          case (_, e: ErrorType) =>
-            e
-          case _ =>
-            ErrorType(s"Cannot compare $leftTpe <= $rightTpe: incompatible types")
+      op.tpe = comparisonType("<=", op.left.tpe, op.right.tpe)
       op
-
     case op: GreaterThan =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-      op.tpe =
-        (leftTpe, rightTpe) match
-          case (
-                IntType | LongType | FloatType | DoubleType,
-                IntType | LongType | FloatType | DoubleType
-              ) =>
-            BooleanType
-          case (StringType, StringType) =>
-            BooleanType
-          case (l, r) if l == r && l != BooleanType =>
-            BooleanType
-          case (NoType, _) | (_, NoType) =>
-            BooleanType
-          case (e: ErrorType, _) =>
-            e
-          case (_, e: ErrorType) =>
-            e
-          case _ =>
-            ErrorType(s"Cannot compare $leftTpe > $rightTpe: incompatible types")
+      op.tpe = comparisonType(">", op.left.tpe, op.right.tpe)
       op
-
     case op: GreaterThanOrEq =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-      op.tpe =
-        (leftTpe, rightTpe) match
-          case (
-                IntType | LongType | FloatType | DoubleType,
-                IntType | LongType | FloatType | DoubleType
-              ) =>
-            BooleanType
-          case (StringType, StringType) =>
-            BooleanType
-          case (l, r) if l == r && l != BooleanType =>
-            BooleanType
-          case (NoType, _) | (_, NoType) =>
-            BooleanType
-          case (e: ErrorType, _) =>
-            e
-          case (_, e: ErrorType) =>
-            e
-          case _ =>
-            ErrorType(s"Cannot compare $leftTpe >= $rightTpe: incompatible types")
+      op.tpe = comparisonType(">=", op.left.tpe, op.right.tpe)
       op
-
-    // Logical operators
     case op: And =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-
-      op.tpe =
-        (leftTpe, rightTpe) match
-          case (BooleanType, BooleanType) =>
-            BooleanType
-          case _ =>
-            ErrorType(s"Type error in AND: expected boolean operands, got $leftTpe AND $rightTpe")
-
+      op.tpe = logicalType("AND", op.left.tpe, op.right.tpe)
       op
-
     case op: Or =>
-      val leftTpe  = op.left.tpe
-      val rightTpe = op.right.tpe
-
-      op.tpe =
-        (leftTpe, rightTpe) match
-          case (BooleanType, BooleanType) =>
-            BooleanType
-          case _ =>
-            ErrorType(s"Type error in OR: expected boolean operands, got $leftTpe OR $rightTpe")
-
+      op.tpe = logicalType("OR", op.left.tpe, op.right.tpe)
       op
   }
+
+  /**
+    * The result type of a sign prefix (e.g. -5): the type of its operand
+    */
+  def unaryType(childTpe: Type): Type = childTpe
+
+  /**
+    * The result type of an arithmetic binary expression `leftTpe op rightTpe`. The stages run in a
+    * fixed order so that no later rule can hide an earlier one: operand errors propagate, then an
+    * operand that is not typed yet defers the result, and only then do the value rules apply. The
+    * Lean model proves that the result does not depend on operand order and that numeric arithmetic
+    * types as [[TypeInference.unify]]
+    */
+  def arithmeticType(op: BinaryExprType, leftTpe: Type, rightTpe: Type): Type =
+    (op, leftTpe, rightTpe) match
+      // Propagate operand errors
+      case (_, e: ErrorType, _) =>
+        e
+      case (_, _, e: ErrorType) =>
+        e
+      // Operands not typed yet (untyped, unresolved, or a function reference, which is a def
+      // symbol rather than a value type) - defer
+      case _ if isDeferredOperand(leftTpe) || isDeferredOperand(rightTpe) =>
+        NoType
+      // Numeric arithmetic promotes to the wider type; NULL takes the other operand's type
+      case (_, l, r) if isNumericOrNull(l) && isNumericOrNull(r) =>
+        TypeInference.unify(l, r)
+      // Decimal arithmetic: the smallest decimal holding both operands
+      case (_, l: DecimalType, r: DecimalType) =>
+        decimalLub(l, r)
+      case (_, d: DecimalType, r) if isNumericOrNull(r) =>
+        d
+      case (_, l, d: DecimalType) if isNumericOrNull(l) =>
+        d
+      // String concatenation for Add: a string operand absorbs the other side, which is
+      // coerced to string (see RewriteExpr.RewriteStringConcat)
+      case (BinaryExprType.Add, StringType, _) | (BinaryExprType.Add, _, StringType) =>
+        StringType
+      // Type error between two resolved, incompatible operand types
+      case _ =>
+        ErrorType(s"Type error in ${op}: ${leftTpe} ${op} ${rightTpe}")
+
+  /**
+    * The largest decimal precision of the supported engines
+    */
+  private inline val maxDecimalPrecision = 38
+
+  private def isNumericOrNull(t: Type): Boolean =
+    t match
+      case IntType | LongType | FloatType | DoubleType | NullType =>
+        true
+      case _ =>
+        false
+
+  /**
+    * An operand whose type is not known yet, so the operator result has to wait for it
+    */
+  private def isDeferredOperand(t: Type): Boolean =
+    t match
+      case _: Type.FunctionType =>
+        true
+      case other =>
+        // NoType, unresolved data types, and type variables
+        !other.isResolved
+
+  /**
+    * The smallest decimal holding both operands: the larger scale and the larger number of integer
+    * digits, capped at 38 digits (past the cap, integer digits are given up)
+    */
+  private def decimalLub(l: DecimalType, r: DecimalType): DecimalType =
+    (l.precision, l.scale, r.precision, r.scale) match
+      case (IntConstant(p1), IntConstant(s1), IntConstant(p2), IntConstant(s2)) =>
+        val scale         = s1.max(s2)
+        val integerDigits = (p1 - s1).max(p2 - s2).max(0)
+        DecimalType.of((integerDigits + scale).min(maxDecimalPrecision), scale)
+      case _ =>
+        // Unreachable: a resolved decimal has constant precision and scale
+        l
+
+  /**
+    * The result type of `=` and `!=`: equality is allowed for any types (including null checks)
+    */
+  def equalityType(leftTpe: Type, rightTpe: Type): Type = BooleanType
+
+  /**
+    * The result type of an ordering comparison (`<`, `<=`, `>`, `>=`, named by `opName`)
+    */
+  def comparisonType(opName: String, leftTpe: Type, rightTpe: Type): Type =
+    (leftTpe, rightTpe) match
+      // Propagate operand errors first: ErrorType is not resolved, so the deferral below would
+      // otherwise turn an error operand into a boolean
+      case (e: ErrorType, _) =>
+        e
+      case (_, e: ErrorType) =>
+        e
+      // Numeric comparisons
+      case (
+            IntType | LongType | FloatType | DoubleType | _: DecimalType,
+            IntType | LongType | FloatType | DoubleType | _: DecimalType
+          ) =>
+        BooleanType
+      // String comparisons
+      case (StringType, StringType) =>
+        BooleanType
+      // Same types (for custom types that support ordering)
+      case (l, r) if l == r && l != BooleanType =>
+        BooleanType
+      // Operands not typed yet (untyped, unresolved such as unknown columns, unbound generic
+      // type parameters, or pre-inlining aggregation shorthands, or a function reference): a
+      // comparison is boolean whatever they turn out to be
+      case _ if isDeferredOperand(leftTpe) || isDeferredOperand(rightTpe) =>
+        BooleanType
+      case _ =>
+        ErrorType(s"Cannot compare ${leftTpe} ${opName} ${rightTpe}: incompatible types")
+
+  /**
+    * The result type of a logical operator (`AND` or `OR`, named by `opName`)
+    */
+  def logicalType(opName: String, leftTpe: Type, rightTpe: Type): Type =
+    (leftTpe, rightTpe) match
+      // Propagate operand errors first, so that an untyped operand cannot hide them
+      case (e: ErrorType, _) =>
+        e
+      case (_, e: ErrorType) =>
+        e
+      case (BooleanType, BooleanType) =>
+        BooleanType
+      // Operands not typed yet (untyped, unresolved, or a function reference) - defer
+      case _ if isDeferredOperand(leftTpe) || isDeferredOperand(rightTpe) =>
+        NoType
+      case _ =>
+        ErrorType(
+          s"Type error in ${opName}: expected boolean operands, got ${leftTpe} ${opName} ${rightTpe}"
+        )
 
   /**
     * Rules for typing Cast expressions
@@ -319,33 +407,96 @@ object TyperRules:
   }
 
   /**
-    * Rules for typing DotRef expressions (field access)
+    * Rule for typing string interpolations. An s"..." interpolation always yields a string, while
+    * sql"..." fragments have no statically known type
+    */
+  def interpolatedStringRules(using ctx: Context): PartialFunction[Expression, Expression] = {
+    case s: InterpolatedString if s.prefix.fullName == "s" =>
+      s.tpe = StringType
+      s
+  }
+
+  /**
+    * Rule for propagating the child type through parenthesized expressions
+    */
+  def parenRules(using ctx: Context): PartialFunction[Expression, Expression] = {
+    case p: ParenthesizedExpression =>
+      if p.child.dataType.isResolved then
+        p.tpe = p.child.dataType
+      else if p.child.isTyped then
+        p.tpe = p.child.tpe
+      p
+  }
+
+  /**
+    * Rule for element access: xs[i] has the element type of an array, and m[k] the value type of a
+    * map, e.g. this[__wv_i] in the DuckDB variant of zip_with
+    */
+  def arrayAccessRules(using ctx: Context): PartialFunction[Expression, Expression] = {
+    case a: ArrayAccess =>
+      a.arrayExpr.dataType match
+        case DataType.ArrayType(elemType) if elemType.isResolved =>
+          a.tpe = elemType
+        case DataType.MapType(_, valueType) if valueType.isResolved =>
+          a.tpe = valueType
+        case _ =>
+          ()
+      a
+  }
+
+  /**
+    * Rules for typing DotRef expressions: field access on a schema-typed qualifier, or a method
+    * reference (e.g. {{{x.to_double}}}) typed by the method's declared return type. Typing a method
+    * reference lets an enclosing call resolve its qualifier type without inlining the reference
     */
   def dotRefRules(using ctx: Context): PartialFunction[Expression, Expression] = {
     case dotRef: DotRef =>
-      val qualifierType = dotRef.qualifier.tpe
-      val fieldName     = dotRef.name.leafName
+      val qualifierType =
+        (dotRef.qualifier, dotRef.qualifier.tpe) match
+          case (id: Identifier, _: (ErrorType | Type.FunctionType)) =>
+            // Not a column: the qualifier may name a relation in the input, which hides a function
+            RelationType.findRelation(ctx.inputType, id.unquotedValue).getOrElse(id.tpe)
+          case (_, t) =>
+            t
+      val fieldName = dotRef.name.leafName
+
+      // Typing is best-effort: an ambiguous method reference (e.g. same-named defs in multiple
+      // types with a still-unresolved qualifier) is not a type, not a user error. The inlining
+      // path reports real ambiguity with a proper source location
+      def methodReturnType: Option[DataType] =
+        try
+          FunctionInliner.findFunctionDef(dotRef).map(_.ft.returnType).filter(_.isResolved)
+        catch
+          case _: WvletLangException =>
+            None
 
       qualifierType match
-        case schema: SchemaType =>
+        case schema: RelationType =>
           // Look up field in schema
           schema.fields.find(_.name.name == fieldName) match
             case Some(field) =>
               dotRef.tpe = field.dataType
             case None =>
-              dotRef.tpe = ErrorType(s"Field $fieldName not found in schema")
+              dotRef.tpe = methodReturnType.getOrElse(
+                ErrorType(s"Field $fieldName not found in schema")
+              )
 
         case NoType =>
-          // Qualifier not typed yet, keep as NoType
-          dotRef.tpe = NoType
+          // Qualifier not typed yet; a method reference may still resolve from the legacy
+          // dataType of the qualifier
+          methodReturnType.foreach { t =>
+            dotRef.tpe = t
+          }
 
         case _: ErrorType =>
-          // Propagate error from qualifier
-          dotRef.tpe = qualifierType
+          // Propagate error from qualifier unless this is a method reference
+          dotRef.tpe = methodReturnType.getOrElse(qualifierType)
 
         case _ =>
-          // If qualifier has been typed and is not a SchemaType, it's a type error
-          dotRef.tpe = ErrorType(s"Type ${qualifierType} does not support field access via '.'")
+          // A non-schema qualifier supports method references (e.g. primitive methods)
+          dotRef.tpe = methodReturnType.getOrElse(
+            ErrorType(s"Type ${qualifierType} does not support field access via '.'")
+          )
 
       dotRef
   }
@@ -355,19 +506,46 @@ object TyperRules:
     */
   def functionApplyRules(using ctx: Context): PartialFunction[Expression, Expression] = {
     case funcApply: FunctionApply =>
+      // A call whose base is a plain function name passed through to the database engine
+      // (e.g. count(*), regexp_matches(...)) is typed from the builtin signature table. The
+      // base name itself is typed as a function type of the builtin signature. Method-style
+      // calls of builtins (e.g. x.lower()) have a DotRef base and are looked up by the member
+      // name
+      def builtinReturnType: Option[DataType] =
+        funcApply.base match
+          case id: Identifier =>
+            BuiltinFunctions
+              .returnTypeOf(id.fullName, funcApply.args)
+              .map { ret =>
+                id.tpe = FunctionType(id.toTermName, Nil, ret, Nil)
+                ret
+              }
+          case d: DotRef =>
+            BuiltinFunctions.returnTypeOf(d.name.leafName, funcApply.args)
+          case _ =>
+            None
+
       // The type of a function application is the function's return type
       funcApply.base.tpe match
         case ft: Type.FunctionType =>
           funcApply.tpe = ft.returnType
+        case dt: DataType if dt.isResolved && funcApply.base.isInstanceOf[DotRef] =>
+          // A method reference typed by dotRefRules carries its declared return type, which
+          // is also the type of applying it
+          funcApply.tpe = dt
         case NoType =>
           // Base not typed yet
-          funcApply.tpe = NoType
+          builtinReturnType.foreach { t =>
+            funcApply.tpe = t
+          }
         case et: ErrorType =>
-          // Propagate error from base
-          funcApply.tpe = et
+          // Propagate error from base unless this is a known builtin function
+          funcApply.tpe = builtinReturnType.getOrElse(et)
         case other =>
           // Not a function type
-          funcApply.tpe = ErrorType(s"Cannot apply non-function type ${other}")
+          funcApply.tpe = builtinReturnType.getOrElse(
+            ErrorType(s"Cannot apply non-function type ${other}")
+          )
       funcApply
   }
 
