@@ -8,9 +8,7 @@ sidebar_label: CLI Reference
 
 This page provides a comprehensive reference for all Wvlet CLI commands.
 
-:::note
-The `wv` command is a shortcut available in the REPL environment. For all other contexts, use the full `wvlet` command.
-:::
+`wvlet` is the single command of every distribution (npm, Homebrew, and the release packages). `wvlet` with no arguments on a terminal opens the [REPL](repl.md); in a pipe or a script it prints the version. `wv` is an alias of `wvlet repl`. Commands marked *JVM CLI* need the [Homebrew or release-package `wvlet`](install.md#homebrew-recommended); the npm `wvlet` doesn't have them yet.
 
 ## Global Options
 
@@ -25,10 +23,19 @@ wvlet [global options] <command> [command options]
 | `-h, --help` | Display help message |
 | `--version` | Display version |
 | `--debug` | Enable debug logging |
-| `-l <level>` | Set log level (ERROR, WARN, INFO, DEBUG, TRACE) |
+| `-l, --loglevel <level>` | Set log level (error, warn, info, debug, trace) |
 | `-L <pattern>=<level>` | Set log level for specific class patterns |
-| `--profile <name>` | Use a specific connection profile |
-| `-w <path>` | Set working directory |
+
+`compile`, `to_wvlet`, `run`, and `repl` share these options:
+
+| Option | Description |
+|--------|-------------|
+| `-w <path>` | Working folder (default: current folder) |
+| `-f, --file <path>` | Read the query from a file |
+| `-t, --target <type>` | Engine: `wvlet` (default for `run` and `repl`), `duckdb` (default dialect for `compile`), `trino`, `snowflake`, ... |
+| `-p, --profile <name>` | Use a connection profile from `~/.wvlet/profiles.json` |
+| `--catalog <name>`, `--schema <name>` | Override the default engine's catalog and schema |
+| `--strict` | Fail compilation on typing errors (`compile`, `to_wvlet`, `run`) |
 
 ## Commands
 
@@ -48,6 +55,7 @@ wvlet compile [options] [query]
 | `-t, --target <type>` | Target database type (duckdb, trino) |
 | `--catalog <name>` | Use specific catalog |
 | `--schema <name>` | Use specific schema |
+| `--strict` | Fail compilation on typing errors |
 
 **Examples:**
 
@@ -63,6 +71,120 @@ wvlet compile -f query.wv --target trino
 
 ```
 
+### `wvlet catalog import`
+
+*JVM CLI.* Import database table schemas as Wvlet type definitions, and engine functions as Wvlet
+function definitions, for offline query validation.
+See [Importing Database Catalogs](./catalog-import.md).
+
+```bash
+wvlet catalog import [options]
+```
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `--profile <name>` | Profile to connect with |
+| `--catalog <name>` | Catalog to import (default: profile catalog) |
+| `--schema <name>` | Import only the specified schema |
+| `--path <folder>` | Output folder (default: `catalog`) |
+| `--no-functions` | Skip importing engine functions |
+
+**Examples:**
+
+```bash
+# Import all schemas of the profile's catalog
+wvlet catalog import --profile production
+
+# Import a single schema
+wvlet catalog import --profile production --schema sales
+```
+
+### L-Store databases {#lstore-commands}
+
+The `wvlet catalog` commands from `compact-catalog` on take an L-Store database folder, or its `s3://`, `gs://`, or `az://` URI. For an `s3://` database, their `--profile <name>` names an AWS profile, not a wvlet profile as in `catalog import`: the profile in `~/.aws/config` (SSO profiles too), as `with profile:` does in a query; without it, the AWS environment and default profile are used.
+
+```bash
+wvlet catalog check s3://my-bucket/warehouse/prod --profile analytics
+```
+
+### `wvlet catalog compact-catalog`
+
+Compact an L-Store database's catalog at its latest version: move the statistics of the data files written since the last compaction into a root, and print the root's version, the tables it rewrote, and the rows of `system.roots`. It changes no query result and no data file, and it is the same as `call compact_catalog()` in a query. `wvlet catalog compact` is a deprecated alias, removed in the next release. It works on every CLI (JVM, npm, and native). See [L-Store](../engines/wvlet-engine-lstore.md#compaction).
+
+```bash
+wvlet catalog compact-catalog data/prod
+```
+
+### `wvlet catalog rewrite-files`
+
+Merge the small data files (under 32 MB) of an L-Store table, or of every table when none is given, into larger ones, sorted by the table's `rewrite.sort_by` property when it has one, and print each table's files and bytes before and after. It commits a new version, and it is the same as `call rewrite_files()` in a query. It works on every CLI (JVM, npm, and native). See [L-Store](../engines/wvlet-engine-lstore.md#rewrite-files).
+
+```bash
+wvlet catalog rewrite-files data/prod events
+```
+
+### `wvlet catalog export-iceberg`
+
+Write a read-only Iceberg view of an L-Store table, at its latest version or at `--at <version>`, under `iceberg/<table>/` in the database, pointing at the table's data files, and print where it is. DuckDB (`iceberg_scan`), Trino, Spark, and Snowflake can then read the table. It is the same as `call export_iceberg()` in a query. It works on every CLI (JVM, npm, and native). See [L-Store](../engines/wvlet-engine-lstore.md#iceberg-export).
+
+```bash
+wvlet catalog export-iceberg data/prod orders
+wvlet catalog export-iceberg data/prod orders --at 120
+```
+
+### `wvlet catalog check`
+
+Check an L-Store database: the log's checksums and versions, every data file and partition set its versions name (each exists, with the size and checksum the catalog records), and each root, on every branch. It prints the latest version and state hash of each branch and any issues, and fails when it finds one. It only reads, and it is the same as `call check()` in a query. It works on every CLI (JVM, npm, and native). See [L-Store](../engines/wvlet-engine-lstore.md#check).
+
+```bash
+wvlet catalog check data/prod
+```
+
+### `wvlet catalog expire`
+
+Expire the versions of an L-Store database that its retention policy no longer keeps (7 days by default, set with `call set_retention(...)`), delete the data files and partition sets that no retained version reads and the garbage older than 3 days, and print the oldest readable version and, per table, the versions expired and the files and bytes deleted. It is the same as `call expire()` in a query, and works on every CLI (JVM, npm, and native). See [L-Store](../engines/wvlet-engine-lstore.md#retention-and-expiry).
+
+```bash
+wvlet catalog expire data/prod
+```
+
+### `wvlet catalog remove-orphans`
+
+Remove the garbage of an L-Store database that is older than 3 days: data files and partition sets no version names (left by failed or discarded writes), stale staged changes of transaction blocks, the logs and roots of dropped branches, superseded roots, and old retention records. It prints the files and bytes deleted, the staged changes discarded, and the dropped branches removed. `wvlet catalog expire` does this too; this command skips expiring versions. It is the same as `call remove_orphans()` in a query, and works on every CLI (JVM, npm, and native). See [L-Store](../engines/wvlet-engine-lstore.md#garbage-collection).
+
+```bash
+wvlet catalog remove-orphans data/prod
+```
+
+### `wvlet skill`
+
+Print or install the AI-agent skill embedded in this wvlet version, so coding agents read syntax that matches the installed compiler. `install`, `list`, and `remove` accept `-a, --agent` (`claude`, `codex`, `pi`; default all), `-g, --global`, `--dir`, `--force`, and `--json`; `remove` also takes `--yes` and `--dry-run`. See [Wvlet for AI Agents](../for-ai-agents.md).
+
+```bash
+wvlet skill                          # SKILL.md
+wvlet skill syntax                   # references/syntax.md (also models, testing, cli)
+wvlet skill files                    # list the files
+wvlet skill install                  # install for Claude Code, Codex, and Pi in this project
+wvlet skill install -a claude -g     # install for Claude Code in ~/.claude/skills
+wvlet skill install --dir tools      # install into tools/wvlet/
+wvlet skill list                     # show installs and whether they are current
+wvlet skill remove -a codex --yes    # remove what wvlet installed (--dry-run to preview)
+```
+
+### `wvlet install`
+
+*JVM CLI.* Install the JDBC driver of the DuckDB or Snowflake connector, which `wvlet` otherwise downloads the first time a query uses the connector, or the GPU accelerator's cudf (Linux with an NVIDIA GPU). With no name, list them and whether they are installed. The npm `wvlet` accepts the command and says it needs the JVM CLI. See [Adding DuckDB or Snowflake](./install.md#adding-duckdb-or-snowflake) and [GPU Executor](../engines/wvlet-engine-gpu.md#running-it).
+
+```bash
+wvlet install duckdb
+wvlet install snowflake
+wvlet install gpu                        # the cudf build for this machine's CPU and CUDA version
+wvlet install gpu --classifier cuda12    # or cuda13, cuda12-arm64, cuda13-arm64
+wvlet install
+```
+
 ### `wvlet run`
 
 Run Wvlet queries and display results.
@@ -76,11 +198,13 @@ wvlet run [options] [query]
 | Option | Description |
 |--------|-------------|
 | `-f, --file <path>` | Run queries from a file |
-| `-t, --target <type>` | Target database type |
-| `--catalog <name>` | Use specific catalog |
-| `--schema <name>` | Use specific schema |
-| `--format <type>` | Output format (table, json, csv, tsv) |
-| `--limit <n>` | Limit result rows |
+| `-t, --target <type>` | Engine to run on: `wvlet` (the in-process [wvlet engine](../engines/wvlet-engine.md), default without `--profile`), duckdb, trino |
+| `-p, --profile <name>` | Run with a connection profile |
+| `--catalog <name>`, `--schema <name>` | Override the default engine's catalog and schema |
+| `--format <type>` | Output format: `box` (default, the first 40 rows; on the wvlet engine, results of more than 10,000 rows are not counted to the end) or `csv` (every row of the last result) |
+| `--host`, `--port`, `--user`, `--https` | Connect to a Trino coordinator, or with `-t wvlet` to a remote [wvlet server](remote-server.md). Passwords and tokens come from the profile only |
+
+A failed `test` assertion or statement makes `wvlet run` exit with status 1 after printing all results.
 
 **Examples:**
 
@@ -91,40 +215,82 @@ wvlet run "from users select count(*)"
 # Run from file
 wvlet run -f queries/report.wv
 
-# Run with specific format
-wvlet run -f query.wv --format json
-
-# Run with row limit
-wvlet run "from large_table select *" --limit 1000
+# Print the result as CSV
+wvlet run -f query.wv --format csv
 ```
 
-### `wvlet ui`
+### `wvlet repl`
 
-Start the Wvlet Web UI server.
+Start the interactive [REPL](repl.md). A bare `wvlet` on a terminal does the same.
 
 ```bash
-wvlet ui [options]
+wvlet repl [-p <profile>] [-t <engine>] [-c <command>] [-f <file>]
+```
+
+`-c` runs a command and exits, `-f` runs the commands in a file and exits.
+
+### `wvlet build`
+
+Build materialized models in dependency order. The npm and Native `wvlet` build one model at a time; see [Model Pipelines](../syntax/model-pipelines.md) for what only the JVM CLI does.
+
+```bash
+wvlet build [options]
 ```
 
 **Options:**
 
 | Option | Description |
 |--------|-------------|
-| `-p, --port <port>` | Server port (default: 8080) |
-| `--host <host>` | Server host (default: localhost) |
-| `--no-browser` | Don't open browser automatically |
+| `-w <folder>` | Project folder with .wv files (default: current folder) |
+| `-s, --select <selectors>` | Models to build, comma-separated: `m`, `m+` (with downstream), `+m` (with upstream) |
+| `--dry-run` | Print the build order and SQL without running anything |
+| `-p, --profile <name>` | Profile to use |
+| `-t, --target <engine>` | Engine to use without a profile: `wvlet` (default), `duckdb`, ... |
+| `--catalog <name>`, `--schema <name>` | Context catalog and schema |
+| `--run-store <type>` | *JVM CLI.* Store of run records: `file` (default), `sqlite`, or `postgres` |
 
 **Examples:**
 
 ```bash
-# Start UI on default port
-wvlet ui
+# Build every materialized model
+wvlet build
 
-# Start on custom port
-wvlet ui --port 9000
+# Build a model and everything downstream of it
+wvlet build -s stg_orders+
+```
 
-# Start without opening browser
-wvlet ui --no-browser
+### `wvlet server`
+
+*JVM CLI.* Start the wvlet server: it runs queries for remote clients and serves the [web UI](./ui.md). It needs JDK 25 or later, which Homebrew and the platform packages bundle.
+
+```bash
+wvlet server [options]
+```
+
+**Options:**
+
+| Option | Description |
+|--------|-------------|
+| `-p, --port <port>` | Server port (default: 9090) |
+| `--open` | Open the web UI in a browser (macOS) |
+| `--tpch` | Load small demo TPC-H tables |
+| `--auth-token <token>` | Require this bearer token on RPC requests (or set `WVLET_SERVER_TOKEN`) |
+| `--max-running-queries <n>` | Queries running at once; others wait in the queue (default: half the CPUs) |
+| `--max-queued-queries <n>` | Queries waiting to run; submissions past it fail with `RESOURCE_EXHAUSTED` (default: 1000). See [Remote Wvlet Server](./remote-server.md#query-queue-and-logs) |
+| `--max-query-memory <size>` | Memory one wvlet-engine query may hold, e.g. `2GB`, before it fails with `RESOURCE_EXHAUSTED` (default: no limit) |
+| `--memory-pool-size <size>` | Memory wvlet-engine queries may hold together before queued queries wait (default: 70% of the heap) |
+| `--low-memory-killer-delay <duration>` | How long wvlet-engine queries may stay over the memory pool size, with more than one running, before the one holding the most memory fails with `RESOURCE_EXHAUSTED`, e.g. `10s` or `off` (default: `5s`) |
+| `--allow-remote <prefix>` | Let queries read remote files under this prefix, e.g. `s3://bucket/sales/` or `https://data.example.com/`. Repeatable (default: nothing remote). See [Remote files](./remote-server.md#remote-files) |
+| `--allow-driver-install` | Let queries install a missing JDBC driver (DuckDB, Snowflake) on first use (default: off). See [Adding DuckDB or Snowflake](./install.md#adding-duckdb-or-snowflake) |
+
+**Examples:**
+
+```bash
+# Start the server on the default port 9090
+wvlet server
+
+# Start on a custom port and open the web UI
+wvlet server --port 9000 --open
 ```
 
 
@@ -132,26 +298,41 @@ wvlet ui --no-browser
 
 ### Profile Configuration
 
-Create profiles in `~/.wvlet/config.yml`:
+Create profiles in `~/.wvlet/profiles.json` (parsed as JSONC: comments and trailing
+commas are allowed, and `${ENV_VAR}` references are expanded from the environment).
+A profile describes a working environment with one or more named connectors; the
+connector marked `"default": true` (or the first one) is the engine queries run on:
 
-```yaml
-profiles:
-  default:
-    type: duckdb
-    database: ":memory:"
-  
-  local_duckdb:
-    type: duckdb
-    database: /path/to/database.db
-  
-  production:
-    type: trino
-    host: trino.example.com
-    port: 8080
-    catalog: production
-    schema: analytics
-    user: myuser
+```jsonc
+{
+  "profiles": [
+    {
+      "name": "local",
+      "connectors": [
+        { "name": "duckdb", "type": "duckdb", "catalog": "memory", "schema": "main" }
+      ]
+    },
+    {
+      "name": "production",
+      "connectors": [
+        {
+          "name": "trino",
+          "type": "trino",
+          "default": true,
+          "host": "trino.example.com:8080",
+          "catalog": "production",
+          "schema": "analytics",
+          "user": "myuser",
+          "password": "${TRINO_PASSWORD}"
+        },
+        { "name": "local", "type": "duckdb", "catalog": "memory", "schema": "main" }
+      ]
+    }
+  ]
+}
 ```
+
+A connector's `properties` also tune queries that read several connectors: `maxRemoteRows`, `shipRows`, `shipMaxRows`, `shipMaxBytes`, `stagingSchema`, and `copyMaxRows` (see [Federated Queries](federated-queries-reference.md#connector-properties)).
 
 Use profiles with `--profile` option:
 
@@ -166,20 +347,21 @@ wvlet run -f query.wv --profile production
 | `WVLET_HOME` | Wvlet home directory (default: ~/.wvlet) |
 | `WVLET_LOG_LEVEL` | Default log level |
 | `WVLET_DB_TYPE` | Default database type |
+| `WVLET_NO_DRIVER_INSTALL` | Set to `1` to stop downloading a missing JDBC driver on first use |
+| `WVLET_DRIVER_DIR` | Where JDBC drivers are installed (default: ~/.wvlet/drivers) |
+| `WVLET_MAVEN_REPO` | Maven Central mirror for JDBC driver downloads |
+| `WVLET_FEDERATION_DISABLED` | Comma-separated steps of [federated queries](federated-queries-reference.md#turn-steps-off) to turn off, e.g. `federation_ship_small_side` |
 
-## Command Shortcuts
+## The `wv` alias
 
-The `wv` command is a shortcut for the Wvlet REPL:
+`wv` is an alias of `wvlet repl`, kept for existing scripts. It takes the same options:
 
 ```bash
-# Start REPL
+# Start the REPL (same as a bare `wvlet` on a terminal)
 wv
 
-# Run REPL command
-wv "from users select count(*)"
-
-# Access other wvlet commands through wv
-wv compile -f query.wv
+# Run one command and exit
+wv -c "from users select count(*)"
 ```
 
 ## Examples
@@ -193,8 +375,8 @@ wvlet compile -f query.wv
 # 2. Run queries against database
 wvlet run -f query.wv
 
-# 3. Start UI for interactive development
-wvlet ui
+# 3. Start the server and its web UI for interactive development
+wvlet server --open
 ```
 
 ### CI/CD Pipeline Example

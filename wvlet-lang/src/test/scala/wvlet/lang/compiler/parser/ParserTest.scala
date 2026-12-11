@@ -13,13 +13,18 @@
  */
 package wvlet.lang.compiler.parser
 
+import wvlet.lang.api.StatusCode
+import wvlet.lang.api.WvletLangException
 import wvlet.lang.compiler.CompilationUnit
+import wvlet.lang.compiler.codegen.WvletGenerator
+import wvlet.lang.model.plan.CallTool
+import wvlet.lang.model.plan.Import
 import wvlet.lang.model.plan.PackageDef
 import wvlet.lang.model.plan.TableRef
 import wvlet.lang.model.plan.Query
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 
-class ParserTest extends AirSpec:
+class ParserTest extends UniTest:
   test("parse package") {
     val p = WvletParser(CompilationUnit.fromWvletString("""package org.app.example
         |from A
@@ -33,9 +38,81 @@ class ParserTest extends AirSpec:
     }
   }
 
+  test("should reject import with a remote from source") {
+    val p = WvletParser(
+      CompilationUnit.fromWvletString("""import example.* from "github.com/wvlet/example"""")
+    )
+    val e = intercept[WvletLangException] {
+      p.parse()
+    }
+    e.statusCode shouldBe StatusCode.SYNTAX_ERROR
+    e.getMessage shouldContain "is not supported"
+  }
+
+  test("should parse a from query on the line after an import") {
+    val p = WvletParser(CompilationUnit.fromWvletString("""import example.*
+        |from adults
+        |""".stripMargin))
+    val plan = p.parse()
+    plan shouldMatch { case p: PackageDef =>
+      p.statements shouldMatch { case List(_: Import, Query(t: TableRef, _)) =>
+        t.name.fullName shouldBe "adults"
+      }
+    }
+  }
+
   test("parse json scan") {
     val p = WvletParser(CompilationUnit.fromWvletString("""-- sample query
         |from 'sample.json'""".stripMargin))
     val plan = p.parse()
     debug(plan)
   }
+
+  test("should parse a call statement with named tool arguments") {
+    val p = WvletParser(
+      CompilationUnit.fromWvletString(
+        """call slack.post_message(channel: '#reports', text: 'hello')"""
+      )
+    )
+    val plan = p.parse()
+    debug(plan)
+    plan shouldMatch { case p: PackageDef =>
+      p.statements shouldMatch { case List(Query(c: CallTool, _)) =>
+        c.qualifier.map(_.fullName) shouldBe Some("slack")
+        c.toolName.fullName shouldBe "post_message"
+        c.args.flatMap(_.name.map(_.name)) shouldBe List("channel", "text")
+      }
+    }
+  }
+
+  test("should parse a call statement with no arguments followed by query operators") {
+    val p = WvletParser(CompilationUnit.fromWvletString("""call slack.refresh()
+        |select status""".stripMargin))
+    val plan = p.parse()
+    debug(plan)
+    var found = false
+    plan.traverse { case c: CallTool =>
+      found = true
+      c.args shouldBe Nil
+    }
+    found shouldBe true
+  }
+
+  test("should parse a call statement without a qualifier as a call on the current database") {
+    val p = WvletParser(CompilationUnit.fromWvletString("""call compact()"""))
+    p.parse() shouldMatch { case p: PackageDef =>
+      p.statements shouldMatch { case List(Query(c: CallTool, _)) =>
+        c.qualifier shouldBe None
+        c.toolName.fullName shouldBe "compact"
+      }
+    }
+  }
+
+  test("should print call statements with and without a qualifier") {
+    def print(q: String): String =
+      WvletGenerator().print(ParserPhase.parseOnly(CompilationUnit.fromWvletString(q))).trim
+    print("call compact()") shouldBe "call compact()"
+    print("call prod.compact()") shouldBe "call prod.compact()"
+  }
+
+end ParserTest

@@ -1,0 +1,712 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine.catalog
+
+import wvlet.lang.api.StatusCode
+import wvlet.lang.engine.vector.*
+import wvlet.uni.io.IO
+import wvlet.uni.log.LogSupport
+import wvlet.uni.cloud.parquet.ColumnBatch
+import wvlet.uni.cloud.parquet.ColumnVector
+import wvlet.uni.cloud.parquet.Parquet
+import wvlet.uni.cloud.parquet.ParquetBatchWriter
+import wvlet.uni.cloud.parquet.ParquetField
+import wvlet.uni.cloud.parquet.ParquetSchema
+import wvlet.uni.cloud.parquet.ParquetType
+import wvlet.uni.cloud.parquet.ParquetWriteOptions
+import wvlet.uni.cloud.parquet.format.CompressionCodec
+import wvlet.uni.cloud.parquet.format.LogicalType
+import wvlet.uni.cloud.parquet.format.PhysicalType
+import wvlet.uni.cloud.parquet.format.TimeUnit
+
+import java.math.BigDecimal as JBigDecimal
+import java.nio.charset.StandardCharsets
+
+/** The file formats the engine writes */
+enum DataFileFormat:
+  case Parquet,
+    Csv,
+    Tsv,
+    JsonLines,
+    Iceberg
+
+object DataFileFormat:
+  /** The format of a path by its extension, or by an explicit `format` option */
+  def of(path: String, format: Option[String] = None): DataFileFormat =
+    format.map(_.toLowerCase) match
+      case Some("parquet") =>
+        Parquet
+      case Some("csv") =>
+        Csv
+      case Some("tsv") =>
+        Tsv
+      case Some("json" | "jsonl" | "ndjson") =>
+        JsonLines
+      case Some("iceberg") =>
+        Iceberg
+      case Some(other) =>
+        throw StatusCode.NOT_IMPLEMENTED.newException(s"Unsupported file format: ${other}")
+      case None =>
+        val lower = path.toLowerCase
+        if lower.endsWith(".parquet") then
+          Parquet
+        else if lower.endsWith(".csv") then
+          Csv
+        else if lower.endsWith(".tsv") then
+          Tsv
+        else if lower.endsWith(".json") || lower.endsWith(".jsonl") || lower.endsWith(".ndjson")
+        then
+          JsonLines
+        else
+          throw StatusCode
+            .NOT_IMPLEMENTED
+            .newException(
+              s"Unsupported file to write: ${path} (supported: .parquet, .csv, .tsv, .json, .jsonl, or an Iceberg table folder: save to '<dir>' with format: 'iceberg')"
+            )
+
+end DataFileFormat
+
+/**
+  * Writes engine batches to a local data file: Parquet through uni's pure-Scala columnar writer,
+  * CSV / TSV with a header row, or newline-delimited JSON. Works on JVM, Scala.js (Node.js), and
+  * Native
+  */
+object DataFileWriter extends LogSupport:
+
+  /**
+    * Write `batches` to `path`, replacing the file. `options` are the `save to ... with` options:
+    * `format`, `compression` (Parquet), and `header` / `delimiter` (CSV). Parquet and text files
+    * consume `batches` one at a time, so an iterator streams a large result
+    */
+  def write(
+      path: String,
+      schema: Schema,
+      batches: IterableOnce[Batch],
+      options: Map[String, Any] = Map.empty
+  ): Unit =
+    if path.contains("://") then
+      throw StatusCode
+        .NOT_IMPLEMENTED
+        .newException(
+          s"Writing to remote paths is not supported by the wvlet engine yet: ${RemoteFiles.display(
+              path
+            )}"
+        )
+    val opts   = options.map((k, v) => k.toLowerCase -> v)
+    val format = DataFileFormat.of(path, opts.get("format").map(_.toString))
+    parentOf(path).foreach(IO.createDirectoryIfNotExists)
+    format match
+      case DataFileFormat.Parquet =>
+        writeParquet(path, schema, batches, opts)
+      case DataFileFormat.Iceberg =>
+        val all =
+          batches match
+            case s: Seq[Batch] @unchecked =>
+              s
+            case other =>
+              other.iterator.toIndexedSeq
+        IcebergWriter.create(path, schema, all, opts)
+      case text =>
+        IO.writeString(path, "")
+        textChunks(text, schema, batches, opts, withHeader = true).foreach(IO.appendString(path, _))
+
+  end write
+
+  /**
+    * Add rows to the end of an existing CSV / TSV / JSON lines file without rewriting its rows, so
+    * the existing text stays as is. `schema` names the file's columns (rows map to them by
+    * position)
+    */
+  def appendText(path: String, schema: Schema, batches: Seq[Batch]): Unit =
+    val format = DataFileFormat.of(path)
+    if format == DataFileFormat.Parquet || format == DataFileFormat.Iceberg then
+      throw StatusCode.INVALID_ARGUMENT.newException(s"Not a text file: ${path}")
+    textChunks(format, schema, batches, Map.empty, withHeader = false).foreach(
+      IO.appendString(path, _)
+    )
+
+  /**
+    * Replace `path` with `batches`, writing a temporary file first so a failed write leaves the
+    * original file intact
+    */
+  def replace(path: String, schema: Schema, batches: Seq[Batch]): Unit =
+    val tmp = s"${path}.tmp-${wvlet.uni.util.ULID.newULIDString}"
+    try
+      write(tmp, schema, batches, Map("format" -> formatName(DataFileFormat.of(path))))
+      IO.copy(tmp, path, wvlet.uni.io.CopyOptions().withOverwrite(true))
+    finally
+      IO.deleteIfExists(tmp)
+
+  private def formatName(f: DataFileFormat): String =
+    f match
+      case DataFileFormat.Parquet =>
+        "parquet"
+      case DataFileFormat.Csv =>
+        "csv"
+      case DataFileFormat.Tsv =>
+        "tsv"
+      case DataFileFormat.JsonLines =>
+        "json"
+      case DataFileFormat.Iceberg =>
+        "iceberg"
+
+  // Text output, one chunk per batch, so large results are never held as one string
+  private def textChunks(
+      format: DataFileFormat,
+      schema: Schema,
+      batches: IterableOnce[Batch],
+      opts: Map[String, Any],
+      withHeader: Boolean
+  ): Iterator[String] =
+    format match
+      case DataFileFormat.Csv =>
+        delimitedChunks(schema, batches, opts, ",", withHeader)
+      case DataFileFormat.Tsv =>
+        delimitedChunks(schema, batches, opts, "\t", withHeader)
+      case _ =>
+        opts
+          .keys
+          .filterNot(_ == "format")
+          .foreach { k =>
+            throw StatusCode
+              .NOT_IMPLEMENTED
+              .newException(s"Unsupported JSON write option for the wvlet engine: ${k}")
+          }
+        batches.iterator.map(b => jsonLines(schema, b))
+
+  private def parentOf(path: String): Option[String] =
+    val i = path.lastIndexWhere(c => c == '/' || c == '\\')
+    Option.when(i > 0)(path.substring(0, i))
+
+  // --- Parquet ------------------------------------------------------------------------------
+
+  private val ignoredParquetOptions = Set("format", "row_group_size", "row_group_size_bytes")
+
+  private def writeParquet(
+      path: String,
+      schema: Schema,
+      batches: IterableOnce[Batch],
+      opts: Map[String, Any]
+  ): Unit =
+    opts
+      .keys
+      .filterNot(k => ignoredParquetOptions.contains(k) || k == "compression")
+      .foreach { k =>
+        throw StatusCode
+          .NOT_IMPLEMENTED
+          .newException(s"Unsupported Parquet write option for the wvlet engine: ${k}")
+      }
+    if opts.contains("row_group_size") || opts.contains("row_group_size_bytes") then
+      debug("row_group_size is not applied by the wvlet engine; using the default row group size")
+    val pschema = parquetSchemaOf(schema)
+    writeBatches(
+      Parquet.newBatchWriter(path, pschema, writeOptionsOf(opts)),
+      pschema,
+      schema,
+      batches
+    )
+
+  end writeParquet
+
+  // Writes the non-empty batches and closes the writer, aborting it on an error
+  private def writeBatches(
+      writer: ParquetBatchWriter,
+      pschema: ParquetSchema,
+      schema: Schema,
+      batches: IterableOnce[Batch]
+  ): Unit =
+    try
+      batches
+        .iterator
+        .foreach { b =>
+          if b.size > 0 then
+            writer.write(columnBatchOf(pschema, schema, b))
+        }
+      writer.close()
+    catch
+      case e: Throwable =>
+        writer.abort()
+        throw e
+
+  /**
+    * The bytes of one Parquet file of `batches`, written as [[write]] writes a `.parquet` path, for
+    * a caller that stores the file itself (L-Store writes data files through its durable storage)
+    */
+  def parquetBytes(schema: Schema, batches: Seq[Batch]): Array[Byte] = parquetBytes(
+    schema,
+    batches,
+    Nil
+  )
+
+  /**
+    * The bytes of one Parquet file of `batches` whose top-level fields carry the Parquet
+    * `field_id`s `fieldIds` (one per column of `schema`; none when empty), with the footer
+    * key-value metadata `keyValues`
+    */
+  def parquetBytes(
+      schema: Schema,
+      batches: Seq[Batch],
+      fieldIds: Seq[Int],
+      keyValues: Map[String, String] = Map.empty
+  ): Array[Byte] =
+    val out = java.io.ByteArrayOutputStream()
+    writeParquet(out, schema, batches, fieldIds, keyValues)
+    out.toByteArray
+
+  /**
+    * Writes one Parquet file of `batches` to `out`, encoding each batch as the iterator yields it,
+    * with the Parquet `field_id`s and footer key-values as [[parquetBytes]] takes them
+    */
+  def writeParquet(
+      out: java.io.OutputStream,
+      schema: Schema,
+      batches: IterableOnce[Batch],
+      fieldIds: Seq[Int],
+      keyValues: Map[String, String] = Map.empty
+  ): Unit =
+    val pschema = withFieldIds(parquetSchemaOf(schema), fieldIds)
+    writeBatches(
+      Parquet.newBatchWriter(
+        out,
+        pschema,
+        writeOptionsOf(Map.empty).withKeyValueMetadata(keyValues)
+      ),
+      pschema,
+      schema,
+      batches
+    )
+
+  /** Parquet write options from the `compression` option */
+  private[catalog] def writeOptionsOf(opts: Map[String, Any]): ParquetWriteOptions =
+    opts.get("compression").map(_.toString.toLowerCase) match
+      case None =>
+        ParquetWriteOptions.default
+      case Some(c) =>
+        ParquetWriteOptions.default.withCompression(compressionOf(c))
+
+  /** The Parquet schema the engine writes for `schema`: every column optional */
+  private[catalog] def parquetSchemaOf(schema: Schema): ParquetSchema = schema
+    .fields
+    .foldLeft(ParquetSchema.builder("schema")) { (b, f) =>
+      b.optional(f.name, parquetTypeOf(f))
+    }
+    .build()
+
+  /**
+    * `pschema` with `ids` as the `field_id`s of its top-level fields, in order (unchanged if empty)
+    */
+  private def withFieldIds(pschema: ParquetSchema, ids: Seq[Int]): ParquetSchema =
+    if ids.isEmpty then
+      pschema
+    else
+      require(ids.size == pschema.fields.size, s"${ids.size} field ids for ${pschema.fields.size}")
+      val children = pschema
+        .fields
+        .zip(ids)
+        .map {
+          case (p: ParquetField.Primitive, id) =>
+            p.copy(fieldId = Some(id))
+          case (g: ParquetField.Group, id) =>
+            g.copy(fieldId = Some(id))
+        }
+      ParquetSchema(pschema.root.copy(children = children))
+
+  /** An engine batch as a uni column batch of `pschema` (from [[parquetSchemaOf]]) */
+  private[catalog] def columnBatchOf(
+      pschema: ParquetSchema,
+      schema: Schema,
+      b: Batch
+  ): ColumnBatch =
+    val fields = pschema.columns
+    ColumnBatch(
+      b.size,
+      schema.fields.indices.map(i => columnOf(fields(i), schema(i).ptype, b.column(i))).toIndexedSeq
+    )
+
+  private def compressionOf(c: String): CompressionCodec =
+    c match
+      case "uncompressed" | "none" =>
+        CompressionCodec.UNCOMPRESSED
+      case "snappy" =>
+        CompressionCodec.SNAPPY
+      case "gzip" =>
+        CompressionCodec.GZIP
+      case "zstd" =>
+        CompressionCodec.ZSTD
+      case "brotli" =>
+        CompressionCodec.BROTLI
+      case "lz4" =>
+        CompressionCodec.LZ4_RAW
+      case other =>
+        throw StatusCode.NOT_IMPLEMENTED.newException(s"Unsupported Parquet compression: ${other}")
+
+  private[catalog] def parquetTypeOf(f: Field): ParquetType =
+    f.ptype match
+      case PType.Bool =>
+        ParquetType.BOOLEAN
+      case PType.Int32 =>
+        ParquetType.INT32
+      case PType.Int64 =>
+        ParquetType.INT64
+      case PType.Float64 =>
+        ParquetType.DOUBLE
+      case PType.Str | PType.Null =>
+        ParquetType.STRING
+      case PType.Date =>
+        ParquetType.DATE
+      case PType.Timestamp =>
+        // Engine timestamps have no time zone: not adjusted to UTC, as DuckDB writes TIMESTAMP
+        ParquetType.Primitive(
+          PhysicalType.INT64,
+          Some(LogicalType.Timestamp(false, TimeUnit.MICROS)),
+          0
+        )
+      case PType.TimestampTz =>
+        // An instant: adjusted to UTC, as DuckDB writes TIMESTAMPTZ
+        ParquetType.Primitive(
+          PhysicalType.INT64,
+          Some(LogicalType.Timestamp(true, TimeUnit.MICROS)),
+          0
+        )
+      case PType.Decimal(p, s) =>
+        ParquetType.decimal(p, s)
+      case other =>
+        throw StatusCode
+          .NOT_IMPLEMENTED
+          .newException(
+            s"Column ${f.name} of type ${other} can't be written to Parquet by the wvlet engine yet"
+          )
+
+  private def nullsOf(v: Vec, n: Int): Array[Boolean] = Array.tabulate(n)(v.isNull)
+
+  // An engine vector as a uni column vector of the Parquet field
+  private def columnOf(field: ParquetField, ptype: PType, v: Vec): ColumnVector =
+    val n     = v.size
+    val nulls = nullsOf(v, n)
+    (ptype, v) match
+      case (PType.Bool, b: BoolVec) =>
+        ColumnVector.BooleanColumn(field, b.values, nulls)
+      case (PType.Int32 | PType.Date, i: IntVec) =>
+        ColumnVector.IntColumn(field, i.values, nulls)
+      case (PType.Int64 | PType.Timestamp | PType.TimestampTz, l: LongVec) =>
+        ColumnVector.LongColumn(field, l.values, nulls)
+      case (PType.Float64, d: DoubleVec) =>
+        ColumnVector.DoubleColumn(field, d.values, nulls)
+      case (d: PType.Decimal, _) =>
+        decimalColumn(field, d, v, nulls)
+      case (PType.Bool, _) =>
+        ColumnVector.BooleanColumn(
+          field,
+          Array.tabulate(n)(i => !nulls(i) && ValueOps.toBoolean(v.get(i))),
+          nulls
+        )
+      case (PType.Int32 | PType.Date, _) =>
+        ColumnVector.IntColumn(
+          field,
+          Array.tabulate(n)(i =>
+            if nulls(i) then
+              0
+            else
+              ValueOps.toInt(v.get(i))
+          ),
+          nulls
+        )
+      case (PType.Int64 | PType.Timestamp | PType.TimestampTz, _) =>
+        ColumnVector.LongColumn(
+          field,
+          Array.tabulate(n)(i =>
+            if nulls(i) then
+              0L
+            else
+              ValueOps.toLong(v.get(i))
+          ),
+          nulls
+        )
+      case (PType.Float64, _) =>
+        ColumnVector.DoubleColumn(
+          field,
+          Array.tabulate(n)(i =>
+            if nulls(i) then
+              0.0
+            else
+              ValueOps.toDouble(v.get(i))
+          ),
+          nulls
+        )
+      case _ =>
+        binaryColumn(
+          field,
+          Array.tabulate(n)(i =>
+            if nulls(i) then
+              null
+            else
+              ValueOps.toStr(v.get(i)).getBytes(StandardCharsets.UTF_8)
+          ),
+          nulls,
+          asString = true
+        )
+    end match
+
+  end columnOf
+
+  private def decimalColumn(
+      field: ParquetField,
+      d: PType.Decimal,
+      v: Vec,
+      nulls: Array[Boolean]
+  ): ColumnVector =
+    val n     = v.size
+    val bound = java.math.BigInteger.TEN.pow(d.precision)
+    // Unscaled values; a value wider than the declared precision is an error, not a truncation
+    def unscaled(i: Int): java.math.BigInteger =
+      val u =
+        v match
+          case l: LongVec if l.ptype == d =>
+            java.math.BigInteger.valueOf(l.values(i))
+          case _ =>
+            ValueOps.rescale(ValueOps.toBigDecimal(v.get(i)), d.scale).unscaledValue()
+      if u.abs().compareTo(bound) >= 0 then
+        throw StatusCode
+          .INVALID_ARGUMENT
+          .newException(
+            s"Value ${JBigDecimal(u, d.scale).toPlainString} doesn't fit ${d.name} of column ${field
+                .name}"
+          )
+      u
+    val (physical, typeLength) =
+      field match
+        case p: ParquetField.Primitive =>
+          (p.physicalType, p.typeLength)
+        case _ =>
+          (PhysicalType.FIXED_LEN_BYTE_ARRAY, 16)
+    physical match
+      case PhysicalType.INT32 =>
+        ColumnVector.IntColumn(
+          field,
+          Array.tabulate(n)(i =>
+            if nulls(i) then
+              0
+            else
+              unscaled(i).intValue()
+          ),
+          nulls
+        )
+      case PhysicalType.INT64 =>
+        ColumnVector.LongColumn(
+          field,
+          Array.tabulate(n)(i =>
+            if nulls(i) then
+              0L
+            else
+              unscaled(i).longValue()
+          ),
+          nulls
+        )
+      case _ =>
+        // Big-endian two's complement, sign-extended to the fixed length of the field
+        val len = typeLength
+        binaryColumn(
+          field,
+          Array.tabulate(n) { i =>
+            if nulls(i) then
+              null
+            else
+              val b   = unscaled(i).toByteArray
+              val out =
+                Array.fill[Byte](len)(
+                  if b(0) < 0 then
+                    -1
+                  else
+                    0
+                )
+              System.arraycopy(b, 0, out, len - b.length, b.length)
+              out
+          },
+          nulls,
+          asString = false
+        )
+    end match
+
+  end decimalColumn
+
+  private def binaryColumn(
+      field: ParquetField,
+      values: Array[Array[Byte]],
+      nulls: Array[Boolean],
+      asString: Boolean
+  ): ColumnVector =
+    val offsets = new Array[Int](values.length + 1)
+    var total   = 0
+    var i       = 0
+    while i < values.length do
+      offsets(i) = total
+      if values(i) != null then
+        total += values(i).length
+      i += 1
+    offsets(values.length) = total
+    val data = new Array[Byte](total)
+    i = 0
+    while i < values.length do
+      if values(i) != null then
+        System.arraycopy(values(i), 0, data, offsets(i), values(i).length)
+      i += 1
+    ColumnVector.BinaryColumn(field, offsets, data, nulls, asString)
+
+  // --- CSV / TSV ----------------------------------------------------------------------------
+
+  private def delimitedChunks(
+      schema: Schema,
+      batches: IterableOnce[Batch],
+      opts: Map[String, Any],
+      defaultDelimiter: String,
+      withHeader: Boolean
+  ): Iterator[String] =
+    opts
+      .keys
+      .filterNot(Set("format", "header", "delimiter", "delim", "sep").contains)
+      .foreach { k =>
+        throw StatusCode
+          .NOT_IMPLEMENTED
+          .newException(s"Unsupported CSV write option for the wvlet engine: ${k}")
+      }
+    val delimiter = opts
+      .get("delimiter")
+      .orElse(opts.get("delim"))
+      .orElse(opts.get("sep"))
+      .map(_.toString)
+      .getOrElse(defaultDelimiter)
+    val header = withHeader && opts.get("header").forall(h => ValueOps.toBoolean(h))
+    // Empty strings are quoted to stay distinct from NULL, which is written as nothing
+    def quote(s: String): String =
+      if s.isEmpty || s.contains(delimiter) || s.exists(c => c == '"' || c == '\n' || c == '\r')
+      then
+        "\"" + s.replace("\"", "\"\"") + "\""
+      else
+        s
+    val types      = schema.types
+    val headerLine = Option.when(header)(schema.names.map(quote).mkString(delimiter) + "\n")
+    headerLine.iterator ++
+      batches
+        .iterator
+        .map { b =>
+          val sb = StringBuilder()
+          var r  = 0
+          while r < b.size do
+            var c = 0
+            while c < b.numColumns do
+              if c > 0 then
+                sb.append(delimiter)
+              val v = b.column(c).get(r)
+              if v != null then
+                sb.append(quote(textOf(v, types(c))))
+              c += 1
+            sb.append('\n')
+            r += 1
+          sb.result()
+        }
+
+  end delimitedChunks
+
+  // A CSV cell: arrays and maps as JSON, other values as their SQL text
+  private def textOf(v: Any, ptype: PType): String =
+    v match
+      case _: Seq[?] | _: Map[?, ?] =>
+        val sb = StringBuilder()
+        appendJson(sb, v, ptype)
+        sb.result()
+      case _ =>
+        ValueOps.toStr(ValueOps.toExternal(v, ptype))
+
+  // --- JSON lines ---------------------------------------------------------------------------
+
+  private def jsonLines(schema: Schema, b: Batch): String =
+    val sb    = StringBuilder()
+    val names = schema.names.map(jsonString)
+    val types = schema.types
+    locally {
+      var r = 0
+      while r < b.size do
+        sb.append('{')
+        var c = 0
+        while c < b.numColumns do
+          if c > 0 then
+            sb.append(',')
+          sb.append(names(c)).append(':')
+          appendJson(sb, b.column(c).get(r), types(c))
+          c += 1
+        sb.append("}\n")
+        r += 1
+    }
+    sb.result()
+
+  private def appendJson(sb: StringBuilder, v: Any, ptype: PType): Unit =
+    v match
+      case null =>
+        sb.append("null")
+      case _ if ptype == PType.Date || ptype.isTimestamp =>
+        sb.append(jsonString(ValueOps.toStr(ValueOps.toExternal(v, ptype))))
+      case b: Boolean =>
+        sb.append(b)
+      case d: Double =>
+        if d.isNaN || d.isInfinite then
+          sb.append("null")
+        else
+          sb.append(ValueOps.formatDouble(d))
+      case n: (Int | Long | Short | Byte) =>
+        sb.append(n.toString)
+      case d: JBigDecimal =>
+        sb.append(d.toPlainString)
+      case s: Seq[?] =>
+        sb.append('[')
+        s.zipWithIndex
+          .foreach { (x, i) =>
+            if i > 0 then
+              sb.append(',')
+            appendJson(sb, x, PType.AnyT)
+          }
+        sb.append(']')
+      case m: Map[?, ?] =>
+        sb.append('{')
+        m.zipWithIndex
+          .foreach { case ((k, x), i) =>
+            if i > 0 then
+              sb.append(',')
+            sb.append(jsonString(k.toString)).append(':')
+            appendJson(sb, x, PType.AnyT)
+          }
+        sb.append('}')
+      case other =>
+        sb.append(jsonString(ValueOps.toStr(other)))
+
+  private def jsonString(s: String): String =
+    val sb = StringBuilder("\"")
+    s.foreach {
+      case '"' =>
+        sb.append("\\\"")
+      case '\\' =>
+        sb.append("\\\\")
+      case '\n' =>
+        sb.append("\\n")
+      case '\r' =>
+        sb.append("\\r")
+      case '\t' =>
+        sb.append("\\t")
+      case c if c < ' ' =>
+        sb.append(f"\\u${c.toInt}%04x")
+      case c =>
+        sb.append(c)
+    }
+    sb.append('"').result()
+
+end DataFileWriter

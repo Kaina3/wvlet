@@ -1,0 +1,1694 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine.plan
+
+import wvlet.lang.api.Span
+import wvlet.lang.api.Span.NoSpan
+import wvlet.lang.api.StatusCode
+import wvlet.lang.api.TracedError
+import wvlet.lang.api.WvletLangException
+import wvlet.lang.compiler.CompilationUnit
+import wvlet.lang.compiler.SourceLocator
+import wvlet.lang.compiler.parser.SqlParser
+import wvlet.lang.engine.exec.*
+import wvlet.lang.engine.expr.*
+import wvlet.lang.engine.vector.*
+import wvlet.lang.ext.NativeFunction
+import wvlet.lang.model.DataType
+import wvlet.lang.model.expr.*
+import wvlet.lang.model.plan.LogicalPlan
+import wvlet.lang.model.plan.Relation
+
+import java.math.BigDecimal as JBigDecimal
+import scala.collection.mutable
+
+/**
+  * Columns visible to an expression. Column indexes resolve to `offset + i`; when a name is not
+  * found here, the parent scope (an enclosing query) is searched
+  */
+case class BindScope(schema: Schema, offset: Int = 0, parent: Option[BindScope] = None):
+  def width: Int = schema.size
+
+  def find(qualifier: Option[String], name: String): Option[(Int, Field)] =
+    def matches(f: Field, exact: Boolean): Boolean =
+      val nameOk =
+        if exact then
+          f.name == name
+        else
+          f.name.equalsIgnoreCase(name)
+      nameOk && qualifier.forall(q => f.qualifiers.exists(_.equalsIgnoreCase(q)))
+    val fields = schema.fields
+    var i      = fields.indexWhere(f => matches(f, exact = true))
+    if i < 0 then
+      i = fields.indexWhere(f => matches(f, exact = false))
+    if i >= 0 then
+      Some((offset + i, fields(i)))
+    else
+      parent.flatMap(_.find(qualifier, name))
+
+  def hasQualifier(q: String): Boolean =
+    schema.fields.exists(_.qualifiers.exists(_.equalsIgnoreCase(q))) ||
+      parent.exists(_.hasQualifier(q))
+
+/**
+  * A column that doesn't resolve in the binding scope. Planning also binds expressions to test
+  * where they resolve (`Planner.bindsIn`, `isCorrelated`) and catches this, so without `stackTrace`
+  * it is thrown without filling in one
+  */
+class ColumnNotFound(msg: String, stackTrace: Boolean = true)
+    extends Exception(msg, null, true, stackTrace)
+    with TracedError
+
+/**
+  * Aggregation context: grouping keys (bound over the input) and the aggregate calls collected
+  * while binding select items. Post-aggregation column layout: keys, then aggregates
+  */
+class AggContext(
+    val input: BindScope,
+    val keyNames: IndexedSeq[String],
+    val keys: IndexedSeq[VExpr],
+    val groupingId: Option[Int] = None
+):
+  val calls = mutable.ArrayBuffer.empty[AggCall]
+
+  private var aggregated = false
+
+  /**
+    * Whether an expression bound here calls an aggregate function. `calls` can't tell: it also has
+    * the implicit `arbitrary` of columns that aren't grouping keys
+    */
+  def callsAggregate: Boolean = aggregated
+
+  /** Add an aggregate call of the query's text */
+  def addAggregate(c: AggCall): VExpr =
+    aggregated = true
+    addCall(c)
+
+  def addCall(c: AggCall): VExpr =
+    val i =
+      calls.indexWhere(_.sig == c.sig) match
+        case -1 =>
+          calls += c
+          calls.size - 1
+        case existing =>
+          existing
+    ColRef(keys.size + i, c.ptype, c.name)
+
+  def keyRef(i: Int): VExpr = ColRef(i, keys(i).ptype, keyNames(i))
+
+  def outputSchema: Schema = Schema(
+    keys.indices.map(i => Field(keyNames(i), keys(i).ptype)) ++
+      calls.map(c => Field(c.sig, c.ptype))
+  )
+
+end AggContext
+
+object Binder:
+  // Parsed templates by their text
+  private val templateCache = mutable.HashMap.empty[String, Expression]
+
+  private val PlaceholderPrefix = "__wv_p"
+
+  val IntervalFunction = "__wv_interval"
+
+  /** List functions that take a lambda argument, bound by `bindLambdaCall` */
+  val LambdaFunctions: Set[String] = Set(
+    "list_transform",
+    "array_transform",
+    "list_apply",
+    "array_apply",
+    "apply",
+    "list_filter",
+    "array_filter",
+    "filter",
+    "list_reduce",
+    "array_reduce",
+    "reduce",
+    "zip_with"
+  )
+
+  private val IntervalPattern = """(?i)\binterval\s*\(([^()]*)\)\s*([a-z]+)""".r
+
+  val ConcatFunction = "__wv_concat"
+
+  // Operands of a `||` chain: placeholders, string literals, and calls without nested parens
+  private val ConcatOperand =
+    s"""(?:${PlaceholderPrefix}[0-9]+|'(?:[^']|'')*'|[A-Za-z_][A-Za-z_0-9]*\\([^()]*\\))"""
+
+  private val ConcatOperandPattern = ConcatOperand.r
+  private val ConcatChainPattern   = s"""${ConcatOperand}(?:\\s*\\|\\|\\s*${ConcatOperand})+""".r
+
+  /**
+    * The SQL parser has no `||` operator: rewrite chains `a || b || f(x)` over simple operands into
+    * an engine-internal n-ary concat function with the same NULL semantics
+    */
+  def rewriteConcat(sql: String): String = ConcatChainPattern.replaceAllIn(
+    sql,
+    m =>
+      scala
+        .util
+        .matching
+        .Regex
+        .quoteReplacement(
+          ConcatOperandPattern.findAllIn(m.matched).mkString(s"${ConcatFunction}(", ", ", ")")
+        )
+  )
+
+  private val ExtractPattern = """(?i)\bextract\s*\(\s*([a-z_]+)\s+from\s+""".r
+
+  private val ExtractPrefix = """(?i)\bextract\(\s*$""".r
+
+  /** IN-list items with list arguments expanded in place */
+  private def flattenList(list: List[Expression]): List[Expression] = list.flatMap { x =>
+    unwrapArg(x) match
+      case l: ListExpr =>
+        flattenList(l.exprs)
+      case other =>
+        List(other)
+  }
+
+  private def unwrapArg(e: Expression): Expression =
+    e match
+      case f: FunctionArg =>
+        unwrapArg(f.value)
+      case t: TypedExpression =>
+        unwrapArg(t.child)
+      case other =>
+        other
+
+  /** Parse a `sql"..."` template into an expression whose `${...}` parts are placeholder names */
+  def parseTemplate(parts: List[Expression]): (Expression, Map[String, Expression]) =
+    val sb   = StringBuilder()
+    val args = mutable.LinkedHashMap.empty[String, Expression]
+    parts.foreach {
+      case s: StringPart =>
+        sb.append(s.value)
+      case e =>
+        unwrapArg(e) match
+          // A field name of extract(<field> from ...) must be inlined as a keyword
+          // (not the first argument of regexp_extract)
+          case lit: StringLiteral if ExtractPrefix.findFirstIn(sb.toString).isDefined =>
+            sb.append(lit.unquotedValue)
+          case _ =>
+            val name = s"${PlaceholderPrefix}${args.size}"
+            args(name) = e
+            sb.append(name)
+    }
+    val text   = sb.toString
+    val parsed = templateCache.synchronized(
+      templateCache.getOrElseUpdate(text, parseTemplateText(text))
+    )
+    (parsed, args.toMap)
+
+  end parseTemplate
+
+  private def parseTemplateText(text: String): Expression =
+    // extract(<field> from x) becomes date_part('<field>', x) so that engine-specific fields (e.g.,
+    // isodow) need no SQL-parser support
+    // INTERVAL (n) unit becomes an engine-internal function for non-literal amounts
+    val sql = IntervalPattern.replaceAllIn(
+      ExtractPattern.replaceAllIn(text, m => s"date_part('${m.group(1)}', "),
+      m => s"${IntervalFunction}(${m.group(1)}, '${m.group(2)}')"
+    )
+    parsingSqlText {
+      SqlParser(CompilationUnit.fromSqlString(rewriteConcat(sql))).expression().markInSqlText()
+    }
+
+  /**
+    * Parse SQL text of a query. A syntax error has no file: the location of the text's own unit is
+    * dropped, and the error is at the node that holds the text
+    */
+  def parsingSqlText[A](body: => A): A =
+    try
+      body
+    catch
+      case e: WvletLangException if !e.sourceLocation.position.isEmpty =>
+        val msg = e.getMessage.replace(s" (${e.sourceLocation.locationString})", "")
+        throw e.statusCode.newException(msg, e)
+
+  /**
+    * Replace `sql"..."` templates with the parsed SQL expression, arguments substituted. `x in
+    * (${v})` expands list arguments in place and becomes an IN-subquery for a subquery argument
+    */
+  def expandTemplates(e: Expression): Expression = e.transformUpExpression(expandRule)
+
+  /**
+    * A plan with the templates in its expressions expanded, as [[expandTemplates]] expands a
+    * subquery's plan: equal to the copy of `p` in a condition expanded around it
+    */
+  def expandTemplatesIn(p: LogicalPlan): LogicalPlan = p.transformUpExpressions(expandRule)
+
+  /**
+    * Whether `e` calls a function that returns a new value on every call (`random()`), or a native
+    * function, anywhere: in lambda bodies, subqueries, and `sql"..."` templates too. It reads the
+    * unbound expression, as a lambda body may be bound only when its list is evaluated
+    */
+  def callsVolatile(e: Expression): Boolean =
+    def calls(x: Any): Boolean =
+      x match
+        case f: FunctionApply
+            if ScalarFunctions.volatileFunctions.contains(functionName(f).toLowerCase) =>
+          true
+        case n: NativeExpression =>
+          NativeFunction.isImplemented(n.name)
+        case _: Span =>
+          false
+        case xs: Iterable[?] =>
+          xs.exists(calls)
+        case p: Product =>
+          p.productIterator.exists(calls)
+        case _ =>
+          false
+    calls(expandTemplates(e))
+
+  /**
+    * Whether `e` reads, anywhere, what its text doesn't identify: the rows of a subquery, or the
+    * query's clock
+    */
+  def readsContext(e: Expression): Boolean =
+    def reads(x: Any): Boolean =
+      x match
+        case _: LogicalPlan | _: CurrentTimeBase =>
+          true
+        case f: FunctionApply if functionName(f).equalsIgnoreCase("now") =>
+          true
+        case _: Span =>
+          false
+        case xs: Iterable[?] =>
+          xs.exists(reads)
+        case p: Product =>
+          p.productIterator.exists(reads)
+        case _ =>
+          false
+    reads(expandTemplates(e))
+
+  private lazy val expandRule: PartialFunction[Expression, Expression] = {
+    case s: InterpolatedString if isSqlTemplate(s) =>
+      val (parsed, args) = parseTemplate(s.parts)
+      val expandedArgs   = args.map((k, v) => k -> expandTemplates(unwrapArg(v)))
+      substitute(parsed, expandedArgs)
+    case t: TypedExpression =>
+      t.child
+    case in: In =>
+      val items = flattenList(in.list)
+      items match
+        case List(s: SubQueryExpression) =>
+          InRelation(in.a, s.query, in.span).withSqlTextMarkOf(in)
+        case _ =>
+          in.copy(list = items).withSqlTextMarkOf(in)
+    case in: NotIn =>
+      val items = flattenList(in.list)
+      items match
+        case List(s: SubQueryExpression) =>
+          NotInRelation(in.a, s.query, in.span).withSqlTextMarkOf(in)
+        case _ =>
+          in.copy(list = items).withSqlTextMarkOf(in)
+  }
+
+  private def substitute(e: Expression, args: Map[String, Expression]): Expression =
+    def listItems(list: List[Expression]): List[Expression] = flattenList(
+      list.map {
+        case i: Identifier if args.contains(i.leafName) =>
+          args(i.leafName)
+        case other =>
+          other
+      }
+    )
+    def subqueryOf(items: List[Expression]): Option[Relation] =
+      items.map(unwrapArg) match
+        case List(s: SubQueryExpression) =>
+          Some(s.query)
+        case _ =>
+          None
+    e.transformUpExpression {
+      case i: Identifier if args.contains(i.leafName) =>
+        args(i.leafName)
+      case in: In =>
+        val items = listItems(in.list)
+        subqueryOf(items) match
+          case Some(q) =>
+            InRelation(in.a, q, in.span).withSqlTextMarkOf(in)
+          case None =>
+            in.copy(list = items).withSqlTextMarkOf(in)
+      case in: NotIn =>
+        val items = listItems(in.list)
+        subqueryOf(items) match
+          case Some(q) =>
+            NotInRelation(in.a, q, in.span).withSqlTextMarkOf(in)
+          case None =>
+            in.copy(list = items).withSqlTextMarkOf(in)
+    } match
+      case i: Identifier if args.contains(i.leafName) =>
+        args(i.leafName)
+      case other =>
+        other
+
+  end substitute
+
+  def isSqlTemplate(e: InterpolatedString): Boolean =
+    e.prefix.leafName == "sql" || e.prefix.leafName == "expr"
+
+  /** The element type of lists produced by a constant expression, or Any */
+  def listElementType(e: VExpr): PType =
+    e match
+      // A list that a volatile lambda makes isn't evaluated: one draw may be all NULL
+      case RowFn(_, _, _, k: KeyedFn, _, _) if !e.isConstant =>
+        k.elementType
+      case _ if !e.isConstant && !e.isInstanceOf[Const] =>
+        PType.AnyT
+      case _ =>
+        e.eval(Batch.ofRows(1)).get(0) match
+          case s: Seq[?] =>
+            elementTypeOf(s)
+          case _ =>
+            PType.AnyT
+
+  /** The common type of list element values: Int32 for an empty list, Any for mixed kinds */
+  def elementTypeOf(s: Seq[?]): PType =
+    val ts =
+      s.filter(_ != null)
+        .map {
+          case _: Int =>
+            PType.Int32
+          case _: Long =>
+            PType.Int64
+          case _: Double =>
+            PType.Float64
+          case _: String =>
+            PType.Str
+          case _: Boolean =>
+            PType.Bool
+          case _ =>
+            PType.AnyT
+        }
+        .distinct
+    ts match
+      case Seq() =>
+        PType.Int32
+      case Seq(t) =>
+        t
+      case many if many.forall(_.isNumeric) =>
+        many.reduce(PType.common)
+      case _ =>
+        PType.AnyT
+
+  /** True when the expression has an aggregate call outside subqueries and window functions */
+  def containsAggregate(e: Expression): Boolean =
+    e match
+      case f: FunctionApply
+          if f.window.isEmpty &&
+            (Aggregates.isAggregate(functionName(f)) || functionName(f) == "grouping") =>
+        // grouping() reads the grouping id of aggregated rows
+        true
+      case f: FunctionApply if f.window.isDefined =>
+        // Window arguments may still contain aggregates (e.g. sum(sum(x)) over ...)
+        f.args.exists(a => containsAggregate(a.value))
+      case w: WindowApply =>
+        w.base match
+          case f: FunctionApply =>
+            f.args.exists(a => containsAggregate(a.value))
+          case _ =>
+            false
+      case s: InterpolatedString if isSqlTemplate(s) =>
+        val (parsed, args) = parseTemplate(s.parts)
+        containsAggregate(parsed) || args.values.exists(containsAggregate)
+      case in: InRelation =>
+        // Of the compared value, not of the subquery
+        containsAggregate(in.a)
+      case in: NotInRelation =>
+        containsAggregate(in.a)
+      case _: SubQueryExpression | _: Exists =>
+        false
+      case a: AllColumns =>
+        false
+      case other =>
+        other.children.exists(containsAggregate)
+
+  def containsWindow(e: Expression): Boolean =
+    e match
+      case f: FunctionApply if f.window.isDefined =>
+        true
+      case _: WindowApply =>
+        true
+      case s: InterpolatedString if isSqlTemplate(s) =>
+        val (parsed, args) = parseTemplate(s.parts)
+        containsWindow(parsed) || args.values.exists(containsWindow)
+      case _: SubQueryExpression | _: Exists | _: InRelation | _: NotInRelation =>
+        false
+      case other =>
+        other.children.exists(containsWindow)
+
+  /** The sides of trim(side from s), which the SQL parser passes as an argument */
+  private val TrimSides = Set("leading", "trailing", "both")
+
+  /**
+    * The value of an argument. The engine's functions have no parameter names
+    */
+  def argOf(a: FunctionArg): Expression =
+    a.name match
+      case Some(n) =>
+        throw StatusCode
+          .INVALID_ARGUMENT
+          .newException(s"The engine's functions have no argument named ${n.name}")
+      case None =>
+        a.value
+
+  /** The first DISTINCT, ORDER BY, or FILTER of a call */
+  def modifierOf(f: FunctionApply): Option[String] =
+    if f.args.exists(_.isDistinct) then
+      Some("DISTINCT")
+    else if f.args.exists(_.orderBy.nonEmpty) then
+      Some("ORDER BY")
+    else
+      f.filter.map(_ => "FILTER")
+
+  /** The arguments of an aggregate or window call; `count(*)` has none */
+  def callArgs(f: FunctionApply): List[Expression] =
+    def isStar(a: FunctionArg): Boolean =
+      a.value match
+        case _: AllColumns | _: Wildcard =>
+          true
+        case _ =>
+          false
+    if f.args.exists(isStar) && (f.args.size > 1 || functionName(f) != "count") then
+      throw StatusCode
+        .INVALID_ARGUMENT
+        .newException(s"${functionName(f)} doesn't take * as an argument; only count(*) does")
+    f.args.filterNot(isStar).map(argOf)
+
+  def functionName(f: FunctionApply): String =
+    f.base match
+      case i: Identifier =>
+        i.leafName.toLowerCase
+      case d: DotRef =>
+        d.name.leafName.toLowerCase
+      case other =>
+        other.toString.toLowerCase
+
+  def intervalOf(i: IntervalLiteral): Interval =
+    val raw = i.value.trim
+    val v   =
+      raw.toDoubleOption match
+        case Some(n) =>
+          intervalOf(i.startField.name, n)
+        case None =>
+          Interval
+            .tryParse(raw)
+            .getOrElse(
+              throw StatusCode.INVALID_ARGUMENT.newException(s"Invalid interval: ${i.value}")
+            )
+    if i.sign == Sign.Negative then
+      v.negate
+    else
+      v
+
+  end intervalOf
+
+  /** An interval of `n` units */
+  def intervalOf(unit: String, n: Double): Interval = Interval.of(unit, n)
+
+end Binder
+
+/**
+  * Binds wvlet expressions to vectorized expressions over a [[BindScope]].
+  *
+  * @param subst
+  *   placeholder names of a `sql"..."` template being bound, mapped to their argument expressions
+  * @param agg
+  *   when set, bind in post-aggregation mode: aggregate calls are collected into the context and
+  *   other references must be grouping keys
+  */
+class Binder(
+    planner: Planner,
+    val scope: BindScope,
+    agg: Option[AggContext] = None,
+    subst: Map[String, Expression] = Map.empty
+):
+  import Binder.*
+
+  def plannerRef: Planner = planner
+
+  /** The aggregation context when binding over aggregated rows */
+  def aggContext: Option[AggContext] = agg
+
+  private def withSubst(m: Map[String, Expression]): Binder = Binder(
+    planner,
+    scope,
+    agg,
+    subst ++ m
+  )
+
+  /** A binder over the aggregation input, for aggregate arguments and grouping keys */
+  private def inputBinder: Binder =
+    agg match
+      case Some(a) =>
+        Binder(planner, a.input, None, subst)
+      case None =>
+        this
+
+  private def error(msg: String, e: Expression): Nothing =
+    throw StatusCode.INVALID_ARGUMENT.newException(msg)
+
+  // Record the failing expressions on the error, innermost first, to find its place in the sources
+  private inline def traced[A](e: Expression)(inline body: A): A =
+    try
+      body
+    catch
+      case x: TracedError =>
+        SourceLocator.trace(x, e)
+        throw x
+
+  def bind(e: Expression): VExpr =
+    agg match
+      case Some(a) =>
+        traced(e)(bindInAgg(e, a))
+      case None =>
+        bindExpr(e)
+
+  // --- aggregation mode -------------------------------------------------------------------
+
+  private def bindInAgg(e: Expression, a: AggContext): VExpr =
+    e match
+      case f: FunctionApply if f.window.isEmpty && functionName(f) == "grouping" =>
+        bindGrouping(f, a)
+      case f: FunctionApply if f.window.isEmpty && Aggregates.isAggregate(functionName(f)) =>
+        a.addAggregate(aggCall(f))
+      case s: InterpolatedString if isSqlTemplate(s) =>
+        bindInAgg(expandTemplates(s), a)
+      case t: TypedExpression =>
+        bindInAgg(t.child, a)
+      case p: ParenthesizedExpression =>
+        bindInAgg(p.child, a)
+      case s: SingleColumn =>
+        bindInAgg(s.expr, a)
+      case al: Alias =>
+        bindInAgg(al.expr, a)
+      case g: GroupingKey =>
+        bindInAgg(g.child, a)
+      case i: Identifier if subst.contains(i.leafName) =>
+        bindInAgg(subst(i.leafName), a)
+      case _ =>
+        // A grouping key, referenced by name or by the same expression
+        val byName: Option[Int] =
+          e match
+            case i: Identifier =>
+              val n = a.keyNames.indexWhere(_.equalsIgnoreCase(i.leafName))
+              Option.when(n >= 0)(n).filter(k => keyNameIsUnambiguous(a, k, i.leafName))
+            case _ =>
+              None
+        byName match
+          case Some(k) =>
+            a.keyRef(k)
+          case None =>
+            val asInput: Option[VExpr] =
+              if containsAggregate(e) || containsWindow(e) then
+                None
+              else
+                try
+                  Some(inputBinder.bindExpr(e))
+                catch
+                  case _: ColumnNotFound =>
+                    None
+            asInput.flatMap(x => matchKey(a, x)) match
+              case Some(k) =>
+                a.keyRef(k)
+              case None =>
+                asInput match
+                  case Some(c) if c.isConstant =>
+                    c
+                  case Some(c: ColRef) =>
+                    // A non-key column: take an arbitrary value of the group (lenient, like
+                    // DuckDB's any_value)
+                    a.addCall(
+                      AggCall("arbitrary", Seq(c), distinct = false, filter = None, c.ptype)
+                    )
+                  case _ =>
+                    bindExpr(e)
+
+  /**
+    * grouping(k1, ..., kn) over grouping sets: a bit per argument, most significant first, set when
+    * the row does not group by that key
+    */
+  private def bindGrouping(f: FunctionApply, a: AggContext): VExpr =
+    Binder.modifierOf(f).foreach(m => error(s"${m} is not supported in grouping()", f))
+    val gid = a
+      .groupingId
+      .getOrElse(error("grouping() needs GROUP BY ROLLUP, CUBE, or GROUPING SETS", f))
+    val bits = (receiver(f) ++ f.args.map(Binder.argOf))
+      .map { arg =>
+        bindInAgg(arg, a) match
+          case ColRef(i, _, _) if i < gid =>
+            i
+          case _ =>
+            error(s"grouping() argument is not a grouping key: ${arg}", f)
+      }
+      .toIndexedSeq
+    RowFns("grouping", Seq(a.keyRef(gid)), PType.Int64)("grouping", bits)
+
+  private def keyNameIsUnambiguous(a: AggContext, k: Int, name: String): Boolean = true
+
+  private def matchKey(a: AggContext, x: VExpr): Option[Int] =
+    val i = a.keys.indexWhere(_.sig == x.sig)
+    Option.when(i >= 0)(i)
+
+  /** Bind an aggregate function call (arguments over the aggregation input) */
+  def aggCall(f: FunctionApply): AggCall =
+    val name     = functionName(f)
+    val input    = inputBinder
+    val args0    = Binder.callArgs(f)
+    val distinct = f.args.exists(_.isDistinct)
+    val bound    = (receiver(f) ++ args0).map(input.bindExpr)
+    Aggregates.checkArgCount(name, bound.size)
+    val args  = ArgumentRules.check(name, bound)
+    val fname =
+      if (name == "count") && args.isEmpty then
+        "count_star"
+      else
+        name
+    val filter = f.filter.map(x => input.bindExpr(x))
+    // ORDER BY inside the call (array_agg(x ORDER BY y)): the keys follow the values in args
+    val keys = f.args.flatMap(_.orderBy).map(s => planner.sortKey(s, input.bindExpr(s.sortKey)))
+    AggCall(
+      fname,
+      args ++ keys.map(_.expr),
+      distinct,
+      filter,
+      Aggregates.resultType(fname, args.map(_.ptype)),
+      keys.map(k => SortDir(k.ascending, k.nullsFirst))
+    )
+
+  end aggCall
+
+  // --- plain expressions ------------------------------------------------------------------
+
+  private def column(qualifier: Option[String], name: String, e: Expression): VExpr =
+    scope.find(qualifier, name) match
+      case Some((idx, f)) =>
+        ColRef(idx, f.ptype, f.name)
+      case None =>
+        throw ColumnNotFound(
+          s"Column not found: ${qualifier
+              .map(q => s"${q}.")
+              .getOrElse("")}${name} (available: ${scope.schema.names.mkString(", ")})",
+          stackTrace = !planner.enabled(Optimization.PlanningMemo)
+        )
+
+  // `e` in the type PType.compared gave: a boolean beside a number is an integer first
+  private def comparedIn(e: VExpr, t: PType): VExpr =
+    if e.ptype == PType.Bool && t.isNumeric then
+      castTo(castTo(e, PType.Int32), t)
+    else
+      castTo(e, t)
+
+  private def castTo(e: VExpr, t: PType): VExpr =
+    if e.ptype == t then
+      e
+    else
+      e match
+        case Const(v, from) =>
+          Const(ValueOps.cast(v, from, t), t)
+        case _ =>
+          CastExpr(e, t)
+
+  /**
+    * Concatenate argument values as strings, with NULL as an empty string. Each value is formatted
+    * by its argument type, so integers stay integers on Scala.js.
+    */
+  private val foldBoundConstants = planner.enabled(Optimization.FoldBoundConstants)
+  private val unwrapCasts        = planner.enabled(Optimization.UnwrapCasts)
+  private val roundLiterals      = planner.enabled(Optimization.RoundUnwrappedLiterals)
+  private val unwrapDateCasts    = planner.enabled(Optimization.UnwrapDateCasts)
+
+  /** Bind an expression, folded by [[BoundExprSimplifier]] when `fold_bound_constants` is on */
+  def bindExpr(e: Expression): VExpr =
+    val x = traced(e)(bindPlain(e))
+    if foldBoundConstants then
+      BoundExprSimplifier.fold(x)
+    else
+      x
+
+  private def bindPlain(e: Expression): VExpr =
+    e match
+      case i: Identifier if subst.contains(i.leafName) =>
+        bind(subst(i.leafName))
+      case p: ParenthesizedExpression =>
+        bind(p.child)
+      case t: TypedExpression =>
+        bind(t.child)
+      case a: SingleColumn =>
+        bind(a.expr)
+      case a: Alias =>
+        bind(a.expr)
+      case m: MultiSourceColumn =>
+        val bound = m.inputs.map(bindExpr)
+        Coalesce(bound, bound.map(_.ptype).reduce(PType.common))
+      case r: ResolvedIdentifier =>
+        column(None, r.leafName, e)
+      case i: Identifier =>
+        i.leafName match
+          case "true" =>
+            Const(true, PType.Bool)
+          case "false" =>
+            Const(false, PType.Bool)
+          case _ =>
+            column(None, i.leafName, e)
+      case d: DotRef =>
+        bindDotRef(d)
+      case _: NullLiteral =>
+        Const(null, PType.Null)
+      case _: TrueLiteral =>
+        Const(true, PType.Bool)
+      case _: FalseLiteral =>
+        Const(false, PType.Bool)
+      case l: LongLiteral =>
+        if l.value >= Int.MinValue && l.value <= Int.MaxValue then
+          Const(l.value.toInt, PType.Int32)
+        else
+          Const(l.value, PType.Int64)
+      case d: DoubleLiteral =>
+        Const(d.value, PType.Float64)
+      case d: DecimalLiteral =>
+        val v = JBigDecimal(d.value)
+        if v.precision() > 38 && d.value.forall(_.isDigit) then
+          throw StatusCode
+            .INVALID_ARGUMENT
+            .newException(s"The number ${d.value} has more than 38 digits")
+        Const(v, PType.decimal(math.max(v.precision(), v.scale()), v.scale()))
+      case s: StringLiteral =>
+        Const(s.unquotedValue, PType.Str)
+      case s: StringPart =>
+        Const(s.value, PType.Str)
+      case g: GenericLiteral =>
+        TypeCasts.checkSupported(g.literalType, planner.otherEngineHint)
+        val t = PType.fromDataType(g.literalType)
+        Const(ValueOps.cast(g.value.unquotedValue, PType.Str, t), t)
+      case t: TimestampLiteral =>
+        Const(ValueOps.parseTimestamp(t.value), PType.Timestamp)
+      case i: IntervalLiteral =>
+        Const(intervalOf(i), PType.IntervalT)
+      case j: JsonLiteral =>
+        Const(j.value, PType.Str)
+      case c: Cast =>
+        val child = bind(c.expr)
+        val range = TypeCasts.integerRange(c.castType)
+        TypeCasts.checkSupported(c.castType, planner.otherEngineHint)
+        val t = range.map(_.ptype).getOrElse(PType.fromDataType(c.castType))
+        child match
+          case _ if range.nonEmpty =>
+            val r = range.get
+            // The whole cast is one call, so that nothing unwraps it without its range check
+            val f =
+              RowFns(
+                s"${
+                    if c.tryCast then
+                      "try_"
+                    else
+                      ""
+                  }cast_${r.name}",
+                Seq(child),
+                t
+              )("integer_range_cast", r.name, child.ptype, c.tryCast)
+            child match
+              case Const(null, _) =>
+                Const(null, t)
+              case Const(v, from) =>
+                // A value out of the range fails only when a row evaluates the cast
+                try
+                  Const(r.cast(v, from, c.tryCast), t)
+                catch
+                  case _: WvletLangException | _: ArithmeticException =>
+                    f
+              case _ =>
+                f
+          case Const(v, from) if !c.tryCast =>
+            Const(ValueOps.cast(v, from, t), t)
+          case _ =>
+            if child.ptype == t then
+              child
+            else
+              CastExpr(child, t, c.tryCast)
+        end match
+      case a: ArithmeticBinaryExpr =>
+        bindArith(a.exprType, bind(a.left), bind(a.right))
+      case u: ArithmeticUnaryExpr =>
+        val child = bind(u.child)
+        u.sign match
+          case Sign.Negative =>
+            child match
+              case Const(v: Interval, t) =>
+                Const(v.negate, t)
+              case Const(v, t) if v != null =>
+                Const(Kernels.negate(Vec.constant(t, v, 1)).get(0), t)
+              case _ if child.ptype == PType.IntervalT =>
+                RowFns("interval_negate", Seq(child), PType.IntervalT)("interval_negate")
+              case _ =>
+                Negate(child)
+          case _ =>
+            child
+      case n: Not =>
+        NotExpr(bind(n.child))
+      case a: And =>
+        AndExpr(bind(a.left), bind(a.right))
+      case o: Or =>
+        OrExpr(bind(o.left), bind(o.right))
+      // Wvlet's `x = null` and `x != null` are null checks
+      case Eq(l, _: NullLiteral, _) =>
+        IsNullExpr(bind(l), negate = false)
+      case NotEq(l, _: NullLiteral, _) =>
+        IsNullExpr(bind(l), negate = true)
+      case c: Eq =>
+        compare(CmpOp.Eq, c.left, c.right)
+      case c: NotEq =>
+        compare(CmpOp.Ne, c.left, c.right)
+      case c: LessThan =>
+        compare(CmpOp.Lt, c.left, c.right)
+      case c: LessThanOrEq =>
+        compare(CmpOp.Le, c.left, c.right)
+      case c: GreaterThan =>
+        compare(CmpOp.Gt, c.left, c.right)
+      case c: GreaterThanOrEq =>
+        compare(CmpOp.Ge, c.left, c.right)
+      case b: Between =>
+        AndExpr(compare(CmpOp.Ge, b.e, b.a), compare(CmpOp.Le, b.e, b.b))
+      case b: NotBetween =>
+        NotExpr(AndExpr(compare(CmpOp.Ge, b.e, b.a), compare(CmpOp.Le, b.e, b.b)))
+      case d: DistinctFrom =>
+        val (l, r) = unifyPair(bind(d.left), bind(d.right))
+        NullSafeDistinct(l, r, negate = false)
+      case d: NotDistinctFrom =>
+        val (l, r) = unifyPair(bind(d.left), bind(d.right))
+        NullSafeDistinct(l, r, negate = true)
+      case n: IsNull =>
+        IsNullExpr(bind(n.child), negate = false)
+      case n: IsNotNull =>
+        IsNullExpr(bind(n.child), negate = true)
+      case in: In =>
+        bindIn(in.a, in.list, negate = false)
+      case in: NotIn =>
+        bindIn(in.a, in.list, negate = true)
+      case t: TupleIn =>
+        bindTupleIn(t.tuple, t.list, negate = false)
+      case t: TupleNotIn =>
+        bindTupleIn(t.tuple, t.list, negate = true)
+      case t: TupleInRelation =>
+        planner.bindTupleInSubquery(this, tupleElements(t.tuple), t.in, negate = false)
+      case t: TupleNotInRelation =>
+        planner.bindTupleInSubquery(this, tupleElements(t.tuple), t.in, negate = true)
+      case in: InRelation =>
+        planner.bindInSubquery(this, in.a, in.in, negate = false)
+      case in: NotInRelation =>
+        planner.bindInSubquery(this, in.a, in.in, negate = true)
+      case ex: Exists =>
+        planner.bindExists(this, ex)
+      case s: SubQueryExpression =>
+        planner.bindScalarSubquery(this, s.query)
+      case l: Like =>
+        bindLike(l.left, l.right, l.escape, negate = false)
+      case l: NotLike =>
+        bindLike(l.left, l.right, l.escape, negate = true)
+      case r: RLike =>
+        ScalarFunctions.lookup("regexp_matches", Seq(bind(r.left), bind(r.right))).get
+      case r: NotRLike =>
+        NotExpr(ScalarFunctions.lookup("regexp_matches", Seq(bind(r.left), bind(r.right))).get)
+      case c: Contains =>
+        ScalarFunctions.lookup("contains", Seq(bind(c.left), bind(c.right))).get
+      case i: IfExpr =>
+        val t = PType.common(bind(i.onTrue).ptype, bind(i.onFalse).ptype)
+        CaseWhen(Seq(bind(i.cond) -> bind(i.onTrue)), Some(bind(i.onFalse)), resultType(t))
+      case c: CaseExpr =>
+        bindCase(c)
+      case s: InterpolatedString if isSqlTemplate(s) =>
+        bind(expandTemplates(s))
+      case g: GroupingKey =>
+        bind(g.child)
+      case f: FunctionArg =>
+        bind(f.value)
+      case s: InterpolatedString =>
+        // A string interpolation s"...": concatenation with NULL as an empty string
+        val parts = s.parts.map(bindExpr)
+        RowFns("string_interpolation", parts, PType.Str, nullSafe = true)(
+          "concat_strings",
+          parts.map(_.ptype)
+        )
+      case f: FunctionApply if f.window.isDefined =>
+        planner.windowRef(this, f)
+      case w: WindowApply =>
+        planner.windowRef(this, w)
+      case f: FunctionApply =>
+        bindFunction(f)
+      case a: ArrayConstructor =>
+        val vs = a.values.map(bindExpr)
+        RowFns("array", vs, PType.AnyT, nullSafe = true)("to_list")
+      case l: ListExpr =>
+        val vs = l.exprs.map(bindExpr)
+        RowFns("list", vs, PType.AnyT, nullSafe = true)("to_list")
+      case a: ArrayAccess =>
+        val arr = bind(a.arrayExpr)
+        val idx = bind(a.index)
+        RowFns("array_access", Seq(arr, idx), PType.AnyT)("element_at")
+      case s: StructValue =>
+        val names = s.fields.map(_.name)
+        val vs    = s.fields.map(f => bind(f.value))
+        RowFns("struct", vs, PType.AnyT, nullSafe = true)("struct", names)
+      case m: MapValue =>
+        val ks = m
+          .entries
+          .map { e =>
+            e.key match
+              // map {"a": 1} keys are strings
+              case d: DoubleQuotedIdentifier =>
+                Const(d.unquotedValue, PType.Str)
+              case k =>
+                bind(k)
+          }
+        val vs = m.entries.map(e => bind(e.value))
+        RowFns("map", ks ++ vs, PType.AnyT, nullSafe = true)("map", ks.size)
+      case x: Extract =>
+        val child = bind(x.expr)
+        RowFns(s"extract_${x.interval.name}", Seq(child), PType.Int64)(
+          "extract",
+          x.interval.name,
+          child.ptype,
+          x.interval == IntervalField.Year
+        )
+      case _: CurrentDate =>
+        Const((currentMicros() / ValueOps.MicrosPerDay).toInt, PType.Date)
+      case _: CurrentTimestamp =>
+        Const(currentMicros(), PType.TimestampTz)
+      case _: CurrentLocalTimeStamp =>
+        Const(currentMicros(), PType.Timestamp)
+      case a: AtTimeZone =>
+        atTimeZone(bind(a.expr), bind(a.timezone))
+      case n: NativeExpression if NativeFunction.isImplemented(n.name) =>
+        // Functions evaluated inside the compiler (e.g., ulid_string)
+        NativeFunction.callByName(n.name) match
+          case s: String =>
+            Const(s, PType.Str)
+          case i: Int =>
+            Const(i, PType.Int32)
+          case l: Long =>
+            Const(l, PType.Int64)
+          case d: Double =>
+            Const(d, PType.Float64)
+          case b: Boolean =>
+            Const(b, PType.Bool)
+          case other =>
+            error(s"Unsupported native value: ${other}", e)
+      case n: NativeExpression =>
+        error(s"Native expression ${n.name} is not supported by the engine", e)
+      case other =>
+        error(s"Unsupported expression in the engine: ${other.nodeName} (${other})", e)
+
+  end bindPlain
+
+  private def currentMicros(): Long = planner.queryMicros
+
+  /**
+    * `x AT TIME ZONE zone`, as in DuckDB: a plain timestamp is read as wall-clock time in the zone
+    * and becomes an instant (TIMESTAMPTZ); an instant becomes its wall-clock time in the zone
+    */
+  private def atTimeZone(x: VExpr, zone: VExpr): VExpr =
+    val z = castTo(zone, PType.Str)
+    x.ptype match
+      case PType.TimestampTz =>
+        RowFns("timezone", Seq(x, z), PType.Timestamp)("to_local")
+      case PType.Null =>
+        Const(null, PType.TimestampTz)
+      case _ =>
+        RowFns("timezone", Seq(castTo(x, PType.Timestamp), z), PType.TimestampTz)("to_instant")
+
+  private def resultType(t: PType): PType =
+    if t == PType.Null then
+      PType.Str
+    else
+      t
+
+  private def bindDotRef(d: DotRef): VExpr =
+    val name = d.name.leafName
+    d.qualifier match
+      case q: Identifier if subst.contains(q.leafName) =>
+        structField(bind(subst(q.leafName)), name)
+      case q: Identifier if scope.find(Some(q.leafName), name).isDefined =>
+        column(Some(q.leafName), name, d)
+      case q: DotRef =>
+        // catalog.schema.table.column or struct.field.field
+        val full = qualifiedName(d)
+        val qual = full.dropRight(1)
+        scope.find(Some(qual.last), name) match
+          case Some((idx, f)) =>
+            ColRef(idx, f.ptype, f.name)
+          case None =>
+            structField(bind(q), name)
+      case q: Identifier =>
+        // A struct column or a qualifier unknown to this scope
+        scope.find(None, q.leafName) match
+          case Some((idx, f)) =>
+            structField(ColRef(idx, f.ptype, f.name), name)
+          case None =>
+            column(Some(q.leafName), name, d)
+      case other =>
+        structField(bind(other), name)
+
+  /**
+    * The receiver of a method-style call of an aggregate or window function, `x.f(y)`, which is its
+    * first argument. `_` stands for the rows
+    */
+  def receiver(f: FunctionApply): List[Expression] =
+    f.base match
+      case d: DotRef =>
+        d.qualifier match
+          case _: ContextInputRef =>
+            Nil
+          case i: Identifier if i.leafName == "_" =>
+            Nil
+          case q =>
+            List(q)
+      case _ =>
+        Nil
+
+  private def isNamePath(e: Expression): Boolean =
+    e match
+      case _: Identifier =>
+        true
+      case d: DotRef =>
+        isNamePath(d.qualifier)
+      case _ =>
+        false
+
+  private def qualifiedName(e: Expression): List[String] =
+    e match
+      case d: DotRef =>
+        qualifiedName(d.qualifier) :+ d.name.leafName
+      case i: Identifier =>
+        List(i.leafName)
+      case _ =>
+        Nil
+
+  /**
+    * The field of a struct (or the value of a map key). A value of another type has no fields, e.g.
+    * a call of an unknown method `s.foo` that the compiler left as is
+    */
+  private def structField(e: VExpr, name: String): VExpr =
+    def fail(typeName: String) = throw RowFns.fieldError(name, typeName)
+    e.ptype match
+      case PType.AnyT | PType.Null =>
+        RowFns(s"field_${name}", Seq(e), PType.AnyT)("struct_field", name)
+      case t =>
+        fail(t.toDataType.typeName.name)
+
+  private def unifyPair(l: VExpr, r: VExpr): (VExpr, VExpr) =
+    val t = PType.compared(l.ptype, r.ptype)
+    (comparedIn(l, t), comparedIn(r, t))
+
+  private def compare(op: CmpOp, left: Expression, right: Expression): VExpr =
+    val l = bind(left)
+    val r = bind(right)
+    if l.ptype == PType.Null || r.ptype == PType.Null then
+      return Const(null, PType.Bool)
+    val t =
+      (l.ptype, r.ptype) match
+        case (PType.AnyT, _) | (_, PType.AnyT) =>
+          PType.AnyT
+        case (a, b) =>
+          PType.compared(a, b)
+    if t == PType.AnyT then
+      Compare(op, l, r)
+    else
+      val cl            = comparedIn(l, t)
+      val cr            = comparedIn(r, t)
+      val dateUnwrapped =
+        if unwrapDateCasts then
+          BoundExprSimplifier.unwrapDateCompare(op, cl, cr)
+        else
+          None
+      dateUnwrapped.getOrElse {
+        if unwrapCasts then
+          BoundExprSimplifier.unwrapCompare(op, cl, cr, roundLiterals)
+        else
+          Compare(op, cl, cr)
+      }
+
+  def bindArith(op: BinaryExprType, l: VExpr, r: VExpr): VExpr =
+    val aop =
+      op match
+        case BinaryExprType.Add =>
+          ArithOp.Add
+        case BinaryExprType.Subtract =>
+          ArithOp.Sub
+        case BinaryExprType.Multiply =>
+          ArithOp.Mul
+        case BinaryExprType.Divide =>
+          ArithOp.Div
+        case BinaryExprType.DivideInt =>
+          ArithOp.IntDiv
+        case BinaryExprType.Modulus =>
+          ArithOp.Mod
+    val addOrSub = aop == ArithOp.Add || aop == ArithOp.Sub
+    (l.ptype, r.ptype) match
+      case (PType.IntervalT, PType.IntervalT) if addOrSub =>
+        val sub = aop == ArithOp.Sub
+        RowFns("interval_add", Seq(l, r), PType.IntervalT)("interval_add", sub)
+      // date/timestamp +- interval
+      case (t, PType.IntervalT) if addOrSub && isIntervalBase(t) =>
+        r match
+          case Const(iv: Interval, _) =>
+            addInterval(
+              l,
+              if aop == ArithOp.Sub then
+                iv.negate
+              else
+                iv
+            )
+          case _ =>
+            addDynamicInterval(l, r, negate = aop == ArithOp.Sub)
+      case (PType.IntervalT, t) if aop == ArithOp.Add && isIntervalBase(t) =>
+        l match
+          case Const(iv: Interval, _) =>
+            addInterval(r, iv)
+          case _ =>
+            addDynamicInterval(r, l, negate = false)
+      case (PType.IntervalT, t) if t.isNumeric && (aop == ArithOp.Mul || aop == ArithOp.Div) =>
+        scaleInterval(l, r, divide = aop == ArithOp.Div)
+      case (t, PType.IntervalT) if t.isNumeric && aop == ArithOp.Mul =>
+        scaleInterval(r, l, divide = false)
+      case _ =>
+        (l.ptype, r.ptype) match
+          case (PType.Null, _) | (_, PType.Null) =>
+            Const(
+              null,
+              if l.ptype == PType.Null then
+                r.ptype
+              else
+                l.ptype
+            )
+          case (PType.Str, _) | (_, PType.Str) if aop == ArithOp.Add =>
+            // Wvlet string concatenation: NULL is an empty string
+            RowFns("string_concat", Seq(l, r), PType.Str, nullSafe = true)(
+              "concat_strings",
+              Seq(l.ptype, r.ptype)
+            )
+          case (PType.Date, t) if t.isIntegral && (aop == ArithOp.Add || aop == ArithOp.Sub) =>
+            val sign =
+              if aop == ArithOp.Add then
+                1
+              else
+                -1
+            RowFns("date_add_days", Seq(l, r), PType.Date)("date_add_days", sign)
+          case (t, PType.Date) if t.isIntegral && aop == ArithOp.Add =>
+            RowFns("date_add_days", Seq(r, l), PType.Date)("date_add_days", 1)
+          case (PType.Date, PType.Date) if aop == ArithOp.Sub =>
+            RowFns("date_diff_days", Seq(l, r), PType.Int64)("date_diff_days")
+          case (a, b)
+              if (a.isTimestamp || a == PType.Date) &&
+                (b.isTimestamp || b == PType.Date) && aop == ArithOp.Sub =>
+            RowFns("timestamp_diff", Seq(l, r), PType.IntervalT)("timestamp_diff", l.ptype, r.ptype)
+          case (a, b) if a.isNumeric && b.isNumeric =>
+            Arith(aop, l, r, arithType(aop, a, b))
+          case (a, b) =>
+            throw StatusCode
+              .INVALID_ARGUMENT
+              .newException(s"Unsupported arithmetic: ${a} ${aop.symbol} ${b}")
+    end match
+
+  end bindArith
+
+  /** Whether an interval is added to values of this type (as a timestamp, for a string) */
+  private def isIntervalBase(t: PType): Boolean = t == PType.Date || t.isTimestamp || t == PType.Str
+
+  /** interval * n, or interval / n, as DuckDB: exact per field for an integer factor */
+  private def scaleInterval(interval: VExpr, n: VExpr, divide: Boolean): VExpr =
+    if !divide && n.ptype.isIntegral then
+      RowFns("interval_mul", Seq(interval, castTo(n, PType.Int64)), PType.IntervalT)("interval_mul")
+    else
+      RowFns("interval_mul_double", Seq(interval, castTo(n, PType.Float64)), PType.IntervalT)(
+        "interval_mul_double",
+        divide
+      )
+
+  /** The type of `base + interval`, as in DuckDB: a date or a string is added as a timestamp */
+  private def intervalBaseType(t: PType): PType =
+    t match
+      case PType.Date | PType.Str =>
+        PType.Timestamp
+      case other =>
+        other
+
+  private def addInterval(base: VExpr, iv: Interval): VExpr =
+    val t = intervalBaseType(base.ptype)
+    RowFns("add_interval", Seq(castTo(base, t)), t)("add_interval", iv)
+
+  /** base +- an interval computed per row */
+  private def addDynamicInterval(base: VExpr, interval: VExpr, negate: Boolean): VExpr =
+    val t = intervalBaseType(base.ptype)
+    val b = castTo(base, t)
+    RowFns("add_interval", Seq(b, interval), t)("add_dynamic_interval", negate)
+
+  private def decimalOf(t: PType): PType.Decimal =
+    t match
+      case d: PType.Decimal =>
+        d
+      case PType.Int32 =>
+        PType.Decimal(10, 0)
+      case _ =>
+        PType.Decimal(19, 0)
+
+  private def arithType(op: ArithOp, a: PType, b: PType): PType =
+    if a == PType.Float64 || b == PType.Float64 then
+      PType.Float64
+    else if a.isIntegral && b.isIntegral then
+      op match
+        case ArithOp.Div =>
+          PType.Float64
+        case _ =>
+          PType.Int64
+    else
+      // At least one decimal
+      val x = decimalOf(a)
+      val y = decimalOf(b)
+      op match
+        case ArithOp.Add | ArithOp.Sub =>
+          val scale = math.max(x.scale, y.scale)
+          val ints  = math.max(x.precision - x.scale, y.precision - y.scale)
+          PType.decimal(ints + scale + 1, scale)
+        case ArithOp.Mul =>
+          PType.decimal(x.precision + y.precision, x.scale + y.scale)
+        case ArithOp.Div =>
+          PType.Float64
+        // A quotient of unsigned longs may not fit in a long
+        case ArithOp.IntDiv if x == PType.UInt64 && y.scale == 0 =>
+          PType.UInt64
+        case ArithOp.IntDiv =>
+          PType.Int64
+        case ArithOp.Mod =>
+          PType.decimalUnion(x, y)
+
+  private def bindIn(a: Expression, list: List[Expression], negate: Boolean): VExpr =
+    // `${v}` placeholders bound to list expressions expand in place
+    val items = list.flatMap {
+      case i: Identifier if subst.contains(i.leafName) =>
+        subst(i.leafName) match
+          case l: ListExpr =>
+            l.exprs
+          case other =>
+            List(other)
+      case l: ListExpr =>
+        l.exprs
+      case other =>
+        List(other)
+    }
+    items.map(unwrapArg) match
+      case List(s: SubQueryExpression) =>
+        // x [NOT] IN (subquery) outside a filter conjunct: the subquery's values, not a scalar
+        planner.bindInSubquery(this, a, s.query, negate)
+      case _ =>
+        bindInItems(bind(a), items, negate)
+
+  private def bindInItems(target: VExpr, items: List[Expression], negate: Boolean): VExpr =
+    val bound = items.map(bindExpr)
+    val t     = PType.comparedOf(target.ptype +: bound.map(_.ptype))
+    val tgt   = comparedIn(target, t)
+    if bound.forall(_.isInstanceOf[Const]) then
+      val values    = bound.map(b => comparedIn(b, t).asInstanceOf[Const].value)
+      val hasNull   = values.contains(null)
+      val set       = values.filter(_ != null).toSet
+      val unwrapped =
+        if unwrapCasts then
+          BoundExprSimplifier.unwrapInList(tgt, set, hasNull, negate)
+        else
+          None
+      unwrapped.getOrElse(InList(tgt, set, hasNull, negate))
+    else
+      InExprs(tgt, bound.map(b => comparedIn(b, t)), negate)
+
+  private def tupleElements(e: Expression): List[Expression] =
+    unwrapArg(e) match
+      case r: RowConstructor =>
+        r.values
+      case p: ParenthesizedExpression =>
+        tupleElements(p.child)
+      case other =>
+        List(other)
+
+  /** (a, b) [NOT] IN ((1, 'x'), ...): a disjunction of conjunctions, keeping SQL NULL semantics */
+  private def bindTupleIn(tuple: Expression, list: List[Expression], negate: Boolean): VExpr =
+    val target = tupleElements(tuple)
+    list.map(unwrapArg) match
+      case List(s: SubQueryExpression) =>
+        planner.bindTupleInSubquery(this, target, s.query, negate)
+      case items0 =>
+        // `${v}` placeholders bound to lists expand in place, as in bindIn
+        val items = items0.flatMap {
+          case i: Identifier if subst.contains(i.leafName) =>
+            subst(i.leafName) match
+              case l: ListExpr =>
+                l.exprs
+              case other =>
+                List(other)
+          case l: ListExpr =>
+            l.exprs
+          case other =>
+            List(other)
+        }
+        val disjuncts = items.map { item =>
+          val values = tupleElements(item)
+          if values.size != target.size then
+            throw StatusCode
+              .INVALID_ARGUMENT
+              .newException(s"Tuple size mismatch: ${target.size} vs ${values.size}")
+          target
+            .zip(values)
+            .map((t, v) => Eq(t, v, NoSpan): Expression)
+            .reduce((a, b) => And(a, b, NoSpan))
+        }
+        val cond =
+          disjuncts match
+            case Nil =>
+              Const(false, PType.Bool)
+            case _ =>
+              // A balanced OR tree keeps long tuple lists from building deep recursion
+              def balanced(xs: IndexedSeq[Expression]): Expression =
+                if xs.size == 1 then
+                  xs.head
+                else
+                  val (l, r) = xs.splitAt(xs.size / 2)
+                  Or(balanced(l), balanced(r), NoSpan)
+              bind(balanced(disjuncts.toIndexedSeq))
+        if negate then
+          NotExpr(cond)
+        else
+          cond
+    end match
+
+  end bindTupleIn
+
+  /**
+    * list_transform / list_filter / list_reduce with a lambda. The lambda body is bound over its
+    * parameters, typed by the list elements, and evaluated over all elements of a list at once
+    * (sequentially for reduce). A constant list gives the element type at plan time; for other
+    * lists (e.g. a column) the body is bound on first use from the element values, once per element
+    * type
+    */
+  private def bindLambdaCall(name: String, f: FunctionApply, callArgs: List[Expression]): VExpr =
+    val isReduce =
+      name match
+        case "list_reduce" | "array_reduce" | "reduce" =>
+          true
+        case _ =>
+          false
+    val (listArg, lambda, initArg) =
+      // The list may be the receiver of a method call: xs.list_transform(x -> x + 1). A reduce
+      // may take an initial value last, as DuckDB's list_reduce(xs, f, init)
+      callArgs match
+        case List(l, lam: LambdaExpr) =>
+          (l, lam, None)
+        case List(l, lam: LambdaExpr, init) if isReduce =>
+          (l, lam, Some(init))
+        case _ =>
+          error(s"${name} expects a list and a lambda", f)
+    val arity =
+      if isReduce then
+        2
+      else
+        1
+    if lambda.args.size != arity then
+      error(s"${name} expects a lambda with ${arity} parameter(s)", f)
+    val list                               = bind(listArg)
+    val init                               = initArg.map(bind)
+    def bodyOver(types: Seq[PType]): VExpr =
+      val schema = Schema(lambda.args.zip(types).map((p, t) => Field(p.leafName, t)).toIndexedSeq)
+      Binder(planner, BindScope(schema)).bind(lambda.body)
+
+    // The result type, the registry entry, and its parameters after the common ones, for lists of
+    // the given element type
+    def compile(elemType: PType): (PType, String, Seq[Any]) =
+      name match
+        case _ if isReduce =>
+          // The accumulator takes the common type of the seed (the initial value, or the first
+          // element) and the body result
+          val seedType = init.map(_.ptype).getOrElse(elemType)
+          val accType  = PType.common(seedType, bodyOver(Seq(seedType, elemType)).ptype)
+          val body     = bodyOver(Seq(accType, elemType))
+          (accType, "list_reduce_lambda", Seq(body, seedType, accType, elemType, init.isDefined))
+        case _ =>
+          (PType.AnyT, "list_lambda", Seq(bodyOver(Seq(elemType)), elemType))
+
+    val inputs       = list +: init.toSeq
+    val lambdaText   = KeyedFn.textOf(lambda)
+    val isVolatile   = Binder.callsVolatile(lambda.body)
+    val readsContext = Binder.readsContext(lambda.body)
+    val common       = Seq(name, list.ptype, lambdaText, isVolatile, readsContext)
+    listElementType(list) match
+      case PType.AnyT if !list.isConstant && !list.isInstanceOf[Const] =>
+        val compiled = java.util.concurrent.ConcurrentHashMap[PType, Array[Any] => Any]()
+        RowFn(
+          name,
+          inputs,
+          PType.AnyT,
+          KeyedFn.ofLambda(lambdaText, isVolatile, readsContext = readsContext) { a =>
+            val elems = CollectionArguments.list(name, list, a(0))
+            compiled.computeIfAbsent(
+              elementTypeOf(elems),
+              t =>
+                val (_, entry, params) = compile(t)
+                RowFns.resolve(entry, common ++ params)
+            )(a)
+          },
+          ref = FnRef.Opaque("dynamic_lambda")
+        )
+      case elemType =>
+        val (ptype, entry, params) = compile(elemType)
+        RowFns(name, inputs, ptype)(entry, (common ++ params)*)
+    end match
+
+  end bindLambdaCall
+
+  /**
+    * zip_with(xs, ys, (x, y) -> ...): the lambda over the elements at the same position, with the
+    * shorter list padded with NULL. As in bindLambdaCall, a list whose element type is unknown at
+    * plan time (e.g. a column) has the body bound on first use, once per pair of element types
+    */
+  private def bindZipWith(f: FunctionApply, callArgs: List[Expression]): VExpr =
+    val (xsArg, ysArg, lambda) =
+      callArgs match
+        case List(xs, ys, lam: LambdaExpr) =>
+          (xs, ys, lam)
+        case _ =>
+          error("zip_with expects two lists and a lambda", f)
+    if lambda.args.size != 2 then
+      error("zip_with expects a lambda with 2 parameter(s)", f)
+    val xs                                            = bind(xsArg)
+    val ys                                            = bind(ysArg)
+    def compile(xType: PType, yType: PType): Seq[Any] =
+      val schema = Schema(
+        IndexedSeq(Field(lambda.args(0).leafName, xType), Field(lambda.args(1).leafName, yType))
+      )
+      Seq(Binder(planner, BindScope(schema)).bind(lambda.body), xType, yType)
+
+    val lambdaText   = KeyedFn.textOf(lambda)
+    val isVolatile   = Binder.callsVolatile(lambda.body)
+    val readsContext = Binder.readsContext(lambda.body)
+    val common       = Seq(xs.ptype, ys.ptype, lambdaText, isVolatile, readsContext)
+    val xStatic      = listElementType(xs)
+    val yStatic      = listElementType(ys)
+    def isDynamic(e: VExpr, t: PType): Boolean =
+      t == PType.AnyT && !e.isConstant && !e.isInstanceOf[Const]
+    val xDynamic = isDynamic(xs, xStatic)
+    val yDynamic = isDynamic(ys, yStatic)
+    if xDynamic || yDynamic then
+      val compiled = java.util.concurrent.ConcurrentHashMap[(PType, PType), Array[Any] => Any]()
+      RowFn(
+        "zip_with",
+        Seq(xs, ys),
+        PType.AnyT,
+        KeyedFn.ofLambda(lambdaText, isVolatile, readsContext = readsContext) { a =>
+          val types = (
+            if xDynamic then
+              elementTypeOf(CollectionArguments.list("zip_with", xs, a(0)))
+            else
+              xStatic
+            ,
+            if yDynamic then
+              elementTypeOf(CollectionArguments.list("zip_with", ys, a(1)))
+            else
+              yStatic
+          )
+          compiled.computeIfAbsent(
+            types,
+            t => RowFns.resolve("zip_with_lambda", common ++ compile(t._1, t._2))
+          )(a)
+        },
+        ref = FnRef.Opaque("dynamic_lambda")
+      )
+    else
+      RowFns("zip_with", Seq(xs, ys), PType.AnyT)(
+        "zip_with_lambda",
+        (common ++ compile(xStatic, yStatic))*
+      )
+    end if
+
+  end bindZipWith
+
+  private def bindLike(
+      left: Expression,
+      right: Expression,
+      escape: Option[Expression],
+      negate: Boolean
+  ): VExpr =
+    val l = bind(left)
+    bind(right) match
+      case Const(p: String, _) =>
+        val esc = escape
+          .map(bindExpr)
+          .collect {
+            case Const(e: String, _) if e.nonEmpty =>
+              e.charAt(0)
+          }
+        LikeExpr(l, p, negate, escape = esc)
+      case Const(null, _) =>
+        Const(null, PType.Bool)
+      case r =>
+        RowFns("like", Seq(l, r), PType.Bool)("like", negate)
+
+  private def bindCase(c: CaseExpr): VExpr =
+    val whens = c
+      .whenClauses
+      .map { w =>
+        val cond =
+          c.target match
+            case Some(t) =>
+              compare(CmpOp.Eq, t, w.condition)
+            case None =>
+              bind(w.condition)
+        cond -> bind(w.result)
+      }
+    val elseExpr = c.elseClause.map(bindExpr)
+    val t        = (whens.map(_._2.ptype) ++ elseExpr.map(_.ptype)).reduce(PType.common)
+    CaseWhen(whens, elseExpr, resultType(t))
+
+  private def bindFunction(f: FunctionApply): VExpr =
+    val name = functionName(f)
+    if Aggregates.isAggregate(name) then
+      throw StatusCode
+        .INVALID_ARGUMENT
+        .newException(s"Aggregate function ${name} is not allowed here")
+    Binder
+      .modifierOf(f)
+      .foreach(m => error(s"${m} is not supported in the scalar function ${name}", f))
+    // Method-style call on a receiver: x.fn(args) when fn is not a qualified column
+    val receiverArgs: List[Expression] =
+      f.base match
+        case d: DotRef
+            if isNamePath(d.qualifier) &&
+              ScalarFunctions.isDefined(qualifiedName(d).mkString(".")) =>
+          // A function with a dotted name
+          Nil
+        case d: DotRef =>
+          List(d.qualifier)
+        case _ =>
+          Nil
+    val argList =
+      f.args match
+        // The SQL parser passes trim(chars from s) as trim(chars, from = s)
+        case List(chars, s) if name == "trim" && s.name.exists(_.name == "from") =>
+          chars.value match
+            case i: Identifier if TrimSides.contains(i.leafName.toLowerCase) =>
+              error(s"trim(${i.leafName} from ...) is not supported in the engine", f)
+            case c =>
+              List(s.value, c)
+        case args =>
+          args.map(Binder.argOf)
+    name match
+      case "cast" | "try_cast" =>
+        error(s"Unexpected cast function call", f)
+      case _ =>
+    // bind (not bindExpr): arguments may be aggregates in aggregation mode, e.g., x.sum.round(1)
+    lazy val args = (receiverArgs ++ argList).map(bind)
+    name match
+      case "count_star" =>
+        error("count(*) is only allowed in aggregations", f)
+      case "date_sub" if args.size == 3 =>
+        // DuckDB's date_sub(part, start, end): the number of complete parts between the two
+        val part =
+          args.head match
+            case Const(v, _) =>
+              v.toString
+            case _ =>
+              error("date_sub requires a constant part", f)
+        RowFns("date_sub", Seq(args(1), args(2)), PType.Int64)(
+          "date_sub",
+          part,
+          args(1).ptype,
+          args(2).ptype
+        )
+      case "date_add" if args.size == 3 =>
+        // Trino-style date_add(unit, n, date)
+        val unit =
+          args.head match
+            case Const(v, _) =>
+              v.toString
+            case _ =>
+              error("date_add requires a constant unit", f)
+        val t = args(2).ptype
+        RowFns("date_add", Seq(args(1), args(2)), t)("date_add_unit", unit, t)
+      case IntervalFunction =>
+        val unit =
+          args(1) match
+            case Const(v, _) =>
+              v.toString
+            case _ =>
+              error("interval requires a constant unit", f)
+        // Validate the unit at bind time, also for per-row amounts
+        intervalOf(unit, 0)
+        args(0) match
+          case Const(null, _) =>
+            Const(null, PType.IntervalT)
+          case Const(v, t) =>
+            Const(
+              intervalOf(unit, ValueOps.toDouble(ValueOps.cast(v, t, PType.Float64))),
+              PType.IntervalT
+            )
+          case n =>
+            RowFns("interval", Seq(castTo(n, PType.Float64)), PType.IntervalT)("interval_of", unit)
+      case "zip_with" if f.args.exists(_.value.isInstanceOf[LambdaExpr]) =>
+        bindZipWith(f, receiverArgs ++ argList)
+      case _ if LambdaFunctions.contains(name) && f.args.exists(_.value.isInstanceOf[LambdaExpr]) =>
+        bindLambdaCall(name, f, receiverArgs ++ argList)
+      case "now" if args.isEmpty =>
+        Const(currentMicros(), PType.TimestampTz)
+      case "date_add" if args.size == 2 =>
+        args(1) match
+          case Const(iv: Interval, _) =>
+            addInterval(args(0), iv)
+          case _ =>
+            bindArith(BinaryExprType.Add, args(0), args(1))
+      case _ =>
+        ScalarFunctions.lookup(name, args) match
+          case Some(x) =>
+            if args.nonEmpty && args.forall(_.isConstant) && x.isInstanceOf[RowFn] &&
+              !ScalarFunctions.volatileFunctions.contains(name)
+            then
+              // Fold constant calls
+              val v = x.eval(Batch.ofRows(1))
+              Const(v.get(0), x.ptype)
+            else
+              x
+          case None =>
+            throw StatusCode
+              .NOT_IMPLEMENTED
+              .newException(s"Unsupported function in the engine: ${name}")
+    end match
+
+  end bindFunction
+
+end Binder

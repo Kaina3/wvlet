@@ -1,0 +1,474 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine.catalog.lstore
+
+import wvlet.lang.api.StatusCode
+import wvlet.lang.api.WvletLangException
+import wvlet.lang.engine.catalog.ScanSpec
+import wvlet.lang.engine.catalog.TableAlteration
+import wvlet.lang.engine.catalog.TableSource
+import wvlet.lang.engine.vector.*
+import wvlet.lang.lstore.LocalLogStorage
+import wvlet.lang.lstore.LogBranches
+import wvlet.uni.io.FileSystem
+import wvlet.uni.io.IOPath
+
+import java.math.BigDecimal as JBigDecimal
+
+/**
+  * The golden L-Store databases under `spec/lstore/` (`design/lstore-format.md`): how the current
+  * one is written, and the description of a database that `expected.txt` of each holds. A database
+  * written by an older release must describe the same in every later build.
+  */
+object LogGoldenDatabases:
+  /** The golden databases, oldest first; each is a folder of `spec/lstore/` */
+  val releases: Seq[String] = Seq(
+    "legacy-0",
+    "format-1",
+    "format-1-expired",
+    "restore-table-1",
+    "format-1-column-ids",
+    "format-1-full-root",
+    "rewrite-files-1",
+    "format-1-truncated",
+    "field-id-base-1",
+    "feature-builds-1",
+    "format-1-marks-truncated",
+    "format-1-retired-bytes-truncated",
+    "iceberg-export-1",
+    "iceberg-export-2",
+    "format-1-retired-files-truncated"
+  )
+
+  /** The folder of `spec/lstore/<release>` from the test's working folder */
+  def folder(release: String): IOPath = Seq(s"spec/lstore/${release}", s"../spec/lstore/${release}")
+    .map(IOPath.parse)
+    .find(FileSystem.isDirectory)
+    .getOrElse(throw IllegalStateException(s"spec/lstore/${release} is missing"))
+
+  /**
+    * Copies every file of the database at `from` to the empty folder `to`, except the Iceberg
+    * metadata of exports, which names files by absolute paths of `from`
+    */
+  def copy(from: String, to: String): Unit =
+    val src = LocalLogStorage(from)
+    val dst = LocalLogStorage(to)
+    src
+      .list("", limit = Int.MaxValue)
+      .filterNot(p => p.contains(IcebergExport.Folder) && p.contains("/metadata/"))
+      .foreach(p => dst.put(p, src.read(p).get))
+
+  private def batch(schema: Schema, rows: Seq[Seq[Any]]): Seq[Batch] = Seq(
+    Batch(
+      schema
+        .fields
+        .indices
+        .map(i => Vec.fromValues(schema.fields(i).ptype, rows.map(_(i))))
+        .toArray,
+      rows.size
+    )
+  )
+
+  private def date(days: Int): Int        = days
+  private def micros(sec: Long): Long     = sec * 1000000L + 123456L
+  private def dec(s: String): JBigDecimal = JBigDecimal(s)
+
+  /**
+    * Writes the current golden database into the empty folder `root`: tables of every column type,
+    * save, append, delete, alter (add, rename, widen, property), rename and drop, a snapshot,
+    * partition sets, a root with a state hash, a write after the root, a branch, `restore table` of
+    * a dropped table and of a live one rolled back (feature `restore_table`), and metadata-only
+    * column changes (rename, add, widen, drop; reader feature `column_ids`) with appends after
+    * them, and a rewrite of events' files sorted by id (reader feature `rewrite_files`) with an
+    * append after it. Data files carry each column as Parquet `field_id` column id + 1 (reader
+    * feature `field_id_base`)
+    */
+  def write(root: String): Unit =
+    FileSystem.createDirectoryIfNotExists(IOPath.parse(root))
+    val w = LogWarehouse(root)
+    // Every write of this one lists its files in a partition set
+    val sets = new LogWarehouse(root, w.catalog, maxInlineFileBytes = 1)
+
+    val events = Schema(
+      IndexedSeq(
+        Field("id", PType.Int64),
+        Field("name", PType.Str),
+        Field("score", PType.Float64),
+        Field("flag", PType.Bool)
+      )
+    )
+    w.replace(
+      "events",
+      events,
+      batch(
+        events,
+        Seq(
+          Seq(1L, "alpha", 1.5, true),
+          Seq(2L, "beta", -2.25, false),
+          Seq(3L, "g" * 70, 0.125, true)
+        )
+      ),
+      Map("owner" -> "golden")
+    )
+    w.refresh()
+    w.append(
+      "events",
+      events,
+      batch(events, Seq(Seq(4L, null, null, null), Seq(5L, "", 3.5, false)))
+    )
+    w.refresh()
+
+    // delete where id = 2: rewrite the first file without it
+    val (parts, _) = w.parts("events", events, None)
+    w.replaceFiles(
+      "events",
+      events,
+      Seq(parts.head.asInstanceOf[LogPart].filePath),
+      batch(events, Seq(Seq(1L, "alpha", 1.5, true), Seq(3L, "g" * 70, 0.125, true))),
+      None
+    )
+    w.refresh()
+
+    val typed = Schema(
+      IndexedSeq(
+        Field("n", PType.Int32),
+        Field("d", PType.Date),
+        Field("ts", PType.Timestamp),
+        Field("tz", PType.TimestampTz),
+        Field("amount", PType.Decimal(10, 2)),
+        Field("big", PType.Decimal(30, 4))
+      )
+    )
+    w.replace(
+      "typed",
+      typed,
+      batch(
+        typed,
+        Seq(
+          Seq(
+            1,
+            date(20000),
+            micros(1700000000L),
+            micros(1700000000L),
+            dec("12.50"),
+            dec("1.0000")
+          ),
+          Seq(-7, date(-1), micros(-1L), null, dec("-0.01"), null)
+        )
+      ),
+      Map.empty
+    )
+    w.refresh()
+
+    // alter: add and rename a column of events, widen int to long in typed, set a property
+    val altered = Schema(
+      IndexedSeq(
+        Field("id", PType.Int64),
+        Field("name", PType.Str),
+        Field("points", PType.Float64),
+        Field("flag", PType.Bool),
+        Field("note", PType.Str)
+      )
+    )
+    w.alter(
+      "events",
+      Seq(
+        TableAlteration.AddColumn(Field("note", PType.Str)),
+        TableAlteration.RenameColumn("score", "points")
+      ),
+      () =>
+        batch(
+          altered,
+          Seq(
+            Seq(1L, "alpha", 1.5, true, null),
+            Seq(3L, "g" * 70, 0.125, true, null),
+            Seq(4L, null, null, null, null),
+            Seq(5L, "", 3.5, false, null)
+          )
+        )
+    )
+    w.refresh()
+    val widened = Schema(typed.fields.updated(0, Field("n", PType.Int64)))
+    w.alter(
+      "typed",
+      Seq(
+        TableAlteration.WidenColumn("n", PType.Int64),
+        TableAlteration.SetProperty("note", "widened")
+      ),
+      () =>
+        batch(
+          widened,
+          Seq(
+            Seq(
+              1L,
+              date(20000),
+              micros(1700000000L),
+              micros(1700000000L),
+              dec("12.50"),
+              dec("1.0000")
+            ),
+            Seq(-7L, date(-1), micros(-1L), null, dec("-0.01"), null)
+          )
+        )
+    )
+    w.refresh()
+
+    // Partition sets: a save and an append of logs, each a pointer
+    val logs = Schema(IndexedSeq(Field("seq", PType.Int64), Field("msg", PType.Str)))
+    sets.replace("logs", logs, batch(logs, (1 to 5).map(i => Seq(i.toLong, s"m${i}"))), Map.empty)
+    sets.refresh()
+    sets.append("logs", logs, batch(logs, (6 to 8).map(i => Seq(i.toLong, s"m${i}"))))
+    sets.refresh()
+    w.refresh()
+
+    w.createSnapshot("before_cleanup")
+    w.refresh()
+
+    // A table created, renamed, and dropped, which only older versions see
+    val one = Schema(IndexedSeq(Field("id", PType.Int64)))
+    w.replace("tmp", one, batch(one, Seq(Seq(7L))), Map.empty)
+    w.refresh()
+    w.rename("tmp", "tmp2")
+    w.refresh()
+    w.drop("tmp2")
+    w.refresh()
+
+    // A save over an existing table, then a root, then a write the root doesn't cover
+    w.replace(
+      "typed",
+      widened,
+      batch(widened, Seq(Seq(9L, date(1), micros(0L), null, dec("0.00"), dec("2.5000")))),
+      Map.empty
+    )
+    w.refresh()
+    w.compactNow()
+    val beforeTail = w.catalog.head
+    w.append("events", altered, batch(altered, Seq(Seq(6L, "after_root", 6.5, true, "tail"))))
+    w.refresh()
+
+    // A branch with its own writes
+    w.catalog.createBranch("dev")
+    w.useBranch("dev")
+    w.append("events", altered, batch(altered, Seq(Seq(100L, "dev", 0.5, false, "branch"))))
+    w.refresh()
+    w.replace("only_dev", one, batch(one, Seq(Seq(42L))), Map.empty)
+    w.refresh()
+    w.useBranch(LogBranches.Main)
+
+    // The dropped tmp2 under another name, then events rolled back past its last append
+    w.restoreTable("tmp2", None, Some("tmp_restored"))
+    w.refresh()
+    w.restoreTable("events", Some(beforeTail), None)
+    w.refresh()
+
+    // Metadata-only column changes: events keeps its files and reads them by column id
+    w.alter(
+      "events",
+      Seq(
+        TableAlteration.RenameColumn("note", "memo"),
+        TableAlteration.AddColumn(Field("rank", PType.Int32))
+      ),
+      () => Nil,
+      rewriteFiles = false
+    )
+    w.refresh()
+    val ranked = Schema(
+      altered.fields.updated(4, Field("memo", PType.Str)) :+ Field("rank", PType.Int32)
+    )
+    w.append("events", ranked, batch(ranked, Seq(Seq(7L, "ranked", 7.5, false, "m", 3))))
+    w.refresh()
+    w.alter(
+      "events",
+      Seq(TableAlteration.WidenColumn("rank", PType.Int64), TableAlteration.DropColumn("flag")),
+      () => Nil,
+      rewriteFiles = false
+    )
+    w.refresh()
+    val dropped = Schema(
+      ranked.fields.filterNot(_.name == "flag").updated(4, Field("rank", PType.Int64))
+    )
+    w.append("events", dropped, batch(dropped, Seq(Seq(8L, "widened", 8.5, "last", 4L))))
+    w.refresh()
+
+    // A data compaction (reader feature `rewrite_files`): events' files of every schema version
+    // merge into one at the current schema, sorted by id; a full root keeps its rows' date, and an
+    // append comes after it
+    w.rewriteFiles("events", RewriteOptions().withSortBy(Seq("id")))
+    w.refresh()
+    w.compactNow()
+    w.append("events", dropped, batch(dropped, Seq(Seq(9L, "rewritten", 9.5, "after", 5L))))
+    w.refresh()
+
+    // Iceberg exports: events on main, following the latest version, and only_dev on branch dev
+    // under the branch's folder, each listed in its scope's index exports/<table id>.json
+    w.exportIceberg("events")
+    w.useBranch("dev")
+    w.exportIceberg("only_dev")
+    // Each index change claims the next revision: dev's index is at revision 3
+    w.dropIcebergExport("only_dev")
+    w.exportIceberg("only_dev")
+    w.useBranch(LogBranches.Main)
+
+  end write
+
+  /**
+    * Expires the database at `root` written by [[write]]: the database keeps its last 3 versions
+    * and table `typed` its last one, the snapshot pins its version, and files no retained version
+    * reads are deleted
+    */
+  def expire(root: String): Unit =
+    val w = new LogWarehouse(root, LogWarehouse.open(root))
+    w.setRetention(None, Some(0.0), Some(3))
+    w.setRetention(Some("typed"), Some(0.0), Some(1))
+    w.refresh()
+    w.expireNow()
+
+  /**
+    * Expires the database at `root` written by [[write]] as [[expire]] does, at a time past the
+    * grace period, so the log is truncated too: a horizon is committed, a root pruned under it is
+    * written, and the batches below it are deleted (reader feature `log_truncation`)
+    */
+  def truncate(root: String): Unit =
+    val w = new LogWarehouse(root, LogWarehouse.open(root))
+    w.setRetention(None, Some(0.0), Some(3))
+    w.setRetention(Some("typed"), Some(0.0), Some(1))
+    w.refresh()
+    w.catalog.expire(None, System.currentTimeMillis() + 4L * 24 * 3600 * 1000)
+    // A root pruned under the horizon
+    w.catalog.compact(stateHash = true)
+
+  private def rows(t: TableSource): Seq[String] =
+    val types = t.schema.fields.map(_.ptype)
+    t.scan(ScanSpec())
+      .flatMap(b =>
+        (0 until b.size).map(r =>
+          types
+            .indices
+            .map { c =>
+              val v = b.column(c).get(r)
+              if v == null then
+                "null"
+              else
+                ValueOps.toStr(v, types(c))
+            }
+            .mkString("[", ", ", "]")
+        )
+      )
+      .toSeq
+      .sorted
+
+  /**
+    * The description of the database at `root` that a golden database must keep: per branch, the
+    * latest version, the [[CatalogStateHash]] at every version, and the rows of every table at
+    * every version; then the result of `check`
+    */
+  def describe(root: String): String =
+    val w   = new LogWarehouse(root, LogWarehouse.open(root))
+    val out = StringBuilder()
+    // Older golden databases have no retention record, and their descriptions no retention lines
+    val (records, retention) = RetentionRecord.latest(w.catalog.database)
+    val branches             = LogBranches.Main +: w.catalog.branches.map(_.name).sorted
+    branches.foreach { b =>
+      val c = w.catalog.onBranch(b)
+      out ++= s"branch ${b} head ${c.head}\n"
+      // Older golden databases have no horizon, and their descriptions no truncated versions
+      val latest = c.latest
+      (1L to c.head).foreach { seq =>
+        val view = c.at(seq)
+        if !latest.readable(seq) then
+          out ++= s"  version ${seq} truncated\n"
+        else
+          out ++= s"  version ${seq} hash ${CatalogStateHash.of(view)}\n"
+          view
+            .tables
+            .map(_._2.name)
+            .toSeq
+            .sorted
+            .foreach { name =>
+              val t =
+                if b == LogBranches.Main then
+                  try
+                    w.tableAtVersion(name, seq, name)
+                  catch
+                    case e: WvletLangException
+                        if records > 0 && e.statusCode == StatusCode.VERSION_EXPIRED =>
+                      out ++= s"    ${name} expired\n"
+                      null
+                else if seq == c.head then
+                  w.tableOnBranch(name, b, name)
+                else
+                  null
+              if t != null then
+                out ++=
+                  s"    ${name} ${t
+                      .schema
+                      .fields
+                      .map(f => s"${f.name}:${f.ptype.name}")
+                      .mkString(", ")}\n"
+                rows(t).foreach(r => out ++= s"      ${r}\n")
+            }
+        end if
+      }
+    }
+    if records > 0 then
+      out ++= s"retention ${retention.policy}\n"
+      retention
+        .branches
+        .toSeq
+        .sortBy(_._1)
+        .foreach { (k, f) =>
+          val tables = f.tables.toSeq.sortBy(_._1).map((t, n) => s" ${t}=${n}").mkString
+          // Records before retired_bytes describe none
+          val retired =
+            Option.when(f.retiredBytes > 0)(s" retired_bytes=${f.retiredBytes}").mkString +
+              Option.when(f.retiredFiles > 0)(s" retired_files=${f.retiredFiles}").mkString
+          out ++= s"  floor ${k} ${f.floor}${tables}${retired}\n"
+        }
+    // Older golden databases have statistics-only roots, and their descriptions no "full"
+    w.catalog
+      .root
+      .foreach { r =>
+        // Roots before retired files were recorded count none, and describe none
+        val full =
+          if r.full.isDefined then
+            " full" +
+              r.full.filter(_.retiredFiles > 0).fold("")(f => s" retired_files=${f.retiredFiles}")
+          else
+            ""
+        out ++= s"root ${r.seq} hash ${r.stateHash.getOrElse("none")}${full}\n"
+      }
+    // Older golden databases have no Iceberg exports, and their descriptions no export lines
+    val storage = w.catalog.database
+    branches.foreach { b =>
+      val scope = IcebergExport.scopeOf(w.catalog.onBranch(b))
+      IcebergExport
+        .all(storage, Seq(scope))
+        .sortBy(_.name)
+        .foreach { e =>
+          val missing = e.files.count(f => storage.read(f).isEmpty)
+          val indexed = IcebergExport.ofTable(storage, scope, e.table).exists(_.name == e.name)
+          out ++=
+            s"export ${b} ${e.name} table ${e.table} version ${e.version} follow ${e.follow} " +
+              s"files ${e.files.size} missing ${missing} indexed ${indexed}\n"
+        }
+    }
+    val check = w.checkNow()
+    out ++=
+      s"check records ${check.logRecords} data_files ${check.dataFiles} partition_sets ${check
+          .partitionSets} issues ${check.issues.size}\n"
+    out.result()
+
+  end describe
+
+end LogGoldenDatabases

@@ -16,13 +16,12 @@ package wvlet.lang.compiler
 import wvlet.lang.api.StatusCode
 import wvlet.lang.api.WvletLangException
 import wvlet.lang.catalog.Catalog
-import wvlet.lang.compiler.Compiler.presetLibraries
 import wvlet.lang.compiler.analyzer.EmptyTypeResolver
+import wvlet.lang.compiler.analyzer.EngineFunctionValidator
 import wvlet.lang.compiler.analyzer.ModelDependencyAnalyzer
 import wvlet.lang.compiler.analyzer.RemoveUnusedQueries
 import wvlet.lang.compiler.analyzer.SQLValidator
 import wvlet.lang.compiler.analyzer.SymbolLabeler
-import wvlet.lang.compiler.analyzer.TypeResolver
 import wvlet.lang.compiler.parser.ParserPhase
 import wvlet.lang.compiler.typer.Typer
 import wvlet.lang.compiler.parser.WvletParser
@@ -30,15 +29,13 @@ import wvlet.lang.compiler.planner.ExecutionPlanRewriter
 import wvlet.lang.compiler.planner.ExecutionPlanner
 import wvlet.lang.compiler.transform.HiveRewriteFunctions
 import wvlet.lang.compiler.transform.HiveRewriteUnnest
-import wvlet.lang.compiler.transform.ImplicitJoinRewriter
 import wvlet.lang.compiler.transform.Incrementalize
-import wvlet.lang.compiler.transform.JoinFlattener
 import wvlet.lang.compiler.transform.PreprocessLocalExpr
 import wvlet.lang.compiler.transform.RewriteExpr
 import wvlet.lang.compiler.transform.TrinoRewritePivot
 import wvlet.lang.model.plan.LogicalPlan
-import wvlet.log.LogLevel
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogLevel
+import wvlet.uni.log.LogSupport
 
 import scala.collection.immutable.ListMap
 
@@ -57,29 +54,16 @@ object Compiler extends LogSupport:
   def parseOnly(options: CompilerOptions): Compiler = Compiler(options, parseOnlyPhases)
 
   /**
-    * Create a compiler with the new typer enabled
-    */
-  def withNewTyper(options: CompilerOptions): Compiler = Compiler(
-    options,
-    allPhasesWithTyper(useNewTyper = true)
-  )
-
-  /**
     * Phases for text-based analysis of the source code
     */
-  def analysisPhases: List[Phase] = analysisPhasesWithTyper(useNewTyper = false)
-
-  def analysisPhasesWithTyper(useNewTyper: Boolean): List[Phase] = List(
+  def analysisPhases: List[Phase] = List(
     ParserPhase, // Parse *.wv files and create untyped plans
     PreprocessLocalExpr, // Preprocess local expressions (e.g., backquote strings and native expressions)
     SymbolLabeler, // Assign unique Symbol to each LogicalPlan and Expression nodes, a and assign a lazy DataType
     RemoveUnusedQueries(), // Exclude unused compilation units (e.g., out of scope queries) from the following phases
-    if useNewTyper then
-      Typer
-    else
-      TypeResolver
-    ,               // Assign a concrete DataType to each LogicalPlan and Expression nodes
-    SQLValidator(), // Validate SQL-specific patterns and emit warnings
+    Typer,                   // Assign a concrete DataType to each LogicalPlan and Expression nodes
+    EngineFunctionValidator, // Reject calls the target engine does not bind (wvlet engine only)
+    SQLValidator(),          // Validate SQL-specific patterns and emit warnings
     ModelDependencyAnalyzer()
   )
 
@@ -88,8 +72,6 @@ object Compiler extends LogSupport:
     */
   def transformPhases: List[Phase] = List(
     RewriteExpr,          // Rewrite expressions in the logical plan
-    JoinFlattener,        // Flatten left-deep join trees from parenthesized SQL
-    ImplicitJoinRewriter, // Convert implicit joins (comma + WHERE) to explicit INNER JOINs
     TrinoRewritePivot,    // Rewrite pivot to group-by for engines not supporting pivot functions
     HiveRewriteFunctions, // Rewrite functions for Hive compatibility
     HiveRewriteUnnest,    // Rewrite UNNEST to LATERAL VIEW for Hive
@@ -102,19 +84,11 @@ object Compiler extends LogSupport:
     */
   def codeGenPhases: List[Phase] = List(ExecutionPlanner, ExecutionPlanRewriter)
 
-  def allPhases: List[List[Phase]] = allPhasesWithTyper(useNewTyper = false)
-
-  def allPhasesWithTyper(useNewTyper: Boolean): List[List[Phase]] = List(
-    analysisPhasesWithTyper(useNewTyper),
-    transformPhases,
-    codeGenPhases
-  )
+  def allPhases: List[List[Phase]] = List(analysisPhases, transformPhases, codeGenPhases)
 
   def parseOnlyPhases: List[List[Phase]] = List(
     List(ParserPhase, RemoveUnusedQueries(), EmptyTypeResolver)
   )
-
-  lazy val presetLibraries: List[CompilationUnit] = CompilationUnit.stdLib
 
 end Compiler
 
@@ -126,9 +100,23 @@ case class CompilerOptions(
     // context database schema
     schema: Option[String] = None,
     // Database type (e.g., DuckDB, Trino)
-    dbType: DBType = DBType.DuckDB
+    dbType: DBType = DBType.DuckDB,
+    // When true, type mismatches found by the Typer fail the compilation instead of being
+    // reported as warning-level diagnostics
+    failOnTypeErrors: Boolean = false,
+    // Whether the host can run the query on another engine, so that errors can suggest one
+    hasOtherEngines: Boolean = true
 ):
   def withDBType(dbType: DBType): CompilerOptions = copy(dbType = dbType)
+
+  /** Set to false in a host that has only the wvlet engine, e.g. an editor */
+  def withOtherEngines(hasOtherEngines: Boolean): CompilerOptions = copy(hasOtherEngines =
+    hasOtherEngines
+  )
+
+  def withFailOnTypeErrors(failOnTypeErrors: Boolean): CompilerOptions = copy(failOnTypeErrors =
+    failOnTypeErrors
+  )
 
 class Compiler(
     val compilerOptions: CompilerOptions,
@@ -140,20 +128,55 @@ class Compiler(
   // A cache for skipping parsing the same file multiple times
   private val compilationUnitCache = CompilationUnitCache()
 
+  // Standard-library units are built per compiler: compilation units carry mutable state
+  // (symbols, resolved trees) tied to this compiler's global context, so sharing them between
+  // concurrently running compilers (e.g. per-session compilers on the server) is not safe
+  private lazy val presetLibraries: List[CompilationUnit] = CompilationUnit.stdLib
+
   // Compilation units in the given source folders (except preset-libraries)
   def localCompilationUnits = listLocalCompilationUnits(compilerOptions.sourceFolders)
 
   private def listLocalCompilationUnits(sourceFolders: List[String]): List[CompilationUnit] =
-    val sourcePaths = sourceFolders
-    val units       = sourcePaths.flatMap { path =>
+    val units = sourceFolders.flatMap { path =>
       CompilationUnit.fromPath(path, compilationUnitCache)
     }
-    units
+    // The catalog folder (the `wvlet catalog import` target, #1881) is always loaded so that
+    // schema-bound table types are available for offline query validation. The regular source
+    // scan may miss it: catalog/<name>/ subfolders have no source files at the top level
+    val catalogUnits = sourceFolders.flatMap { path =>
+      CompilationUnit.fromCatalogPath(s"${path}/catalog", compilationUnitCache)
+    }
+    (units ++ catalogUnits).distinctBy(_.sourceFile.file.path).sorted
 
   def compilationUnitsInSourcePaths = presetLibraries ++ localCompilationUnits
 
   def setDefaultCatalog(catalog: Catalog): Unit = globalContext.defaultCatalog = catalog
   def setDefaultSchema(schema: String): Unit    = globalContext.defaultSchema = schema
+
+  /**
+    * Release a transient compilation unit (e.g. an in-memory LSP document snapshot) from this
+    * compiler's global state, so repeated single-document compiles on a long-lived compiler do not
+    * accumulate stale symbols that shadow workspace files
+    */
+  def releaseUnit(unit: CompilationUnit): Unit = globalContext.releaseUnit(unit)
+
+  /**
+    * Register a catalog under a connector name so queries can reference `<name>.<table>`. Engines
+    * spanning multiple catalogs pass a catalogProvider so 4-part
+    * `<name>.<catalog>.<schema>.<table>` references resolve against catalogs other than the
+    * configured one
+    */
+  def addConnectorCatalog(
+      name: String,
+      catalog: Catalog,
+      defaultSchema: String,
+      catalogProvider: Option[String => Catalog] = None
+  ): Unit =
+    globalContext.connectorCatalogs(name) = ConnectorCatalogEntry(
+      catalog,
+      defaultSchema,
+      catalogProvider
+    )
 
   def getDefaultCatalog: Catalog = globalContext.defaultCatalog
   def getDefaultSchema: String   = globalContext.defaultSchema
@@ -229,6 +252,14 @@ class Compiler(
         unit.reload()
       else
         unit
+    }
+    // Register a context for every unit up front, which also indexes the known symbols of
+    // units labeled in a previous compilation run (e.g., preset standard library units shared
+    // between compilers), independently of which phases run on them. Units whose known symbols
+    // changed since their registration snapshot (or were reset by a reload) are re-synced
+    refinedUnits.foreach { unit =>
+      globalContext.getContextOf(unit)
+      globalContext.symbolIndex.refresh(unit)
     }
     for
       phaseGroup <- phases

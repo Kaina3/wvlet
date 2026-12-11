@@ -38,12 +38,11 @@ object ImplicitJoinRewriter extends Phase("implicit-join-rewriter"):
   /** Standalone entry point for use outside the full compiler pipeline (e.g., WvletJS). */
   def rewriteOnly(plan: LogicalPlan): LogicalPlan = rewrite(plan)
 
-  private def rewrite(plan: LogicalPlan): LogicalPlan =
-    plan.transformUp {
-      case f @ Filter(child: Join, filterExpr, span) if hasImplicitJoin(child) =>
-        val preds = flattenAnd(filterExpr)
-        pushDown(child, preds, span)
-    }
+  private def rewrite(plan: LogicalPlan): LogicalPlan = plan.transformUp {
+    case f @ Filter(child: Join, filterExpr, span) if hasImplicitJoin(child) =>
+      val preds = flattenAnd(filterExpr)
+      pushDown(child, preds, span)
+  }
 
   /** Check whether a relation tree contains any ImplicitJoin with NoJoinCriteria. */
   private def hasImplicitJoin(rel: Relation): Boolean =
@@ -136,15 +135,19 @@ object ImplicitJoinRewriter extends Phase("implicit-join-rewriter"):
   /** Combine a list of expressions into a nested AND tree. */
   private def combineAnd(exprs: List[Expression], span: Span): Expression =
     exprs match
-      case Nil      => throw new IllegalArgumentException("Cannot combine empty predicate list")
-      case e :: Nil => e
+      case Nil =>
+        throw new IllegalArgumentException("Cannot combine empty predicate list")
+      case e :: Nil =>
+        e
       case e :: rest =>
         And(e, combineAnd(rest, span), span)
 
   /** Wrap a relation with a Filter if there are predicates, otherwise return as-is. */
   private def wrapFilter(rel: Relation, preds: List[Expression], span: Span): Relation =
-    if preds.isEmpty then rel
-    else Filter(rel, combineAnd(preds, span), span)
+    if preds.isEmpty then
+      rel
+    else
+      Filter(rel, combineAnd(preds, span), span)
 
   /**
     * Collect all table aliases (or table names) from a relation tree. For `FROM t1 AS a, t2 AS b`

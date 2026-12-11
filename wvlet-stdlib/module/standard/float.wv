@@ -1,0 +1,67 @@
+package wvlet.standard
+
+trait float = {
+  -- Truncate toward zero (2.5 -> 2, -2.5 -> -2); use round to round
+  def to_int: int = sql"cast(trunc(${this}) as bigint)"
+  def to_int in trino: int = sql"cast(truncate(${this}) as bigint)"
+  def to_int in hive: int = sql"cast(${this} as bigint)"
+  def to_int in bigquery: int = sql"cast(trunc(${this}) as int64)"
+  -- Truncate toward zero (2.5 -> 2, -2.5 -> -2); use round to round
+  def to_long: long = sql"cast(trunc(${this}) as bigint)"
+  def to_long in trino: long = sql"cast(truncate(${this}) as bigint)"
+  def to_long in hive: long = sql"cast(${this} as bigint)"
+  def to_long in bigquery: long = sql"cast(trunc(${this}) as int64)"
+  def to_float: float = sql"cast(${this} as double)"
+  def to_float in bigquery: float = sql"cast(${this} as float64)"
+  def to_double: double = sql"cast(${this} as double)"
+  def to_double in bigquery: double = sql"cast(${this} as float64)"
+  -- Non-zero is true, NaN included
+  def to_boolean: boolean = sql"cast(${this} as boolean)"
+  def to_boolean in bigquery: boolean = sql"(${this} != 0)"
+  def to_string: string = sql"cast(${this} as varchar)"
+  def to_string in hive: string = sql"cast(${this} as string)"
+  def to_string in bigquery: string = sql"cast(${this} as string)"
+
+  def or_else(other:float): float = sql"coalesce(${this},${other})"
+
+  def abs: float = sql"abs(${this})"
+  def ceil: float = sql"ceil(${this})"
+  def floor: float = sql"floor(${this})"
+
+  def is_nan in duckdb: boolean = sql"isnan(${this})"
+  def is_nan in trino: boolean = sql"is_nan(${this})"
+  def is_nan in bigquery: boolean = sql"is_nan(${this})"
+  def is_finite in duckdb: boolean = sql"isfinite(${this})"
+  def is_finite in trino: boolean = sql"is_finite(${this})"
+  def is_finite in bigquery: boolean = sql"(not is_nan(${this}) and not is_inf(${this}))"
+  def is_infinite in duckdb: boolean = sql"isinf(${this})"
+  def is_infinite in trino: boolean = sql"is_infinite(${this})"
+  def is_infinite in bigquery: boolean = sql"is_inf(${this})"
+
+  def between(l:float, r:float): boolean = sql"${this} between ${l} and ${r}"
+}
+
+-- `real` is a distinct primitive type (e.g. 4-byte floating point columns)
+trait real = {
+  def to_int: int = sql"cast(${this} as bigint)"
+  def to_int in bigquery: int = sql"cast(${this} as int64)"
+  def to_long: long = sql"cast(${this} as bigint)"
+  def to_long in bigquery: long = sql"cast(${this} as int64)"
+  def to_float: float = sql"cast(${this} as double)"
+  def to_float in bigquery: float = sql"cast(${this} as float64)"
+  def to_double: double = sql"cast(${this} as double)"
+  def to_double in bigquery: double = sql"cast(${this} as float64)"
+  def to_boolean: boolean = sql"cast(${this} as boolean)"
+  def to_boolean in bigquery: boolean = sql"cast(${this} as bool)"
+  def to_string: string = sql"cast(${this} as varchar)"
+  def to_string in hive: string = sql"cast(${this} as string)"
+  def to_string in bigquery: string = sql"cast(${this} as string)"
+
+  def or_else(other:real): real = sql"coalesce(${this},${other})"
+
+  def abs: real = sql"abs(${this})"
+  def ceil: real = sql"ceil(${this})"
+  def floor: real = sql"floor(${this})"
+
+  def between(l:real, r:real): boolean = sql"${this} between ${l} and ${r}"
+}

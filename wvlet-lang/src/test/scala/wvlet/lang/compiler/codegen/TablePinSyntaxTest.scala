@@ -1,0 +1,289 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.compiler.codegen
+
+import wvlet.lang.api.StatusCode
+import wvlet.lang.api.WvletLangException
+import wvlet.lang.compiler.CompilationUnit
+import wvlet.lang.compiler.Compiler
+import wvlet.lang.compiler.CompilerOptions
+import wvlet.lang.compiler.DBType
+import wvlet.lang.compiler.WorkEnv
+import wvlet.lang.compiler.parser.ParserPhase
+import wvlet.lang.model.plan.*
+import wvlet.uni.test.UniTest
+
+/**
+  * The L-Store statement forms: `import '<path>' as x`, `create database`, `use x`, `create
+  * snapshot`, `create table ... clone`, branches, and reads `at version` / `at snapshot` / `at
+  * branch`
+  */
+class TablePinSyntaxTest extends UniTest:
+  private def parse(wv: String): LogicalPlan = ParserPhase.parseOnly(
+    CompilationUnit.fromWvletString(wv)
+  )
+
+  private def print(wv: String): String = WvletGenerator().print(parse(wv))
+
+  private def statements(wv: String): List[LogicalPlan] =
+    parse(wv) match
+      case p: PackageDef =>
+        p.statements
+      case other =>
+        List(other)
+
+  private def pinsOf(plan: LogicalPlan): List[Option[TablePin]] =
+    val pins = List.newBuilder[Option[TablePin]]
+    plan.traverse { case t: TableRef =>
+      pins += t.pin
+    }
+    pins.result()
+
+  private def sql(text: String, dbType: DBType): String = SqlGenerator(
+    CodeFormatterConfig(sqlDBType = dbType)
+  ).print(parse(text))
+
+  test("should round-trip each statement form") {
+    for s <- Seq(
+        "import database 'data/prod' as prod",
+        "use prod",
+        "use database prod",
+        "use schema s",
+        "use device gpu",
+        "use device cpu",
+        "create database 'scratch' as dev",
+        "create database 'scratch' as dev if not exists",
+        "create database 's3://b/prod' as prod with profile: 'p'",
+        "create snapshot month_close",
+        "create table orders_test clone orders",
+        "create table orders_test clone orders at version 120",
+        "create branch exp",
+        "create branch exp at version 120",
+        "use branch exp",
+        "drop branch exp",
+        "from orders at branch exp",
+        "restore table orders",
+        "restore table orders at version 120",
+        "restore table orders as orders_old",
+        "restore table orders at snapshot month_close as orders_old"
+      )
+    do
+      print(s).trim shouldBe s
+  }
+
+  test("should parse restore as a plain name outside restore table") {
+    statements("restore table restore") match
+      case List(r: RestoreTable) =>
+        r.table.fullName shouldBe "restore"
+        r.pin shouldBe None
+        r.as shouldBe None
+      case other =>
+        fail(s"Expected restore table, got ${other}")
+    statements("from restore\nselect restore, x as restore\nrestore table t at version 3") match
+      case List(q: Query, r: RestoreTable) =>
+        pinsOf(q) shouldBe List(None)
+        r.pin shouldBe Some(TablePin.AtVersion(3))
+      case other =>
+        fail(s"Expected a query and restore table, got ${other}")
+    statements("create table restore clone orders") match
+      case List(c: CloneTable) =>
+        c.table.fullName shouldBe "restore"
+      case other =>
+        fail(s"Expected create table ... clone, got ${other}")
+    intercept[WvletLangException](parse("restore table t at branch exp")).statusCode shouldBe
+      StatusCode.SYNTAX_ERROR
+  }
+
+  test("should parse if not exists after the alias of create database") {
+    statements(
+      "create database 'scratch' as dev if not exists\ncreate database 'x' as y"
+    ) shouldMatch { case List(a: CreateDatabase, b: CreateDatabase) =>
+      a.alias.leafName shouldBe "dev"
+      a.ifNotExists shouldBe true
+      b.ifNotExists shouldBe false
+    }
+  }
+
+  test("should parse reads at a version or a snapshot") {
+    pinsOf(parse("from orders at version 120\nfrom prod.main.orders at snapshot s")) shouldBe
+      List(Some(TablePin.AtVersion(120)), Some(TablePin.AtSnapshot("s")))
+    print("from orders at version 120 as o\njoin items on o.id = items.id") shouldContain
+      "orders at version 120"
+  }
+
+  test("should keep at, version, snapshot, and database usable as names") {
+    statements("from at") shouldMatch { case List(Query(_: TableRef, _)) =>
+    }
+    statements("use at") shouldMatch { case List(_: UseSchema) =>
+    }
+    // The printer quotes some of them, which reads back the same
+    print("from version\nselect at, version, snapshot, database").replace("`", "") shouldContain
+      "select at, version, snapshot, database"
+    print("from snapshot at version 3") shouldContain "from snapshot at version 3"
+  }
+
+  test("should parse branch statements and reads at a branch") {
+    statements("create branch exp at version 3\nuse branch exp\ndrop branch exp") shouldMatch {
+      case List(c: CreateBranch, u: UseBranch, d: DropBranch) =>
+        c.name.leafName shouldBe "exp"
+        c.pin shouldBe Some(TablePin.AtVersion(3))
+        u.name.leafName shouldBe "exp"
+        d.name.leafName shouldBe "exp"
+    }
+    pinsOf(parse("from orders at branch exp")) shouldBe List(Some(TablePin.AtBranch("exp")))
+    // A branch pins only a table reference, and starts at a version
+    intercept[WvletLangException] {
+      parse("use prod at branch exp")
+    }
+    intercept[WvletLangException] {
+      parse("create branch exp at snapshot s")
+    }
+    // Branches exist only in L-Store databases
+    intercept[WvletLangException] {
+      sql("from orders at branch exp", DBType.Trino)
+    }
+  }
+
+  test("should keep branch usable as a name") {
+    statements("use branch") shouldMatch { case List(_: UseSchema) =>
+    }
+    statements("from branch at branch b") shouldMatch { case List(Query(t: TableRef, _)) =>
+      t.name.fullName shouldBe "branch"
+      t.pin shouldBe Some(TablePin.AtBranch("b"))
+    }
+    statements("from branch") shouldMatch { case List(Query(t: TableRef, _)) =>
+      t.pin shouldBe None
+    }
+  }
+
+  test("should keep import of a module apart from import of a database") {
+    statements("import a.b as x\nimport 'data/prod' as prod\nuse 'x.duckdb' as x") shouldMatch {
+      case List(_: Import, d: AttachDatabase, u: AttachDatabase) =>
+        d.alias.leafName shouldBe "prod"
+        u.alias.leafName shouldBe "x"
+    }
+  }
+
+  test("should import a database with the database keyword") {
+    statements(
+      "import database 'data/prod' as prod\nimport database\nimport database.x as y"
+    ) shouldMatch { case List(d: AttachDatabase, m: Import, n: Import) =>
+      d.path.unquotedValue shouldBe "data/prod"
+      d.alias.leafName shouldBe "prod"
+      m.importRef.fullName shouldBe "database"
+      n.alias.map(_.leafName) shouldBe Some("y")
+    }
+  }
+
+  test("should take a database alias from the path when as is omitted") {
+    statements("""import 'data/mydb'
+        |import database 's3://bucket/Sales/'
+        |use 'archive.duckdb' with read_only: true
+        |create database 'scratch' if not exists""".stripMargin) shouldMatch {
+      case List(a: AttachDatabase, b: AttachDatabase, c: AttachDatabase, d: CreateDatabase) =>
+        a.alias.leafName shouldBe "mydb"
+        b.alias.leafName shouldBe "Sales"
+        c.alias.leafName shouldBe "archive"
+        c.options.size shouldBe 1
+        d.alias.leafName shouldBe "scratch"
+        d.ifNotExists shouldBe true
+    }
+    // The printer writes the alias out
+    print("import 'data/mydb'").trim shouldBe "import database 'data/mydb' as mydb"
+  }
+
+  test("should ask for as when the path gives no plain name") {
+    for p <- Seq("2024-sales", "my db", "data/sales.v2", "data/from", "postgres://h/db?x=1", "/") do
+      intercept[WvletLangException] {
+        parse(s"import database '${p}'")
+      }.getMessage shouldContain "add as <alias>"
+    intercept[WvletLangException] {
+      parse("create database 'data/sales.v2'")
+    }.getMessage shouldContain "add as <alias>"
+  }
+
+  test("should reject a version on a database") {
+    for s <- Seq(
+        "import 'data/prod' as prod at version 120",
+        "use 'data/prod' as prod at snapshot s",
+        "use prod at version 120",
+        "use prod at snapshot month_close",
+        "use branch at version 3",
+        "use database prod at version 3"
+      )
+    do
+      intercept[WvletLangException] {
+        parse(s)
+      }.getMessage shouldContain "takes no version"
+  }
+
+  test("should parse the explicit kinds of use") {
+    statements("use database prod\nuse device gpu\nuse schema s\nuse s") shouldMatch {
+      case List(d: UseDatabase, g: UseDevice, s: UseSchema, b: UseSchema) =>
+        d.name.leafName shouldBe "prod"
+        g.device.leafName shouldBe "gpu"
+        s.explicit shouldBe true
+        b.explicit shouldBe false
+    }
+  }
+
+  test("should keep database and device usable as schema names") {
+    statements("use database\nuse device") shouldMatch { case List(d: UseSchema, g: UseSchema) =>
+      d.schema.fullName shouldBe "database"
+      g.schema.fullName shouldBe "device"
+    }
+  }
+
+  test("should reject use database and use device off the wvlet engine") {
+    def compileToSQL(query: String): String =
+      val unit     = CompilationUnit.fromWvletString(query)
+      val compiler = Compiler(CompilerOptions(workEnv = WorkEnv("."), dbType = DBType.DuckDB))
+      val result   = compiler.compileSingleUnit(unit)
+      GenSQL.generateSQL(unit)(using result.context)
+    for s <- Seq("use database prod", "use device gpu") do
+      intercept[WvletLangException] {
+        compileToSQL(s)
+      }.getMessage shouldContain "supported only by the wvlet engine"
+  }
+
+  test("should reject a version that isn't a number") {
+    intercept[WvletLangException] {
+      parse("from orders at version x")
+    }.getMessage shouldContain "version number"
+  }
+
+  test("should parse the SQL forms") {
+    def sqlPlan(text: String): LogicalPlan = ParserPhase.parseOnly(
+      CompilationUnit.fromSqlString(text)
+    )
+    pinsOf(sqlPlan("select * from orders for version as of 120")) shouldBe
+      List(Some(TablePin.AtVersion(120)))
+    sqlPlan("create table a clone b") shouldMatch { case PackageDef(_, List(c: CloneTable), _, _) =>
+      c.table.fullName shouldBe "a"
+      c.source.fullName shouldBe "b"
+    }
+  }
+
+  test("should generate FOR VERSION AS OF only for Trino") {
+    sql("from orders at version 120", DBType.Trino) shouldContain "orders FOR VERSION AS OF 120"
+    intercept[WvletLangException] {
+      sql("from orders at version 120", DBType.DuckDB)
+    }
+    intercept[WvletLangException] {
+      sql("from orders at snapshot s", DBType.Trino)
+    }
+    sql("create table a clone b", DBType.Snowflake) shouldContain "create table a clone b"
+  }
+
+end TablePinSyntaxTest

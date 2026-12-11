@@ -7,6 +7,12 @@ on:
       - main
   workflow_dispatch:
 
+# Cancel a pull request's older run when a new commit (e.g., a rebase) arrives; other runs get a
+# group of their own (run_id), so pushes to main and tags are never cancelled or held back.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -14,14 +20,19 @@ jobs:
       pull-requests: read
     outputs:
       src: ${{ steps.filter.outputs.src }}
+      lstore: ${{ steps.filter.outputs.lstore }}
+      highlighters: ${{ steps.filter.outputs.highlighters }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@v7
+      - uses: dorny/paths-filter@v4
         id: filter
         with:
           filters: |
             src:
               - '.github/workflows/test.yml'
+              # The Scala.js job smoke-tests the CLI package built by this script
+              - '.github/scripts/add-jlink-runtime.sh'
+              - '.github/scripts/cudf-classes.sh'
               - 'project/**'
               - '**.scala'
               - '**.sbt'
@@ -33,31 +44,70 @@ jobs:
               - 'wvlet-*/**.css'
               - 'wvlet-*/**.ts'
               - 'package.json'
-              - 'package-lock.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
               - SCALA_VERSION
+              # The bundled AI-agent skill is compiled and run by SkillSnippetTest
+              - 'plugins/**'
+              - 'website/docs/for-ai-agents.md'
+            lstore:
+              - '.github/workflows/test.yml'
+              - 'project/**'
+              - '**.sbt'
+              - SCALA_VERSION
+              - 'wvlet-lstore/**'
+              - 'wvlet-engine/src/main/scala/wvlet/lang/engine/catalog/lstore/**'
+              - 'wvlet-engine/.jvm/src/test/scala/wvlet/lang/engine/catalog/lstore/**'
+            highlighters:
+              - '.github/workflows/test.yml'
+              - 'highlightjs-wvlet/**'
+              - 'prismjs-wvlet/**'
   code_format:
     name: Code format
     needs: changes
     if: ${{ needs.changes.outputs.src == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/sbt-cache
       - name: scalafmt
-        run: ./sbt scalafmtCheckAll
+        run: ./sbt "scalafmtCheckAll; scalafmtSbtCheck"
   test_scala_3:
     name: Scala 3
     needs: changes
     if: ${{ needs.changes.outputs.src == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
-          cache: sbt
+      - uses: ./.github/actions/sbt-cache
       - name: Scala 3.x test
-        run: ./sbt projectJVM/test
+        # daily-tests.yml runs the tests tagged Integration
+        run: ./sbt "projectJVM/testOnly * -- --exclude-tags integration"
+      - name: Read the cudf version
+        id: cudf
+        run: |
+          version=$(sed -nE 's/^val CUDF_VERSION *= *"([^"]+)".*/\1/p' build.sbt)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Cache the cudf classes
+        id: cudf-cache
+        uses: actions/cache@v6
+        with:
+          path: target/cudf-classes.jar
+          key: cudf-classes-cuda13-${{ steps.cudf.outputs.version }}-${{ hashFiles('.github/scripts/cudf-classes.sh') }}
+      - name: Download cudf and drop its native libraries
+        if: steps.cudf-cache.outputs.cache-hit != 'true'
+        run: .github/scripts/cudf-classes.sh target/cudf-classes.jar
+      - name: GPU module test
+        # Without a GPU: compiles the module, and checks that the plans of spec/tpch still offload
+        env:
+          CUDF_JAR: target/cudf-classes.jar
+          WVLET_GPU_TEST_HEAP: 4g
+        run: ./sbt "engineGpu/testOnly *"
       - name: Publish Test Report
         uses: mikepenz/action-junit-report@v6
         if: always() # always run even if the previous step fails
@@ -72,23 +122,43 @@ jobs:
     if: ${{ needs.changes.outputs.src == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
-          cache: sbt
-      - uses: actions/setup-node@v6
+      - uses: ./.github/actions/sbt-cache
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: ./package-lock.json
-      - name: Install npm dependencies
-        run: npm ci
+          node-version: '24'
+          check-latest: true
+          cache: pnpm
+          cache-dependency-path: ./pnpm-lock.yaml
+      - name: Install pnpm dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Install libduckdb
+        # Required by wvlet-lang.js's DuckDB backend (koffi loads libduckdb via FFI).
+        # Pull the prebuilt artifact from DuckDB's GitHub release into /usr/local/lib so
+        # koffi finds it. Version pinned via the DUCKDB_VERSION file at the repo root.
+        run: |
+          DUCKDB_VERSION=$(cat DUCKDB_VERSION)
+          curl -sSfL -o /tmp/libduckdb.zip \
+            "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/libduckdb-linux-amd64.zip"
+          mkdir -p /tmp/libduckdb && unzip -q /tmp/libduckdb.zip -d /tmp/libduckdb
+          sudo cp /tmp/libduckdb/libduckdb.so /usr/local/lib/
+          sudo ldconfig
       - name: Scala.js test
-        run: JVM_OPTS=-Xmx4g ./sbt "projectJS/test"
+        # The engine is tested on the JVM here, and on JS and Native by daily-tests.yml
+        run: JVM_OPTS=-Xmx4g ./sbt "projectJS/testOnly -wvlet.lang.engine.*"
       - name: Packaging wvlet-cli
         run: JVM_OPTS=-Xmx4g ./sbt "cli/packArchiveTgz"
+      - name: Smoke-test wvlet-cli with its jlink'd runtime
+        # Fails when a new dependency needs a JDK module that the release's platform packages
+        # leave out. See design/releasing.md
+        run: |
+          .github/scripts/add-jlink-runtime.sh wvlet-cli/target/wvlet-cli-*.tar.gz \
+            target/wvlet-cli-linux-x64.tar.gz
       - name: Publish Test Report
         uses: mikepenz/action-junit-report@v6
         if: always() # always run even if the previous step fails
@@ -103,39 +173,53 @@ jobs:
     if: ${{ needs.changes.outputs.src == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
-          cache: sbt
-      - uses: actions/setup-node@v6
+      - uses: ./.github/actions/sbt-cache
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
         with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: 'package-lock.json'
-      - name: Install npm dependencies
-        run: npm ci
+          node-version: '24'
+          check-latest: true
+          cache: pnpm
+          cache-dependency-path: 'pnpm-lock.yaml'
+      - name: Install pnpm dependencies
+        run: pnpm install --frozen-lockfile
       - name: Build Scala.js
         run: JVM_OPTS=-Xmx4g ./sbt "playground/fullLinkJS"
       - name: Build playground web site
-        run: npm run build-playground
+        run: pnpm run build-playground
   test_native:
     name: Scala Native
     needs: changes
     if: ${{ needs.changes.outputs.src == 'true' && (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-latest
+    # Normally 6-10 minutes. Bounds a hang when the runner runs out of memory; see design/testing.md
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
-          cache: sbt
+      - uses: ./.github/actions/sbt-cache
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libgc-dev
+        # libcurl4-openssl-dev provides the unversioned libcurl.so symlink that the linker
+        # needs when @link("curl") (via uni's CurlBindings) becomes reachable through the
+        # cross-platform Trino client.
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
       - name: Scala Native test
-        run: ./sbt projectNative/test
+        # Runs without libduckdb, as the native CLI ships: DuckDB-backed tests skip themselves
+        # (DuckDB.canExecute / isAvailable) and the "libduckdb is not available" fallback tests
+        # run. DuckDB itself is covered by the JVM and Scala.js jobs.
+        env:
+          # Finished test programs stay alive while others run, and without a cap each heap may grow
+          # to the size of the machine, so together they can exhaust the runner's 16 GB
+          GC_MAXIMUM_HEAP_SIZE: 2g
+        run: ./sbt "projectNative/testOnly -wvlet.lang.engine.*"
       - name: Publish Test Report
         uses: mikepenz/action-junit-report@v6
         if: always() # always run even if the previous step fails
@@ -144,3 +228,126 @@ jobs:
           check_name: Test Report Scala Native
           annotate_only: true
           detailed_summary: true
+  # L-Store on a real S3 API: versitygw, an S3 gateway over a local folder
+  test_lstore_s3:
+    name: L-Store on S3
+    needs: changes
+    if: ${{ needs.changes.outputs.lstore == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERSITYGW_VERSION: v1.11.0
+      VERSITYGW_SHA256: 1f075c9dc92fef232f5b3c7465711ddc5e1b062b2b6df4a3bd246a4be5b35b52
+      AWS_ACCESS_KEY_ID: lstoretest
+      AWS_SECRET_ACCESS_KEY: lstoretestsecret
+      AWS_REGION: us-east-1
+      WVLET_LSTORE_S3_TEST: s3://lstore-test/ci
+      WVLET_LSTORE_S3_ENDPOINT: http://127.0.0.1:7070
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - uses: ./.github/actions/sbt-cache
+      - name: Start versitygw
+        run: |
+          name=versitygw_${VERSITYGW_VERSION}_Linux_x86_64
+          curl -sSfL -o /tmp/vgw.tar.gz \
+            "https://github.com/versity/versitygw/releases/download/${VERSITYGW_VERSION}/${name}.tar.gz"
+          echo "${VERSITYGW_SHA256}  /tmp/vgw.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/vgw.tar.gz -C /tmp
+          mkdir -p /tmp/vgw-root/lstore-test
+          ROOT_ACCESS_KEY="${AWS_ACCESS_KEY_ID}" ROOT_SECRET_KEY="${AWS_SECRET_ACCESS_KEY}" \
+            nohup "/tmp/${name}/versitygw" --port 127.0.0.1:7070 posix /tmp/vgw-root > /tmp/vgw.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf -o /dev/null --aws-sigv4 "aws:amz:${AWS_REGION}:s3" \
+              --user "${AWS_ACCESS_KEY_ID}:${AWS_SECRET_ACCESS_KEY}" "${WVLET_LSTORE_S3_ENDPOINT}/lstore-test" && exit 0
+            sleep 1
+          done
+          cat /tmp/vgw.log
+          exit 1
+      - name: L-Store S3 test
+        # shell: bash adds pipefail. A skipped or missing test would mean the job checked nothing
+        shell: bash
+        run: |
+          ./sbt "engineJVM/testOnly *S3Compatible*Test" | tee /tmp/lstore-s3.log
+          grep -Eq "[1-9][0-9]* tests, [1-9][0-9]* passed" /tmp/lstore-s3.log
+          ! grep -q "skipped" /tmp/lstore-s3.log
+  # One job for both packages: each takes seconds to test, so a second runner costs more than it saves
+  highlighters:
+    name: Syntax highlighters
+    needs: changes
+    if: ${{ needs.changes.outputs.highlighters == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          check-latest: true
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Install dependencies of the two packages
+        run: pnpm install --frozen-lockfile --filter @wvlet/highlightjs-wvlet --filter @wvlet/prismjs-wvlet
+      - name: Build and test highlight.js
+        working-directory: highlightjs-wvlet
+        run: |
+          pnpm run build
+          pnpm test
+          pnpm run mocha
+          ls dist/wvlet.js dist/wvlet.min.js
+      - name: Build and test Prism.js
+        # Runs after a highlight.js failure too, so that one run reports both
+        if: ${{ !cancelled() }}
+        working-directory: prismjs-wvlet
+        run: |
+          pnpm run build
+          pnpm test
+          ls dist/prism-wvlet.js dist/prism-wvlet.min.js
+  # Workflows that also run on their own (dispatch, release tags) are called here, so their jobs
+  # report to "CI passed" below. Each one applies its own path filter.
+  doc:
+    name: Doc
+    uses: ./.github/workflows/test-doc.yml
+    permissions:
+      contents: read
+      pull-requests: read
+  vscode:
+    name: VS Code
+    uses: ./.github/workflows/vscode-extension.yml
+    # The called workflow's publish job requests id-token; it is skipped here and its environment
+    # admits only v* tags and main.
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+  # The only required status check in the main ruleset. It fails when any job above failed or
+  # was cancelled; jobs skipped by a path filter count as passing. Add new PR jobs to `needs`.
+  ci_passed:
+    name: CI passed
+    if: ${{ always() }}
+    needs:
+      - changes
+      - code_format
+      - test_scala_3
+      - test_js
+      - test_playground
+      - test_native
+      - test_lstore_s3
+      - doc
+      - vscode
+      - highlighters
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          failed=$(echo "$RESULTS" | jq -r '[to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key] | join(", ")')
+          if [ -n "$failed" ]; then
+            echo "::error::Failed or cancelled: $failed"
+            exit 1
+          fi

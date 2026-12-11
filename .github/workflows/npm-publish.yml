@@ -12,6 +12,7 @@ on:
         type: choice
         options:
           - typescript-sdk
+          - cli-node
           - highlightjs-wvlet
           - prismjs-wvlet
       version:
@@ -26,59 +27,131 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.package == 'typescript-sdk')
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: sdks/typescript
     permissions:
       contents: read
       id-token: write
-    
+
     steps:
-      - uses: actions/checkout@v6
-      
+      - uses: actions/checkout@v7
+
       - name: Set up Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '25'
-          cache: sbt
-      
+      - uses: ./.github/actions/sbt-cache
+
+      - uses: pnpm/action-setup@v6
+
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
-          cache-dependency-path: package-lock.json
-      
-      - name: Build Scala.js SDK
-        working-directory: .
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Build Scala.js SDK (optimized)
         run: ./sbt "sdkJs/fullLinkJS"
-      
+
       - name: Install dependencies
-        run: npm install
-      
+        run: pnpm install --frozen-lockfile
+
+      # build:ts only — `run build` would re-link with fastLinkJS and overwrite the
+      # optimized bundle (#1894). prepublishOnly verifies the package contents.
       - name: Build TypeScript
-        run: npm run build
-      
+        run: pnpm --filter @wvlet/wvlet run build:ts
+
+      # The tests import lib/main.js, so this exercises the optimized bundle that ships
       - name: Run tests
-        run: npm run test:ci
-      
+        run: pnpm --filter @wvlet/wvlet run test:ci
+
       - name: Set version from tag
         if: github.event_name == 'push'
+        working-directory: sdks/typescript
         run: |
           VERSION=$(echo "${{ github.ref }}" | sed 's/refs\/tags\/v//')
-          npm version $VERSION --no-git-tag-version
-      
+          pnpm version $VERSION --no-git-tag-version
+
       - name: Set version from input
         if: github.event_name == 'workflow_dispatch'
+        working-directory: sdks/typescript
         run: |
-          npm version ${{ inputs.version }} --no-git-tag-version
-      
+          pnpm version ${{ inputs.version }} --no-git-tag-version
+
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
       - name: Publish to NPM
+        working-directory: sdks/typescript
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  # Install the packed @wvlet/cli on Linux, macOS, and Windows and run it before publishing
+  smoke-cli-node:
+    name: Smoke-test @wvlet/cli
+    if: |
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.package == 'cli-node')
+    uses: ./.github/workflows/cli-node.yml
+
+  publish-cli-node:
+    name: Publish @wvlet/cli (Node.js) to NPM
+    needs: smoke-cli-node
+    if: |
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.package == 'cli-node')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - uses: ./.github/actions/sbt-cache
+
+      - uses: pnpm/action-setup@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          check-latest: true
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Build wvlet-cli-core JS bundle
+        run: ./sbt "cliCoreJS/fullLinkJS"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Set version from tag
+        if: github.event_name == 'push'
+        working-directory: sdks/cli-node
+        run: |
+          VERSION=$(echo "${{ github.ref }}" | sed 's/refs\/tags\/v//')
+          pnpm version $VERSION --no-git-tag-version
+
+      - name: Set version from input
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: sdks/cli-node
+        run: |
+          pnpm version ${{ inputs.version }} --no-git-tag-version
+
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
+      - name: Publish to NPM
+        working-directory: sdks/cli-node
+        run: npm publish --provenance --access public
 
   publish-prismjs:
     name: Publish Prism.js Wvlet extension to NPM
@@ -86,48 +159,52 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.package == 'prismjs-wvlet')
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: prismjs-wvlet
     permissions:
       contents: read
       id-token: write
-    
+
     steps:
-      - uses: actions/checkout@v6
-      
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
-          cache-dependency-path: package-lock.json
-      
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
       - name: Install dependencies
-        run: npm ci
-      
+        run: pnpm install --frozen-lockfile
+
       - name: Build
-        run: npm run build
-      
+        run: pnpm --filter @wvlet/prismjs-wvlet run build
+
       - name: Run tests
-        run: npm test
-      
+        run: pnpm --filter @wvlet/prismjs-wvlet test
+
       - name: Set version from tag
         if: github.event_name == 'push'
+        working-directory: prismjs-wvlet
         run: |
           VERSION=$(echo "${{ github.ref }}" | sed 's/refs\/tags\/v//')
-          npm version $VERSION --no-git-tag-version
-      
+          pnpm version $VERSION --no-git-tag-version
+
       - name: Set version from input
         if: github.event_name == 'workflow_dispatch'
+        working-directory: prismjs-wvlet
         run: |
-          npm version ${{ inputs.version }} --no-git-tag-version
-      
+          pnpm version ${{ inputs.version }} --no-git-tag-version
+
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
       - name: Publish to NPM
+        working-directory: prismjs-wvlet
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   publish-highlightjs:
     name: Publish highlight.js extension to NPM
@@ -135,48 +212,52 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.package == 'highlightjs-wvlet')
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: highlightjs-wvlet
     permissions:
       contents: read
       id-token: write
-    
+
     steps:
-      - uses: actions/checkout@v6
-      
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
+          check-latest: true
           registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
-          cache-dependency-path: package-lock.json
-      
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
       - name: Install dependencies
-        run: npm ci
-      
+        run: pnpm install --frozen-lockfile
+
       - name: Build
-        run: npm run build
-      
+        run: pnpm --filter @wvlet/highlightjs-wvlet run build
+
       - name: Run tests
-        run: npm test
-      
+        run: pnpm --filter @wvlet/highlightjs-wvlet test
+
       - name: Run markup tests
-        run: npm run mocha
-      
+        run: pnpm --filter @wvlet/highlightjs-wvlet run mocha
+
       - name: Set version from tag
         if: github.event_name == 'push'
+        working-directory: highlightjs-wvlet
         run: |
           VERSION=$(echo "${{ github.ref }}" | sed 's/refs\/tags\/v//')
-          npm version $VERSION --no-git-tag-version
-      
+          pnpm version $VERSION --no-git-tag-version
+
       - name: Set version from input
         if: github.event_name == 'workflow_dispatch'
+        working-directory: highlightjs-wvlet
         run: |
-          npm version ${{ inputs.version }} --no-git-tag-version
-      
+          pnpm version ${{ inputs.version }} --no-git-tag-version
+
+      - name: Upgrade npm CLI for trusted publishing
+        run: npm install -g npm@latest
+
       - name: Publish to NPM
+        working-directory: highlightjs-wvlet
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

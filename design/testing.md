@@ -1,0 +1,146 @@
+# Testing
+
+This page owns the spec-driven test layout, the CI ratchets outside the engine, and test-run pitfalls. Engine gates are on [the engine page](engine.md); Lean conformance tests are on [formal verification](formal-verification.md).
+
+## Spec-driven tests
+
+`.wv` and `.sql` files under `spec/` are executable test cases, run by the spec runners in `wvlet-runner` and parsed by the parser specs in `wvlet-lang`.
+
+- `spec/basic/`: core functionality. `spec/neg/`: expected compilation or execution errors. `spec/cdp_*/`: Customer Data Platform behavior.
+- `spec/tpch/`, `spec/tpcds/`: benchmark queries in Wvlet. `spec/tpcds/*.wv` is generated from `spec/sql/tpc-ds/*.sql`: `./sbt "langJVM/Test/runMain wvlet.lang.compiler.codegen.TPCDSWvletSpecGenerator"`.
+- `spec/snowflake-sql/`: the golden Snowflake SQL of the stdlib specs; see [stdlib](stdlib.md#snowflake-variants).
+- `spec/sql/basic/`, `spec/sql/tpc-h/`, `spec/sql/tpc-ds/`: SqlParser tests. They run against DuckDB, so use `VALUES` instead of tables that do not exist.
+
+`.wv` files carry their assertions in `test` statements:
+
+```wv
+from 'data.json'
+test _.size should be 10
+test _.columns should contain 'user_id'
+```
+
+A test that can't be evaluated (an unsupported expression, incomparable values, no query result, truncated rows) fails, so a passing test is always a comparison that was made. Each `spec/neg` file starts with `-- error: CODE text`: the status code it must fail with, and a part of the message.
+
+Run one spec file with `./sbt "runnerJVM/testOnly *RunnerSpecBasic -- spec:basic:hello.wv"` (wildcards like `query*.wv` work); parse one with `./sbt "langJVM/testOnly *ParserSpecBasic -- spec:basic:query.sql"` or `*ParserSpecSqlBasic -- spec:sql:basic:query.sql`. TPC-DS runs with `*RunnerSpecTPCDS` (Wvlet) and `*RunnerSpecSqlTPCDS` (SQL, full compile plus DuckDB execution).
+
+## Ratchets and gates
+
+- Typing coverage over spec/basic: `./sbt "langJVM/testOnly *TyperCoverageCheck"`. Raise its thresholds when type resolution improves; never lower them. A new spec/basic file can fail it, so type the expression at its source.
+- The npm CLI (`sdks/cli-node`) bundles libduckdb through `@duckdb/node-bindings-*` optional dependencies pinned to the same DuckDB release as `DUCKDB_JDBC_VERSION`. Bump them together with duckdb_jdbc; `pnpm --filter @wvlet/cli test` fails on drift.
+- Agent docs and the bundled skill have their own snippet and freshness tests; see [agent docs](agent-docs.md).
+- Compiler performance: compare before and after with `WVLET_TYPER_BENCH=1 ./sbt "langJVM/testOnly *TyperBench"` (a log-only timing probe, ignored without the variable).
+
+## L-Store on an S3 API
+
+`S3CompatibleStoreTest` (engine, JVM) runs L-Store against a real S3 API: conditional puts with racing writers, commits of catalogs racing on one log, open and commit without listing (from a root and after truncation), expiry, and garbage collection. It runs only when `WVLET_LSTORE_S3_TEST` (`s3://bucket/prefix`) and `WVLET_LSTORE_S3_ENDPOINT` are set, with credentials from the AWS environment, and deletes what it writes.
+
+- CI's "L-Store on S3" job runs it against [versitygw](https://github.com/versity/versitygw) (an S3 gateway over a local folder, pinned by version and SHA-256 in `test.yml`) when L-Store, the build, or the workflow changes. It fails if the test skips. MinIO no longer publishes binaries or images.
+- Locally: start a versitygw release binary with `ROOT_ACCESS_KEY=k ROOT_SECRET_KEY=s versitygw --port 127.0.0.1:7070 posix <dir>` and `mkdir <dir>/lstore-test`, then run `AWS_ACCESS_KEY_ID=k AWS_SECRET_ACCESS_KEY=s AWS_REGION=us-east-1 WVLET_LSTORE_S3_TEST=s3://lstore-test/ci WVLET_LSTORE_S3_ENDPOINT=http://127.0.0.1:7070 ./sbt "engineJVM/testOnly *S3CompatibleStoreTest"` (unset `AWS_PROFILE`).
+- Timing and real AWS buckets are `ObjectStoreProbeTest`'s; see [the engine page](engine.md).
+
+## Verification modes
+
+`VerificationModesTest` (JVM) reruns spec/basic and TPC-H in other execution modes: parallel at any size, sequential, spilling, without pruning, unoptimized, with random sets of optimizations off, and over other Parquet layouts. Each result must have the same raw values as the default mode (`RawRows`: types, value classes, scales, the sign of zero) in the same order of the ORDER BY columns, and the same rows as DuckDB. Each select item or aggregate computed alone must equal its column of the whole query (`Decomposition`).
+
+- The report in `target/verification-modes/` counts, per mode, the queries compared, compared with the default mode only (DuckDB rejects them), empty, skipped with a reason, and failed. The floors on compared queries only go up.
+- A failure prints the mode's disabled optimizations (`WVLET_ENGINE_OPTIMIZER_DISABLED` takes the same names), properties, and spill threshold.
+- `WVLET_ENGINE_VERIFY=all ./sbt "engineJVM/testOnly *VerificationModesTest"` also runs TPC-DS and 20 random sets; with it, `EngineConformance.compare` reruns each query in every mode, so it works on any conformance class (`*ConformanceTest`). `EngineOptimizerToggleTest` then runs every query without each toggle instead, in the default mode only. Add `WVLET_ENGINE_PARALLELISM=<n>` for another thread count. Not for PR runs.
+- The modes that would need a production hook, and what each would cost, are in [the plan](../plans/2026-11-29-verification-modes.md#modes-that-need-a-hook).
+
+## Generated queries
+
+`GeneratedQueryTest` (JVM) generates queries over tables of edge values (`generated/`), runs them on the engine and on DuckDB, and compares the rows. The expected rows come from `OracleSql`, which shares no code with Wvlet, so a wrong parse or binding can't hide on both sides. Routes: `flow` and `sql` run text on the engine, inline and over Parquet; `gensql` runs the SQL generated from the flow on DuckDB.
+
+- PRs run only the first 300 fixed seeds, 40 of `SharingGenerator`, and 20 each of two families of correlated subqueries, the known differences, and the seeded faults. The full run (6,100 fixed seeds with the floors, then 20,000 fresh ones) is too heavy for PRs: `generated-queries.yml` runs it nightly on main and on dispatch (`gh workflow run generated-queries.yml --ref <branch>`), and it isn't part of "CI passed". Dispatch it, or run `WVLET_DIFF_FULL=1 ./sbt "engineJVM/testOnly *GeneratedQueryTest"`, for a change of the parser, typer, SQL generator, optimizer, or engine, and for a new rule or floor of the suite.
+- `WVLET_DIFF_CASES=20000` runs fresh seeds, and `WVLET_DIFF_SEED=<n>` replays one. A failure prints the reduced query and rows, both results, and the replay command; the report in `target/generated-queries/` counts every outcome.
+- Only "compared" is evidence. Empty and all-NULL results, queries both reject, forms a language lacks, time-outs, and queries on which DuckDB disagrees with itself when its optimizer is off are counted apart. One side failing, and rows or column types differing, fail the test. Doubles must match exactly, except the results of `avg` and `/`.
+- `KnownDifferences` holds the shapes the generator avoids. Each has fixed queries that must still differ exactly as recorded, so a fix fails the test until its entry and rule are removed. Adding an entry, or accepting a mismatch any other way, needs the maintainer's approval.
+- Damaged SQL: Wvlet must reject what DuckDB rejects, or return its rows. Only Wvlet rejecting is counted, not failed. `DamagedSql` lists the shapes Wvlet is known to accept; they excuse neither differing rows nor words added at the end. On fresh seeds (`WVLET_DIFF_CASES`), other text that only Wvlet accepts is reported and doesn't fail; the fixed seeds stay strict.
+- `FeatureFloors` holds the fewest non-empty comparisons per feature; they only go up. Only a cast or an operation alone in a select list, and casts under min or max, over one table without a filter (`mayFail`), may fail on both sides, and only on a value.
+- Four families of queries: seeds below 3,700 are of `QueryGenerator` alone and keep their queries, and from there on every even seed is of `SharingGenerator`. It puts an expression and near misses of it (one thing changed, at any depth) where an engine may merge them: aggregates and FILTER, group keys, windows, OR branches, readers of one CTE, subqueries over one table. A new place where the engine matches expressions gets its shape there. One in ten of the odd seeds from there on is of `SharingGenerator.correlated`: correlated scalar subqueries of at most one row, where an item without an aggregate is NULL over no rows and an aggregate has its value over none. A scalar subquery needs `Query.isAtMostOneRow`, also while a failure is reduced: several rows are an error. Another one in ten is of `SharingGenerator.aggregated`: scalar subqueries and EXISTS whose item is an expression over an aggregate, some correlated by a constant. Damaged SQL is of the first family only.
+- A new node of the query AST goes into `OracleSql`, `PlainSql`, and `WvletFlow`, and gets a seeded fault in `SeededFaults` when its meaning can be dropped.
+
+## Wvlet corpus
+
+`WvletCorpusTest` (JVM) runs the cases of `spec/corpus`: forms that SQL files can't express, such as pipe order, `where` after `agg`, models, and stdlib methods. A case is a query after a `-- case: name` line and `-- sql:` lines, whose SQL says which rows it must return.
+
+- The SQL is written by hand, never converted from the query or copied from what Wvlet prints. DuckDB runs it over `tables.sql`, so the expected rows don't pass through Wvlet. `tables.wv` has the same rows.
+- The query runs on the engine over inline values and over Parquet, and as generated SQL on a DuckDB without the tables. Rows, type classes (not widths or precisions), and the order of a final ORDER BY must be the same. Column names and the outcomes of `test` statements aren't compared.
+- A case has one query, names everything it defines, and returns rows, unless the empty result is its point and `empties` names it.
+- A case must be able to fail: check that the rows differ from those of the mistake it is about.
+- A difference is fixed or filed, and the case stays out until then. Don't change the SQL to what Wvlet returns.
+
+## sqllogictest corpora
+
+`SqliteLogicTest` (JVM, `logictest/`) runs the sqllogictest files of SQLite that DataFusion keeps, at a pinned commit: queries and expected rows written by others, so the rows pass neither through our parser nor through DuckDB. DuckDB runs the statements and writes the tables to Parquet, and the engine runs the queries as SQL.
+
+- PRs run the sample under `src/test/resources/logic-tests`. `SltRunnerTest`, which checks that the suite can fail, runs daily, as does the sample of `SqliteFlowLogicTest`. The whole corpus is too heavy for PRs: `logic-tests.yml` fetches it by git and runs it weekly and on dispatch (`gh workflow run logic-tests.yml --ref <branch>`), and it isn't part of "CI passed". Locally: `WVLET_SLT_FULL=1 ./sbt "engineJVM/testOnly *SqliteLogicTest"`, with `WVLET_SLT_WORKERS=<n>` for the number of JVMs, and `WVLET_SLT_SQLITE=<folder>` for a copy of the files. Workers are JVMs, not threads: compiling on several threads of one JVM isn't safe.
+- A failure prints the file, line, SQL, both results, and the command that replays the query. `target/logic-tests/sqlite.txt` counts every outcome, with an example of each reason.
+- Only "compared" is evidence. Empty and all-NULL results, rejections, exceptions, and skips (each by reason), and time-outs are counted apart. Rejections and exceptions don't fail: a query that stops working lowers `SltFloors`, the compared queries per folder, which only go up.
+- These fail: rows that differ, the same values in a column of another type class, a time-out, and a file that disagrees with both the engine and DuckDB. DuckDB is asked only when the engine's result isn't the file's. For that last kind the query also runs on DuckDB under the rules of the file's database (`SltDialect.rules`, e.g. integer division), and the report says whether one gives the file's rows and types.
+- A query is skipped when it names a relation that isn't what the file says: a view, a table with types that Parquet changes, one a statement touched that went other than the file says, or one written from such a table. An unknown directive or control skips the rest of the file, because it may change what later records mean.
+- The files aren't SQLite's word everywhere: DataFusion replaced results by its own errors, types, and in places values. Queries that expect its errors are skipped.
+- `SltAccepted` holds the differences that don't fail, each with a narrow rule, a reason, and a ceiling in `SltFloors` that only goes down. Adding one needs the maintainer's approval.
+
+`SqliteFlowLogicTest` runs the same files with each query converted to Wvlet (`WvletGenerator`) before the engine gets it. The rows are still the file's, so they check the converter and the parser and typer of flow queries; DuckDB, the second opinion, gets the file's SQL. It has its own floors and report (`sqlite-flow.txt`), the same accepted differences, and a job of its own in the weekly workflow (`-f corpus=SqliteFlow`). Most converted queries are `from`, `where`, `select`, so forms that only Wvlet has need tests of their own.
+
+### DuckDB's files
+
+`DuckDBLogicTest` runs DuckDB's own `test/sql` at the tag of the DuckDB that the tests run on (bump both together, and sort what differs anew). The same runner, with these differences:
+
+- The type letters of these files are only a number of columns, and their values are text. A query runs once on DuckDB, into a temporary table; its text is compared with the file as DuckDB's `result_helper.cpp` does, and then its typed rows with the engine's. So a compared query agrees with the file, but through DuckDB's types: unlike SQLite's files, the file's rows alone don't check the engine.
+- Files of others run in a sandbox: DuckDB may read and write only the run's own folder, and loads no extension.
+- `statement error` with a query is compared: "both fail" is weak evidence, since any error of the engine counts, and "the engine accepts what must fail" is a difference.
+- Skipped, by reason: what isn't a query (it runs, and what it changes is read), queries after a setting that changes what a query means (`DuckDBDialect.harmless` lists those that don't), macros, types of the file, collations, calls that aren't repeatable, and values inside lists that JDBC gives no text for. An unknown directive (`load`, `restart`, named connections, ...) skips the rest of the file, and `DuckDBDialect.excluded` names files that don't end or fill the heap, and `unstable` queries whose result is of the machine. The sample runs in JVMs of its own, so that what other tests left in theirs doesn't matter.
+- A time limit that a file sets (`max_execution_time`) holds only while the file's own statements run. The runner's queries on that connection (listing tables, reading rows back, writing Parquet) run without it, since they would fail depending on the machine.
+- Differences are listed one by one in `logic-tests/duckdb-known.tsv`, with their cause and a hash of the query and both results: a difference that changes is a new one. An entry that isn't seen any more fails, so a fix removes its entries in the same PR. `target/logic-tests/duckdb-differences.tsv` has every difference in that form, with the new ones marked, the SQL, and both results. Adding an entry needs the maintainer's approval.
+- Floors are in `duckdb-floors.tsv` and only go up. The whole corpus takes minutes: `WVLET_SLT_FULL=1 ./sbt "engineJVM/testOnly *DuckDBLogicTest"` (`WVLET_SLT_DUCKDB=<folder>` for a copy of `test/sql`). In the weekly workflow it is a job of its own (`-f corpus=DuckDB`).
+
+## Bug replay and mutants
+
+`replay/run.py` puts known wrong-result bugs and semantic mutants back on main, one at a time, and reports which tests notice. It is run by hand, not in CI; `--generated` runs only the generated queries, and counts only rows that differ or one side failing, and `--logic-tests sqlite,duckdb` runs only the sqllogictest corpora (with `--full` whole ones); see [`replay/README.md`](../replay/README.md) for the commands and [the first baseline](../plans/2026-11-29-bug-replay-baseline.md) for the results.
+
+## Benchmark cells
+
+`bench/run.py` A/Bs engine toggles on the bench hosts. A cell is one line, `suite queries sf heap toggles`, e.g. `tpcds q67 100 8g spilled_routing_remix`, with the options `jvms=2 runs=3 warm=1 spill=<bytes> need=<counter> timeout=<s>`. Use it instead of a new probe.
+
+```bash
+bench/run.py build                                         # kit of a clean commit in target/bench-kit/
+bench/run.py submit <name> cells.txt --kit <kit> --screen  # one run per arm: counters and plan diff say which cells to time
+bench/run.py submit <name> cells.txt --kit <kit>           # time them; the same command resumes
+bench/run.py wait <name>                                   # fetch runs.tsv and verdict.tsv, exit with the result
+```
+
+- Each JVM runs four engines, `off`, `off2`, `on`, `on2`, under the host's lock. The cell stays on one host; no number is compared across hosts. `EngineCellBench` runs one JVM.
+- Verdicts are computed (`judge`): an effect needs every JVM in the same direction, more than the A/A gap, and 5%. "path never ran": no counter or plan differs between on and off (`need=<counter>` names one that must be non-zero in an on run instead; `need=none` turns the check off). "no plans to compare": no counter moved and EXPLAIN failed at the cell's heap, so name a counter (`need`). "unclear: rerun with jvms=4": raise `jvms` in the cell and submit again with the same name.
+- The rows of every run are compared with DuckDB's; a cell in which a run was not compared is FAILED. `match_ties`, `order_unverified`, and `empty` are listed apart. Exit code 0: nothing slower; 1: slower; 2: FAILED (rows, error, out of memory, missing runs, foreign JVM) or no plans to compare; 3: the driver failed.
+- Hosts are in `~/.wvlet-bench/hosts.json` (or `WVLET_BENCH_HOSTS`), outside the repository: `{"gateway": <ssh name of the first host>, "hosts": [{"name", "ssh" (from the first host; empty for itself), "root", "java", "lock", "data": {"tpch-sf100": <folder>}}]}`. The first host is preferred and runs the driver. Parquet folders are `<root>/<suite>-sf<sf>` unless `data` names them.
+
+## Running tests
+
+- Debug logs: append `-- -l debug`, e.g. `./sbt "langJVM/testOnly *Test -- -l debug"`. SQL generator trace: `-L *GenSQL=trace`.
+- `./sbt -Dx=y` does not reach the forked test JVM.
+- Plain `test` in engine, lang, and runner can skip classes as cached; run gates and spec classes with `testOnly`.
+- Python SDK: quick tests run on every PR; full wheel tests run on tags, PRs labeled `test-wheels`, and a weekly schedule. Add the label for platform-specific changes.
+
+## Test tiers
+
+Where a test runs depends on what only it can find and on what it costs:
+
+- **PR** ("CI passed", also on main): the default, and the only tier for a test that compares the engine's rows with an independent oracle, a ratchet, or a golden plan (one exception: the sample of `SqliteFlowLogicTest`, whose queries and rows `SqliteLogicTest` checks on PRs, so only a bug of the conversion or of flow typing waits for the daily run). The engine is tested on the JVM; on JS and Native its tests are compiled and linked but not run (`testOnly -wvlet.lang.engine.*`), and the runner's, CLI's, and playground's tests run it.
+- **Daily** (`daily-tests.yml`): the engine's shared tests on JS and Native, and the JVM tests tagged `Integration` (uni-test's tag, `test("name", Integration)`): suites that take Wvlet or SQL text through the compiler to the engine, and check only that queries run or return rows, that test a test suite, or that repeat a PR test's input by another route. `./sbt "projectJVM/testOnly * -- --tags integration"` runs them. Local `test` and `testOnly` run them too; only the PR job passes `--exclude-tags integration`. A suite's constructor runs even when its tests are excluded.
+- **Nightly or weekly** (`generated-queries.yml`, `logic-tests.yml`, `native.yml`): full corpora, fresh seeds, and all native platforms.
+
+A failure of a lower tier is found after the merge. A failed scheduled daily run opens an issue ("Daily tests failed on main"), or comments on the open one; close it once the tests are fixed. Nothing reports the nightly and weekly runs. So run the `Integration` tests before merging a change of what they test (`logictest/`, `TpcdsGen`, `WvletGenerator`), and `engineJS/test` and `engineNative/test` for a change of the engine's `.js`, `.native`, or `.jvm-native` sources, or of numeric and text formatting. Or dispatch it: `gh workflow run daily-tests.yml --ref <branch>`. A test is tagged `Integration` with the reason in the PR, and never because it fails.
+
+## CI runner budget
+
+The wvlet org's Free plan runs at most 20 GitHub-hosted jobs (5 macOS) at once, shared by every PR and every push to main, so CI time is mostly time spent waiting for a runner. Keep the number of jobs per push low:
+
+- The main ruleset requires one status check, "CI passed" (the `ci_passed` job in `test.yml`). It fails when any job it `needs` failed or was cancelled; a job skipped by its path filter passes. `test.yml` calls the doc and VS Code workflows (`workflow_call`), so their jobs are part of it. A new PR check goes into `test.yml` or a workflow it calls, and into `ci_passed`'s `needs`, never into the ruleset.
+- `test.yml` and `native.yml` set `concurrency` keyed on the PR number with `cancel-in-progress` for `pull_request` events, so a rebase or new push cancels the older run. Runs on main and tags use `run_id` as their group, so they are never cancelled. A called workflow has no `concurrency` block: it shares the caller's `github.workflow`, so the same group would cancel the caller.
+- `native.yml` builds `wvcLib` on mac, linux-arm64, and Windows only in its nightly run and on manual dispatch. Pushes to main build linux-x64; PRs build linux-x64 only when they touch `wvc/`, `wvc-lib/`, `project/`, `*.sbt`, the Nix flake, or `SCALA_VERSION`. The "Scala Native" job in `test.yml` (part of "CI passed") compiles every Native project but `wvcLib` on each PR, and tests all of them but the engine: `wvcLib` has no Scala tests, but its test task would link the whole library. To check a branch on every platform, run `gh workflow run native.yml --ref <branch>`.
+- The "Scala Native" job sets `GC_MAXIMUM_HEAP_SIZE=2g` for each native test program. Finished programs stay alive while later ones run, so `Tags.limit(Tags.Test, 1)` does not lower the peak. Of 5 uncapped runs, 1 hung and the other 4 used 15.0-15.5 of the runner's 16 GB and swapped; 4 runs at 2g used 12.9-14.0 GB without swapping. At 1g, `RowKeyFilterTest` runs out of heap. A test that outgrows the cap fails with "Scala Native heap space": reduce its data or raise the cap. A hang without logs ("The hosted runner lost communication" or "exceeded the maximum execution time") is likely the machine's memory: the job's `timeout-minutes` ends it but does not recover the logs.
+- The "Syntax highlighters" job in `test.yml` builds and tests both `highlightjs-wvlet` and `prismjs-wvlet`. A small check that needs no workflow of its own goes into `test.yml` with a filter in its `changes` job: a called workflow takes a runner on every push just to evaluate its path filter.
+- A matrix lists only the entries that run (see `native.yml`'s "Plan platforms" step). A job with every step skipped still takes a runner.
+- Only full-matrix `native.yml` runs upload the merged `wvc-lib` artifact. `python-publish.yml` packages the newest one from main.

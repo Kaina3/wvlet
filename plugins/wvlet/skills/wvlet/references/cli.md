@@ -1,0 +1,143 @@
+# Running Wvlet
+
+## Installing
+
+- `wvlet` is the single command of every distribution, with the same options everywhere.
+- `brew install wvlet/wvlet/wvlet` (recommended; Homebrew sets up the Java runtime) or a release
+  package: `wvlet` and its `wv` alias of `wvlet repl`, with `run`, `build` (parallel, with run
+  records), `flow`, `catalog`, `server`, `install`, and the JDBC connectors. DuckDB (`-t duckdb`)
+  and Snowflake download their JDBC driver on first use; `wvlet install duckdb` (or `snowflake`)
+  installs it ahead of time, and `WVLET_NO_DRIVER_INSTALL=1` turns the download off.
+- GPU (JVM CLI, Linux with an NVIDIA GPU): `wvlet install gpu` downloads cudf for the machine
+  (`--classifier cuda12|cuda13|cuda12-arm64|cuda13-arm64` to pick one); then `run` and `repl`
+  offload wvlet-engine joins and aggregations. `use device cpu` / `use device gpu` (short: `use cpu` / `use gpu`) switch the following queries,
+  a connector's `gpu: false|true` sets the default (`wvlet server` needs `gpu: true`), and
+  `WVLET_GPU=off` skips the plugin.
+- `npm install -g @wvlet/cli` (Node.js 22+): `wvlet version`, `compile`, `to_wvlet`, `run`,
+  `repl`, `build`, `skill`, with no JDK; its `install` says it needs the JVM CLI. Its `build`
+  runs one model at a time, doesn't enforce
+  `timeout`, and records no runs. `server`, `flow`, and `catalog` there exit with a message naming the
+  JVM CLI.
+
+## Commands
+
+| Command | Purpose |
+|---------|---------|
+| `wvlet compile "<query>"`, `wvlet compile -f q.wv` | Print the SQL; checks syntax and types |
+| `wvlet compile -f q.wv --target trino` | SQL for another engine (`duckdb`, `trino`, `snowflake`, `hive`) |
+| `wvlet compile -f q.wv --strict` | Fail on typing errors too |
+| `wvlet run "<query>"`, `wvlet run -f q.wv` | Execute and print the result; a failed `test` exits 1 |
+| `wvlet run -f q.wv --format csv` | Print every row of the last result as CSV. The default box shows 40 rows, and `10,000+ rows` means the total was not counted |
+| `wvlet to_wvlet "<sql>"` | Convert SQL to Wvlet |
+| `wvlet build [-s sel] [--dry-run]` | Build materialized models in dependency order |
+| `wvlet catalog import` | Generate `table` declarations from a live database |
+| `wvlet catalog compact-catalog <database path>` | Compact an L-Store database's file statistics into a root and print it (same as `call compact_catalog()`; `compact` is a deprecated alias) |
+| `wvlet catalog rewrite-files <database path> [table]` | Merge an L-Store table's small data files (every table without one) and print files and bytes before and after (same as `call rewrite_files()`) |
+| `wvlet catalog export-iceberg <database path> <table> [--at <version>]` | Write a read-only Iceberg view of an L-Store table under `iceberg/<table>/` for DuckDB, Trino, Spark, or Snowflake (same as `call export_iceberg()`) |
+| `wvlet catalog check <database path>` | Check an L-Store database's log, data files, partition sets, and roots; fails on an issue (same as `call check()`) |
+| `wvlet catalog expire <database path>` | Delete the files of L-Store versions past the retention window and print what was deleted (same as `call expire()`) |
+| `wvlet catalog remove-orphans <database path>` | Delete L-Store garbage older than 3 days: files no version names, stale staged changes, dropped branches (same as `call remove_orphans()`) |
+| `wvlet catalog <command> s3://… --profile <aws-profile>` | Run an L-Store `catalog` command on an `s3://` database with an AWS profile, as `with profile:` does in a query |
+| `wvlet flow run <flow>` | Run a `flow` pipeline |
+| `wvlet flow session list`, `wvlet flow session show <run_id>` | List recorded flow runs; show each stage's state, attempts, duration, and row count. A missing value was not recorded: it is unknown, not 0 |
+| `wvlet skill [file]`, `wvlet skill files` | Print this skill (or a reference) as shipped with the installed version |
+| `wvlet skill install [--agent claude,codex,pi] [--global]` | Install or update this skill for coding agents; `list` and `remove --yes` manage it |
+| `wvlet repl`, `wvlet repl -c "<query>"` | REPL, or run one query and exit; `wv` is an alias on the JVM CLI; `! <command>` in the REPL runs a shell command |
+| `wvlet server [--open] [--max-running-queries n] [--max-queued-queries n] [--max-query-memory 2GB] [--memory-pool-size 8GB] [--low-memory-killer-delay 5s] [--allow-remote s3://bucket/dir/]` | Start the server and its web UI (JVM CLI on JDK 25+; `--open` opens a browser; `wvlet ui` was removed); `FrontendApi` `listQueries` / `getQueryDetail` / `getClusterInfo` report queries, plans, memory, and load; past the queue limit, submissions fail with `RESOURCE_EXHAUSTED`; a wvlet-engine query over `--max-query-memory` fails with `RESOURCE_EXHAUSTED`, and queued queries wait while engine queries hold more than `--memory-pool-size` (default 70% of the heap); staying over it for `--low-memory-killer-delay` (default `5s`, or `off`) fails the largest of several running engine queries; queries read remote files (https, s3) only under an `--allow-remote` prefix (repeatable, default none) |
+
+`compile`, `to_wvlet`, `run`, and `repl` share `-p, --profile <name>`, `-t <engine>`,
+`-w <folder>` (working folder), `--catalog`, and `--schema`; `-l debug` gives debug logs. A bare
+`wvlet` opens the REPL only on a terminal; otherwise it prints the version.
+
+## Engines
+
+- The in-process wvlet engine is the default for `wvlet run` and the REPL: it reads Parquet, JSON,
+  CSV, and Iceberg files (`from 'file.parquet'`) with no setup and no DuckDB. A `wvlet`
+  connector with `"prepareTPCH": true` (and `"tpchScaleFactor"`, default 0.01) generates the
+  TPC-H tables in memory, and `"prepareTPCDS": true` (`"tpcdsScaleFactor"`, up to 10) the
+  TPC-DS tables; values differ from `dbgen` / `dsdgen`'s, so don't compare answers with
+  official ones. `wvlet server --tpch` does the same for TPC-H. With no setting, `from tpch.sf1.lineitem`
+  or `tpcds.tiny.store_sales` reads them too (schema `tiny` is scale factor 0.01, `sf<n>` is n);
+  `show schemas in tpch` lists `tiny`, `sf1`, ..., `sf1000`, and `show catalogs` lists `tpch` and `tpcds`.
+- The wvlet engine also reads single Parquet, CSV, and JSON files and Iceberg tables on https and S3
+  (`from 's3://bucket/x.parquet'`; a table by its `metadata.json` URL or folder, on https only with `metadata/version-hint.text`),
+  with the AWS CLI's credentials; a `wvlet` connector's `s3Region`, `s3Endpoint`, `s3PathStyle`,
+  and `s3Anonymous` override the AWS environment. CSV and JSON files (up to 64 MB) are read whole. No presigned URLs or
+  remote writes.
+- The wvlet engine writes Iceberg tables to local folders: `save to 'lake/t' with format: 'iceberg'`
+  (`partition_by: 'c'` optional; replaces rows in a new snapshot if the table exists), and
+  `append to 'lake/t'` adds a snapshot. A `wvlet` connector's `"warehouse": "dir"` keeps every
+  named table as an Iceberg table at `<dir>/<schema>/<table>` across sessions; `"lstore": "dir"`
+  keeps them in an L-Store database there instead (no schemas, each write one version).
+- To give the wvlet engine the keys of Parquet files (for join order), write a sidecar
+  `<name>.keys.json` next to `<name>.parquet`, or `_keys.json` in a folder, e.g.
+  `{"primaryKey": ["l_orderkey", "l_linenumber"], "uniqueKeys": [["l_comment"]]}`. Keys never
+  change results; there is no DDL for them.
+- `-t duckdb` (also `wvlet repl -t duckdb`) runs on DuckDB: needed for `sql"..."` / `execute`,
+  `.duckdb` files, extensions, and `read_csv(...)`-style table functions. `wvlet compile` emits
+  DuckDB SQL by default. `wvlet build` and `wvlet flow` run on the wvlet engine, keeping tables
+  in the project's `target/warehouse`; `view` models need `-t duckdb`.
+- Trino, Snowflake, and other engines are profiles in `~/.wvlet/profiles.json`:
+
+```json
+{
+  "profiles": [
+    {
+      "name": "dev",
+      "connectors": [
+        { "name": "td", "type": "trino", "default": true, "host": "example.com",
+          "user": "${TD_API_KEY}", "catalog": "td", "schema": "sample_datasets" },
+        { "name": "local", "type": "duckdb", "catalog": "memory", "schema": "main" }
+      ]
+    }
+  ]
+}
+```
+
+Use `${ENV_VAR}` for secrets; never write credentials into a profile. Select a profile with
+`--profile dev`. Address a connector's tables with `from td.www_access`, and switch engines in a
+script with `use local`. A query may join tables of several connectors without `use` (a
+federated query, JVM CLI only): tables all on one connector run there whole; otherwise the wvlet
+engine sends each connector a query over its own tables, with the query's filters, columns,
+limits, and same-connector joins and aggregations, and joins the results. `explain` shows the
+SQL sent to each connector with its estimated rows. Connector `properties` tune it:
+
+- `maxRemoteRows`: rows read from the connector (1,000,000 by default for Trino and Snowflake,
+  `0` turns it off); a statement over it fails, before any remote query when estimated.
+- `shipMaxRows` / `shipMaxBytes`: a small join input from elsewhere (default 1,000 rows, 256 KB
+  of SQL) is sent into the receiving connector's query as `VALUES`, so the join runs there.
+  Another connector's rows are sent only with its `"shipRows": true` (they land in the remote's
+  query history).
+- `stagingSchema` / `copyMaxRows`: where Trino and Snowflake take temporary copies of a pinned
+  model's larger inputs (`model m in td = ...`).
+
+`WVLET_FEDERATION_DISABLED=federation_ship_small_side,...` turns steps off by name. Remote
+`timestamp with time zone` columns can be returned but not compared or joined on, and `save to`
+of another connector's tables needs `use <connector>` first. See
+https://wvlet.org/wvlet/docs/usage/federated-queries and, for limits and connector properties,
+https://wvlet.org/wvlet/docs/usage/federated-queries-reference.
+
+## Flows
+
+A `flow` groups `stage`s into a pipeline with retries, timeouts, triggers, and schedules
+(experimental):
+
+```wvlet
+flow my_pipeline = {
+  stage extract = from source | select *
+  stage transform = from extract | where valid = true
+  stage report = from transform | group by kind | agg _.count as n
+}
+```
+
+`|` may separate operators on one line. `stage s in <connector> = ...` runs a stage on another
+connector of the profile. A stage body may end with `save to <table>` or `append to <table>`
+(no `|` before it), and `depends on a, b` after the body orders it after other stages; inside a
+`transaction { … }` block, `run flow` commits those writes with the block. Run with `wvlet flow run my_pipeline`; list with
+`wvlet flow list`. See https://wvlet.org/wvlet/docs/syntax/flow for triggers and scheduling.
+
+## More documentation
+
+- All docs as plain text: https://wvlet.org/wvlet/llms-full.txt (index: `llms.txt`)
+- Agent guide: https://wvlet.org/wvlet/docs/for-ai-agents
+- Syntax reference: https://wvlet.org/wvlet/docs/syntax/

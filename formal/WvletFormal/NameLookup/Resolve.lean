@@ -1,0 +1,348 @@
+/-
+Licensed under the Apache License, Version 2.0.
+
+Name resolution in the Typer:
+
+- `findSymbol` is `Context.findSymbolByName`: the scope, then the visible top-level definitions, then
+  (after an import of the bare name) a definition in any package.
+- `identify` is `TyperRules.identifierRules`: a bare identifier denotes the symbol `findSymbol`
+  returns, except that an input column shadows a function definition that is not completing, and an
+  input column of known type a model argument.
+- `resolveRelation` is `RelationRefResolver.resolveTableRef` behind the CTE and flow-stage names of
+  `Typer.prepare`: what `from x` denotes.
+- `resolveQualified` is its table tier for a qualified name (`from a.b`, `a.b.c`, `a.b.c.d`): a
+  table declaration, the catalog that the first part names (a profile connector or a database
+  imported on the in-process engine), or the active connector's catalog.
+-/
+import WvletFormal.NameLookup.Global
+
+namespace Wvlet.NameLookup
+
+/-- What a bare name is looked up in. -/
+structure Env where
+  scope : Scope
+  units : List Unit
+  /-- The package of the unit being typed. -/
+  pkg : Pkg
+  /-- Import references, as `Context.importDefs` lists them (newest first). -/
+  imports : List Pkg
+
+/-- A resolved symbol: a scope binding or a top-level definition. -/
+inductive Binding where
+  | local (x : Sym)
+  | global (e : GEntry)
+deriving Repr, DecidableEq
+
+/-- The fixture spelling of a name. -/
+def nameStr (n : Name) : String := "n" ++ toString n
+
+/-- An `import` whose last segment is the name (`Import.importRef.leafName == name`). -/
+def importsByName (imports : List Pkg) (n : Name) : Bool :=
+  imports.any fun r => r.getLast? == some (nameStr n)
+
+/--
+`Context.findSymbolByName`, as the list of symbols it may return: empty when it returns `None`, a
+single symbol for the scope and the visible definitions, and every candidate of `findFirstAnywhere`
+for the import fallback (it picks one of them in hash-map order).
+-/
+def findSymbol (env : Env) (n : Name) : List Binding :=
+  match env.scope.lookup n with
+  | some x => [.local x]
+  | none =>
+    match visibleEntries env.units n env.pkg env.imports with
+    | w :: _ => [.global w]
+    | [] =>
+      if importsByName env.imports n then (anywhereCandidates env.units n).map .global else []
+
+/-- A local binding wins over every global definition and import. -/
+theorem findSymbol_local (env : Env) (n : Name) (x : Sym) (h : env.scope.lookup n = some x) :
+    findSymbol env n = [.local x] := by
+  simp [findSymbol, h]
+
+/--
+Re-running lookup after a new local binding (the multi-pass comment in `identifierRules`): the next
+lookup returns the new binding, whatever the global index and the imports hold.
+-/
+theorem findSymbol_add (env : Env) (n : Name) (x : Sym) :
+    findSymbol { env with scope := env.scope.add n x } n = [.local x] :=
+  findSymbol_local _ _ _ (Scope.lookup_add_self _ _ _)
+
+/-- A new local binding changes the lookup of no other name. -/
+theorem findSymbol_add_ne (env : Env) {n m : Name} (x : Sym) (h : m ≠ n) :
+    findSymbol { env with scope := env.scope.add n x } m = findSymbol env m := by
+  simp [findSymbol, Scope.lookup_add_ne _ _ h]
+
+/-- Without a local binding, the visible definition with the strictly smallest basename wins. -/
+theorem findSymbol_global (env : Env) (n : Name) (w : GEntry) (hs : env.scope.lookup n = none)
+    (hw : w ∈ entriesIn env.units n (visiblePackages env.pkg env.imports))
+    (hmin : ∀ e ∈ entriesIn env.units n (visiblePackages env.pkg env.imports), e ≠ w →
+      w.file < e.file) :
+    findSymbol env n = [.global w] := by
+  have hh := visibleEntries_unique_min env.units n env.pkg env.imports w hw hmin
+  unfold findSymbol; rw [hs]; simp only
+  cases h : visibleEntries env.units n env.pkg env.imports with
+  | nil => simp [h] at hh
+  | cons v vs => simp [h] at hh; simp [hh]
+
+/--
+The import fallback is the last tier: it applies only when no local binding and no visible
+definition exists, and only after an import of the bare name.
+-/
+theorem findSymbol_anywhere (env : Env) (n : Name) (b : Binding) (hb : b ∈ findSymbol env n)
+    (hs : env.scope.lookup n = none) (hv : visibleEntries env.units n env.pkg env.imports = []) :
+    importsByName env.imports n = true ∧ ∃ e ∈ anywhereCandidates env.units n, b = .global e := by
+  unfold findSymbol at hb; rw [hs, hv] at hb; simp only at hb
+  split at hb
+  · rename_i hi
+    simp only [List.mem_map] at hb
+    obtain ⟨e, he, rfl⟩ := hb
+    exact ⟨hi, e, he, rfl⟩
+  · simp at hb
+
+/-! ## Bare identifiers -/
+
+/-- The kinds of term symbols the lookup distinguishes. -/
+inductive Kind where
+  | function   -- MethodSymbolInfo
+  | value      -- ValSymbolInfo of a non-relation value
+  | argument   -- ValSymbolInfo of a model argument that isn't a relation, bound by GenSQL
+  | tableValue -- ValSymbolInfo of a table value constant (`val t(a, b) = [[...]]`)
+  | model      -- ModelSymbolInfo
+  | alias      -- RelationAliasSymbolInfo (`... as name`)
+  | other      -- any other term symbol, e.g. SavedRelationSymbolInfo
+deriving Repr, DecidableEq
+
+/-- A symbol's kind, and whether its lazy completion is running. -/
+structure Info where
+  kind : Kind
+  completing : Bool
+deriving Repr, DecidableEq
+
+/-- `isFunctionDef` in `identifierRules`. -/
+def Info.isLiveFunction (i : Info) : Bool := i.kind == .function && !i.completing
+
+/--
+`isModelArgument` in `identifierRules`. GenSQL puts the arguments in place of the names in a model's
+body before the body is typed again, so a name left there isn't one of them.
+-/
+def Info.isArgument (i : Info) : Bool := i.kind == .argument && !i.completing
+
+/-- The input relation's column of the name. -/
+inductive Column where
+  | none
+  | untyped -- a column whose type isn't resolved
+  | typed
+deriving Repr, DecidableEq
+
+/-- The symbols that the column shadows. -/
+def Column.shadows (c : Column) (i : Info) : Bool :=
+  match c with
+  | .none => false
+  | .untyped => i.isLiveFunction
+  | .typed => i.isLiveFunction || i.isArgument
+
+inductive IdentResult (α : Type) where
+  | column
+  | symbol (b : α)
+  | unresolved
+deriving Repr, DecidableEq
+
+/-- `identifierRules` for an `Identifier`, given what `findSymbolByName` returned. -/
+def identify {α : Type} (found : Option α) (info : α → Info) (column : Column) : IdentResult α :=
+  match found with
+  | some b => if column.shadows (info b) then .column else .symbol b
+  | none => if column = .none then .unresolved else .column
+
+/--
+The precedence of a bare identifier: the column wins exactly when the input relation has it and
+the lookup found nothing, a function definition that is not completing, or, for a column of known
+type, a model argument.
+-/
+theorem identify_column_iff {α : Type} (found : Option α) (info : α → Info) (column : Column) :
+    identify found info column = .column ↔
+      column ≠ .none ∧ ∀ b, found = some b →
+        (info b).isLiveFunction = true ∨ (column = .typed ∧ (info b).isArgument = true) := by
+  cases found with
+  | none => cases column <;> simp [identify]
+  | some b =>
+    simp only [identify]
+    cases column <;> cases hf : (info b).isLiveFunction <;> cases ha : (info b).isArgument <;>
+      simp [Column.shadows, hf, ha]
+
+/-- Any other symbol the lookup finds wins over a same-named column. -/
+theorem identify_symbol {α : Type} (b : α) (info : α → Info) (column : Column)
+    (h : (info b).isLiveFunction = false) (ha : (info b).isArgument = false) :
+    identify (some b) info column = .symbol b := by
+  cases column <;> simp [identify, Column.shadows, h, ha]
+
+/--
+A model argument decides what a name denotes only when the input has no column of known type of
+that name: the type of a column doesn't depend on the name of a parameter of the model.
+-/
+theorem identify_argument_column {α : Type} (b : α) (info : α → Info)
+    (h : (info b).isArgument = true) : identify (some b) info .typed = .column := by
+  simp [identify, Column.shadows, h]
+
+/-- A column of unknown type leaves the argument as the symbol. -/
+theorem identify_argument_untyped {α : Type} (b : α) (info : α → Info)
+    (h : (info b).isArgument = true) : identify (some b) info .untyped = .symbol b := by
+  have hf : (info b).isLiveFunction = false := by
+    simp [Info.isArgument] at h; simp [Info.isLiveFunction, h.1]
+  simp [identify, Column.shadows, hf]
+
+/-- An identifier is unresolved exactly when the lookup and the input relation both miss. -/
+theorem identify_unresolved_iff {α : Type} (found : Option α) (info : α → Info) (column : Column) :
+    identify found info column = .unresolved ↔ found = none ∧ column = .none := by
+  cases found with
+  | none => cases column <;> simp [identify]
+  | some b => simp only [identify]; split <;> simp
+
+/--
+Multi-pass consistency for identifiers: after a pass adds a local binding `x`, the identifier
+denotes `x`, unless a same-named column shadows `x`.
+-/
+theorem identify_after_add (env : Env) (n : Name) (x : Sym) (info : Binding → Info)
+    (column : Column) :
+    identify (findSymbol { env with scope := env.scope.add n x } n).head? info column =
+      if column.shadows (info (.local x)) then .column else .symbol (.local x) := by
+  rw [findSymbol_add]; rfl
+
+/--
+Lambda parameters (`Typer.typeLambda`): the Typer binds each parameter of `xs.transform(x -> ...)`
+as a value with `add` in a child scope of the enclosing expression, so inside the lambda body the
+parameter wins over a same-named input column, an outer local binding, and every top-level
+definition or import.
+-/
+theorem identify_lambda_param (env : Env) (n : Name) (x : Sym) (info : Binding → Info)
+    (column : Column) (hv : (info (.local x)).kind = .value) :
+    identify (findSymbol { env with scope := env.scope.child.add n x } n).head? info column =
+      .symbol (.local x) := by
+  have h : findSymbol { env with scope := env.scope.child.add n x } n = [.local x] :=
+    findSymbol_local _ _ _ (Scope.lookup_add_self _ _ _)
+  rw [h]
+  cases column <;> simp [identify, Column.shadows, Info.isLiveFunction, Info.isArgument, hv]
+
+/-! ## Relation names -/
+
+inductive RelResult where
+  | localRelation -- a CTE alias or flow stage of the enclosing query
+  | keep          -- left unresolved: a recursive reference, or a plain value
+  | modelScan
+  | values        -- a table value constant
+  | aliasRelation -- the aliased query
+  | table         -- a table declaration or the catalog
+deriving Repr, DecidableEq
+
+/-- `from x`: the local relation names, then `findSymbolByName`, then tables. -/
+def resolveRelation (isLocal : Bool) (found : Option Info) : RelResult :=
+  if isLocal then .localRelation else
+  match found with
+  | none => .table
+  | some i =>
+    if i.completing then .keep else
+    match i.kind with
+    | .model => .modelScan
+    | .tableValue => .values
+    | .value | .argument => .keep
+    | .alias => .aliasRelation
+    | .function | .other => .table
+
+/-- Local relation names shadow every symbol and table. -/
+theorem resolveRelation_local (found : Option Info) :
+    resolveRelation true found = .localRelation := rfl
+
+/--
+Tables are the last tier: `from x` reaches a table only when no local relation and no relation
+symbol has the name. A plain value or a completing symbol stops the lookup before the tables.
+-/
+theorem resolveRelation_table_iff (isLocal : Bool) (found : Option Info) :
+    resolveRelation isLocal found = .table ↔
+      isLocal = false ∧
+        ∀ i, found = some i → i.completing = false ∧ (i.kind = .function ∨ i.kind = .other) := by
+  cases isLocal with
+  | true => simp [resolveRelation]
+  | false =>
+    cases found with
+    | none => simp [resolveRelation]
+    | some i =>
+      simp only [resolveRelation]
+      cases hc : i.completing <;> cases hk : i.kind <;> simp [hc, hk]
+
+/-! ## Qualified table names
+
+The first part of a qualified table name names at most one catalog of the session: a profile
+connector, or a database imported on the in-process engine. The runner rejects an import alias that
+names a connector (`BasePlanExecutor.checkDatabaseAlias`) or another imported database
+(`WvletEngineSession.checkAlias`), so `Head` is a function of the name. Which connector is active
+decides only `inActive`, the default catalog's answer.
+-/
+
+/-- What the first part of a qualified table name names. -/
+inductive Head where
+  | connector -- a profile connector (`ConnectorCatalogEntry` with a connector site)
+  | imported  -- a database imported on the in-process engine (the `engine` site)
+  | none      -- neither: a catalog or schema of the active connector
+deriving Repr, DecidableEq
+
+/-- What a qualified name finds. -/
+structure TableEnv where
+  head : Head
+  /-- A table declaration (`table t in c.s`) is bound to the name's qualifier. -/
+  declared : Bool
+  /-- The catalog that the first part names has the table. -/
+  inHead : Bool
+  /-- The active connector's catalog (the default catalog) has the table. -/
+  inActive : Bool
+deriving Repr, DecidableEq
+
+inductive TableResult where
+  | declared   -- the bound table declaration
+  | connector  -- the named connector's table
+  | engine     -- the imported database's table, which the in-process engine reads
+  | active     -- the active connector's table
+  | unresolved
+deriving Repr, DecidableEq
+
+/--
+`resolveTableRef` after symbol lookup left the name to the tables: a declaration bound to the
+qualifier unless the first part names a catalog, then that catalog, then the default catalog.
+-/
+def resolveQualified (e : TableEnv) : TableResult :=
+  match e.head with
+  | .none => if e.declared then .declared else if e.inActive then .active else .unresolved
+  | .connector => if e.inHead then .connector else if e.inActive then .active else .unresolved
+  | .imported => if e.inHead then .engine else if e.inActive then .active else .unresolved
+
+/--
+An imported database's table resolves to the engine whatever connector is active: neither the
+active connector's tables nor a table declaration of the same location shadow it.
+-/
+theorem resolveQualified_imported (declared inActive : Bool) :
+    resolveQualified { head := .imported, declared, inHead := true, inActive } = .engine := rfl
+
+/-- A connector's table resolves to that connector whatever connector is active. -/
+theorem resolveQualified_connector (declared inActive : Bool) :
+    resolveQualified { head := .connector, declared, inHead := true, inActive } = .connector := rfl
+
+/-- Only a name whose first part is an imported database reaches the engine's tables. -/
+theorem resolveQualified_engine_iff (e : TableEnv) :
+    resolveQualified e = .engine ↔ e.head = .imported ∧ e.inHead = true := by
+  rcases e with ⟨head, declared, inHead, inActive⟩
+  cases head <;> cases declared <;> cases inHead <;> cases inActive <;> simp [resolveQualified]
+
+/-- A table declaration binds only names whose first part names no catalog of the session. -/
+theorem resolveQualified_declared_iff (e : TableEnv) :
+    resolveQualified e = .declared ↔ e.head = .none ∧ e.declared = true := by
+  rcases e with ⟨head, declared, inHead, inActive⟩
+  cases head <;> cases declared <;> cases inHead <;> cases inActive <;> simp [resolveQualified]
+
+/--
+Imports add names without moving others: with the first part naming no import, the result is the
+one of a session without imports, so a name that resolved before an import resolves the same after.
+-/
+theorem resolveQualified_import_conservative (e : TableEnv) (h : e.head ≠ .imported) :
+    resolveQualified e ≠ .engine := by
+  intro he
+  exact h ((resolveQualified_engine_iff e).mp he).1
+
+end Wvlet.NameLookup

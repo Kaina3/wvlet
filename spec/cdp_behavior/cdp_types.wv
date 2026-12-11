@@ -1,6 +1,6 @@
 package cdp
 
-type td_sdk_log = {
+table td_sdk_log = {
   td_client_id: string
   td_host: string
   td_path: string
@@ -39,7 +39,7 @@ type td_sdk_log = {
     and td_host is not 'gtm-msr.appspot.com'
 }
 
-type ip_address in trino extends string = {
+trait ip_address in trino extends string = {
   def country_name: string = sql"td_ip_to_country_name(${this})"
   def city_name: string = sql"td_ip_to_city_name(${this})"
   def city_latitude: string = sql"td_ip_to_latitude(${this})"
@@ -54,7 +54,7 @@ type ip_address in trino extends string = {
   def domain: string = sql"td_ip_to_domain(${this})"
 }
 
-type ip_address in duckdb extends string = {
+trait ip_address in duckdb extends string = {
   def country_name: string = sql"'N/A'"
   def city_name: string = sql"'N/A'"
   def city_latitude: string = sql"'N/A'"
@@ -69,7 +69,7 @@ type ip_address in duckdb extends string = {
   def domain: string = sql"'N/A'"
 }
 
-type user_agent in trino extends string = {
+trait user_agent in trino extends string = {
   def category: string = sql"td_parse_agent(${this})('category')"
   def name: string = sql"td_parse_agent(${this})('name')"
   def os: string = sql"td_parse_agent(${this})('os')"
@@ -78,7 +78,7 @@ type user_agent in trino extends string = {
   def version: string = sql"td_parse_agent(${this})('version')"
 }
 
-type user_agent in duckdb extends string = {
+trait user_agent in duckdb extends string = {
   def category: string = sql"'N/A'"
   def name: string = sql"'N/A'"
   def os: string = sql"'N/A'"
@@ -87,21 +87,21 @@ type user_agent in duckdb extends string = {
   def version: string = sql"'N/A'"
 }
 
-type url in trino extends string = {
+trait url in trino extends string = {
   def utm_campaign: string = sql"parse_url(${this}, 'QUERY', 'utm_campaign')"
   def utm_medium: string = sql"parse_url(${this}, 'QUERY', 'utm_medium')"
   def utm_source: string = sql"parse_url(${this}, 'QUERY', 'utm_source')"
 }
 
 
-type url in duckdb extends string = {
+trait url in duckdb extends string = {
   def utm_campaign: string = sql"'N/A'"
   def utm_medium: string = sql"'N/A'"
   def utm_source: string = sql"'N/A'"
 }
 
 
-type weblog_users = {
+table weblog_users = {
   td_client_id: string
   name: string
   age: int
@@ -113,21 +113,21 @@ type weblog_users = {
   time: int
 }
 
-type weblog_user_attr3 = {
+table weblog_user_attr3 = {
   td_client_id: string
   age: int
   very_long_attr_for_test_cdp_465: string
   time: int
 }
 
-type weblog_user_attr2 = {
+table weblog_user_attr2 = {
   td_client_id: string
   td_language: string
   td_os: string
   time: int
 }
 
-type weblog_users_first_purchased_at = {
+table weblog_users_first_purchased_at = {
   naid: string
   first_purchased_at: int
   time: int

@@ -38,9 +38,9 @@ import wvlet.lang.compiler.Scope
 import wvlet.lang.compiler.Symbol
 import wvlet.lang.compiler.WorkEnv
 import wvlet.lang.api.Span
-import wvlet.airspec.AirSpec
+import wvlet.uni.test.UniTest
 
-class TyperTest extends AirSpec:
+class TyperTest extends UniTest:
 
   private def testContext: Context =
     val global = Context.testGlobalContext(".")
@@ -54,12 +54,12 @@ class TyperTest extends AirSpec:
   test("tpe field should be accessible on all SyntaxTreeNode instances"):
     val lit = LongLiteral(42, "42", Span.NoSpan)
 
-    // Should initially have NoType
-    lit.tpe.shouldBe(NoType)
+    // Literals carry their statically known type from construction (issue #71)
+    lit.tpe.shouldBe(LongType)
 
     // Should be settable
-    lit.tpe = LongType
-    lit.tpe.shouldBe(LongType)
+    lit.tpe = DataType.DoubleType
+    lit.tpe.shouldBe(DataType.DoubleType)
 
     // isTyped should work
     lit.isTyped.shouldBe(true)
@@ -525,7 +525,6 @@ class TyperTest extends AirSpec:
     val importDef = Import(
       importRef = wvlet.lang.model.expr.UnquotedIdentifier("some_module", Span.NoSpan),
       alias = None,
-      fromSource = None,
       span = Span.NoSpan
     )
 
@@ -584,5 +583,27 @@ class TyperTest extends AirSpec:
   test("TypeInference.unify should return ErrorType for incompatible types"):
     val result = TypeInference.unify(IntType, BooleanType)
     result.isInstanceOf[ErrorType] shouldBe true
+
+  // ============================================
+  // Typer integration tests
+  // ============================================
+
+  test("Typer.run should store typed plan in CompilationUnit.resolvedPlan"):
+    val wvletSource = "from values(1, 2, 3) as t(x)"
+
+    // Compile with new Typer
+    val options  = CompilerOptions(workEnv = WorkEnv("."))
+    val compiler = Compiler(options)
+    val unit     = CompilationUnit.fromWvletString(wvletSource)
+
+    // Before compilation, resolvedPlan should be empty
+    unit.resolvedPlan shouldBe LogicalPlan.empty
+
+    // Compile
+    compiler.compileSingleUnit(unit)
+
+    // After compilation, resolvedPlan should be set (not empty)
+    unit.resolvedPlan shouldNotBe LogicalPlan.empty
+    unit.resolvedPlan.isInstanceOf[PackageDef] shouldBe true
 
 end TyperTest

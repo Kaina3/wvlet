@@ -10,7 +10,7 @@ import wvlet.lang.compiler.SourceFile
 import wvlet.lang.compiler.ContextUtil.*
 import wvlet.lang.compiler.parser.Scanner.Indented
 import wvlet.lang.compiler.parser.Scanner.Region
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 import scala.annotation.switch
 import scala.annotation.tailrec
@@ -660,6 +660,8 @@ object Scanner:
   case class InString(multiline: Boolean, outer: Region) extends Region
   case class InBackquoteString(outer: Region)            extends Region
   case class InBraces(outer: Region)                     extends Region
+  // Between a string part and the ${ of the hole after it
+  case class BeforeHole(outer: Region) extends Region
 
   // Inside an indented region
   case class Indented(level: Int, outer: Region | Null) extends Region

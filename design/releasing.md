@@ -1,0 +1,53 @@
+# Releasing
+
+This page owns versioning and the tag-driven release of every artifact. The step-by-step guide for maintainers is [the release guide](../website/docs/development/release.md); `project/release.rb` cuts the tag.
+
+## Versioning
+
+Wvlet uses semi-calendar versioning: `YYYY.(milestone month).(patch)`, e.g. `2026.3.0` is the first release of the 2026 month-3 milestone. The middle segment is the milestone month, not a semver minor; the patch increments within a milestone. The scheme applies to every artifact: Scala artifacts, npm packages, and the VS Code extension.
+
+## Unified release cycle
+
+Pushing a tag `vX.Y.Z` publishes all artifacts, including the npm packages and the VS Code extension, at the tag's version; no commit bumps a version. For the extension:
+
+- `vscode-wvlet/scripts/release-version.mjs` sets `package.json`'s version from the tag before packaging, in the CI checkout only. The committed version is not bumped per release and only names local builds.
+- A suffixed tag (e.g. `v2026.4.0-rc1`) publishes the extension as a Marketplace pre-release; plain tags publish stable. The Marketplace takes only `X.Y.Z`, so the pre-release takes the base number, and a later stable tag of the same number is skipped as already published; cut the stable release as the next patch.
+- Versions already on the Marketplace are skipped, so re-running a tag pipeline is safe.
+- The published vsix is the packaged and smoke-tested one (`vsce publish --packagePath`), not a rebuild.
+- Publishing uses Marketplace trusted publishing (`vsce publish --oidc`); no token is stored. The `wvlet` publisher's trusted publishing policy names repository `wvlet/wvlet`, workflow `vscode-extension.yml`, and environment `vscode-marketplace`, which only `v*` tags and `main` can deploy to. Only the separate `publish` job requests `id-token: write`; `test.yml` grants it to its `vscode` call because a called workflow can't request more than its caller grants. If the exchange fails, fix the policy on the Marketplace and re-run the failed job.
+- CHANGELOG entries go under `## [Unreleased]`. The release build renames that heading to the version and date in the packaged copy, and drops it when empty. The next PR that edits `vscode-wvlet/CHANGELOG.md` moves the released entries under that dated heading; otherwise the next release relabels them.
+- The vsix holds two Scala.js bundles: the language server's compiler (`sdkJs/fastLinkJS`) and the query runner's engine (`vscodeRunner/fullLinkJS`). They are separate so that the language server doesn't load the engine.
+- Every build smoke-tests the packaged vsix before it can be published: the language server over LSP stdio (`vscode-wvlet/scripts/lsp-smoke.mjs`), and the query runner by running queries (`vscode-wvlet/scripts/runner-smoke.mjs`). Never bypass these gates.
+- Out-of-band extension releases run the "VS Code" workflow dispatch with a `version` (same form as a tag, e.g. `2026.12.1` or `2026.12.1-rc1`) and `publish=true`; `publish=true` without a `version` fails. A dispatch with a `version` and without `publish` is a dry run: it packages, smoke-tests, and prints the release plan.
+- The website's structured data (JSON-LD, llms.txt) reads the release version from the latest stable `v*` tag at build time (`website/docusaurus.config.ts`), so it updates on the next site deploy from main after a release.
+
+The Python wheels (`.github/workflows/python-publish.yml`) package the newest `wvc-lib` artifact from a full-matrix `native.yml` run on main, which runs nightly or on dispatch (see [CI runner budget](testing.md#ci-runner-budget)). If `wvc-lib` or its dependencies changed since the last nightly run, run `gh workflow run native.yml --ref main` and wait for it to pass before pushing the tag.
+
+## JVM CLI packages
+
+Every `v*` tag uploads these packages to the GitHub release (`.github/workflows/release.yml`):
+
+- `wvlet-cli-<version>.tar.gz`: portable, it runs on the user's JDK 17+; `wvlet server` needs JDK 25+ and checks it at startup (`WvletServer.MinJdkVersion`), since uni's built-in HTTP server runs on virtual threads. It has no DuckDB or Snowflake connector; see [connectors](connectors.md). It ships the GPU plugin jar in `plugins/gpu/`, compiled against cudf's classes without native libraries (`.github/scripts/cudf-classes.sh`, `CUDF_JAR`); `wvlet install gpu` adds cudf. `add-jlink-runtime.sh` checks the plugin jar with jdeps too, and cudf needs only `java.base` and `jdk.unsupported`.
+- `wvlet-cli-<version>-<platform>.tar.gz` for `macos-arm64`, `linux-x64`, `linux-arm64`: the portable package plus a jlink'd Java 25 runtime in `runtime/` (about 95 MB in all). Homebrew installs these, so its formula needs no `openjdk` dependency, whose GUI libraries made up most of the install and upgrade time.
+- No Intel macOS package is built, as Intel macOS support is ending. The Homebrew formula (`wvlet.rb.template` in wvlet/homebrew-wvlet) declares `depends_on arch: :arm64` on macOS, so `brew install` on an Intel Mac stops with Homebrew's architecture message; the portable package still runs there on the user's JDK.
+- `.github/scripts/add-jlink-runtime.sh` builds a platform package from the portable one. It runs on each target platform's own runner (the `platform_packages` matrix), so every runtime is smoke-tested where it runs. It holds the runtime's JDK module list.
+- The script fails when jdeps finds a jar that needs a JDK module outside that list. The Scala.js job of `test.yml` runs it on every PR, so a new dependency that needs another module fails CI; add the module to the list.
+- `build.sbt` (`useBundledRuntime`) patches the sbt-pack launchers to prefer `$PROG_HOME/runtime` over `JAVA_HOME` and `PATH`. The patch sets `JAVACMD` right before the launcher checks it, because sbt-pack's macOS branch sets `JAVACMD` to the first `java` on `PATH` and ignores `JAVA_HOME`. The script's smoke test checks `java.home`, so a launcher that falls back to another JDK fails the build.
+- The homebrew job waits for every platform package before opening the formula PR in wvlet/homebrew-wvlet.
+
+## Maven artifacts
+
+Every `v*` tag publishes the JVM library modules to the wvlet Maven repository, `https://repo.wvlet.org/maven2` (Cloudflare R2 bucket `wvlet-maven`, shared with uni and airframe; see uni's `adr/2026-11-18-wvlet-maven-repo.md`). The `publish` job in `.github/workflows/release.yml` stages them with `projectPublish/publishSigned` into `target/sona-staging` and uploads that tree with `.github/scripts/maven_repo.py`.
+
+- Coordinates are `org.wvlet.lang:<module>_3:<version>`, inside the verified `org.wvlet` namespace so a version can later be copied to Maven Central unchanged. Modules: `wvlet-api`, `wvlet-lang`, `wvlet-engine`, `wvlet-client`, `wvlet-runner`, `wvlet-connector`. Releases up to v2026.12.0 also published `wvlet-connector-duckdb` and `wvlet-connector-snowflake`, now folded into `wvlet-connector`.
+- Only the `projectPublish` aggregate in `build.sbt` is published. A new library module joins that list together with every module it depends on in compile scope; apps get `skipPublish`, build-only and test-only projects `noPublish`. A published POM must never depend in compile scope on an unpublished module.
+- A version already in the bucket is never overwritten (`maven_repo.py check`); artifacts go up before `maven-metadata.xml`. To redo a broken release, delete its version directories from the bucket first.
+- Before changing publish settings or the module list, run the Release workflow by hand with `dry_run` (the default) and check the attached `sona-staging` artifact: module list, POM dependencies, signatures. A dispatch with `dry_run` off is refused unless the ref is a `v*` tag. Re-dispatching an already published tag with `dry_run` off re-runs the CLI release, and its publish job fails on the no-overwrite check, as intended.
+- Secrets: `PGP_SECRET` and `PGP_PASSPHRASE` (the dry run needs only these), `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ACCOUNT_ID`; the same as uni's.
+- `.github/scripts/maven_repo.py` is a copy of uni's; change both together.
+- Maven Central is not published yet; uni's `central_version` dispatch is the model when it is.
+
+## Dependency bumps
+
+- `SCALA_VERSION` must be at least the Scala version uni is built with (3.9 since uni 2026.1.22): TASTy compatibility is one-way, so an older compiler cannot read uni's class files. Bump `UNI_VERSION` (in `build.sbt` and `project/plugin.sbt`) and `SCALA_VERSION` together.
+- Bumping duckdb_jdbc also bumps the npm CLI's `@duckdb/node-bindings-*` pins; see [testing](testing.md#ratchets-and-gates). Bumping an engine dependency regenerates the stdlib catalogs; see [stdlib](stdlib.md).

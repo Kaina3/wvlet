@@ -17,7 +17,7 @@ import wvlet.lang.compiler.CompilationUnit
 import wvlet.lang.compiler.Context
 import wvlet.lang.compiler.Phase
 import wvlet.lang.model.plan.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 /**
   * Configuration for the PatternExtractor phase
@@ -49,7 +49,7 @@ case class PatternExtractorConfig(
 
 object PatternExtractorConfig:
   val default: PatternExtractorConfig = PatternExtractorConfig()
-  
+
   // Disabled by default
   val disabled: PatternExtractorConfig = PatternExtractorConfig(enabled = false)
 
@@ -89,27 +89,31 @@ case class PatternExtractionResult(
   /**
     * Optimal suggestions for modeling (no overlapping/nested patterns)
     */
-  def optimalSuggestions: List[RefactoringSuggestion] =
-    hierarchyResult.map(_.optimalSuggestions).getOrElse(suggestions)
+  def optimalSuggestions: List[RefactoringSuggestion] = hierarchyResult
+    .map(_.optimalSuggestions)
+    .getOrElse(suggestions)
 
   /**
     * Total reduction from optimal suggestions (no double-counting)
     */
-  def optimalReduction: Int =
-    hierarchyResult.map(_.totalReductionOptimal).getOrElse(totalPotentialReduction)
+  def optimalReduction: Int = hierarchyResult
+    .map(_.totalReductionOptimal)
+    .getOrElse(totalPotentialReduction)
 
   /**
     * Number of suggestions that are subsumed by others (nested patterns)
     */
-  def subsumedCount: Int =
-    hierarchyResult.map(_.allSuggestions.count(_.subsumedBy.isDefined)).getOrElse(0)
+  def subsumedCount: Int = hierarchyResult
+    .map(_.allSuggestions.count(_.subsumedBy.isDefined))
+    .getOrElse(0)
 
   /**
-    * All suggestions including subsumed ones.
-    * For multi-file apply, we use this to consider all candidates and decide per-file.
+    * All suggestions including subsumed ones. For multi-file apply, we use this to consider all
+    * candidates and decide per-file.
     */
-  def allSuggestions: List[RefactoringSuggestion] =
-    hierarchyResult.map(_.allSuggestions).getOrElse(suggestions)
+  def allSuggestions: List[RefactoringSuggestion] = hierarchyResult
+    .map(_.allSuggestions)
+    .getOrElse(suggestions)
 
 end PatternExtractionResult
 
@@ -117,8 +121,8 @@ end PatternExtractionResult
   * Compiler phase for extracting duplicate patterns from LogicalPlan trees.
   *
   * This phase analyzes the logical plan to find repeated structural patterns that could be
-  * refactored into reusable models. It uses structural hashing for efficient candidate detection and
-  * anti-unification for parameter extraction.
+  * refactored into reusable models. It uses structural hashing for efficient candidate detection
+  * and anti-unification for parameter extraction.
   *
   * Usage:
   * {{{
@@ -157,11 +161,17 @@ object PatternExtractor extends Phase("pattern-extractor") with LogSupport:
       return unit
 
     // Extract the logical plan
-    val plan = unit.resolvedPlan match
-      case p: PackageDef =>
-        // Find the main query in the package
-        p.statements.collectFirst { case q: Query => q.child }.getOrElse(p)
-      case other => other
+    val plan =
+      unit.resolvedPlan match
+        case p: PackageDef =>
+          // Find the main query in the package
+          p.statements
+            .collectFirst { case q: Query =>
+              q.child
+            }
+            .getOrElse(p)
+        case other =>
+          other
 
     // Run analysis
     val result = analyze(plan, config)
@@ -177,6 +187,8 @@ object PatternExtractor extends Phase("pattern-extractor") with LogSupport:
     // Return original unit (no modifications yet)
     // In future, could return modified unit with generated models
     unit
+
+  end run
 
   /**
     * Analyze a single LogicalPlan for duplicate patterns
@@ -235,7 +247,7 @@ object PatternExtractor extends Phase("pattern-extractor") with LogSupport:
     debug(s"Analyzing ${plans.size} plans for cross-query patterns...")
 
     // Detect duplicates across all plans
-    val t0 = System.currentTimeMillis()
+    val t0              = System.currentTimeMillis()
     val detectionResult = DuplicateDetector.detectAcross(
       plans,
       config.detectorConfig,
@@ -247,7 +259,7 @@ object PatternExtractor extends Phase("pattern-extractor") with LogSupport:
     debug(detectionResult.summary)
 
     // Run hierarchical analysis to find optimal suggestions
-    val t2 = System.currentTimeMillis()
+    val t2              = System.currentTimeMillis()
     val hierarchyResult = RefactoringDecider.evaluateHierarchically(
       detectionResult,
       config.refactorConfig,
@@ -264,11 +276,15 @@ object PatternExtractor extends Phase("pattern-extractor") with LogSupport:
 
     PatternExtractionResult(suggestions, detectionResult, report, Some(hierarchyResult))
 
+  end analyzeMultiple
+
   /**
     * Quick analysis with default settings
     */
-  def quickAnalyze(plan: LogicalPlan): PatternExtractionResult =
-    analyze(plan, PatternExtractorConfig.default)
+  def quickAnalyze(plan: LogicalPlan): PatternExtractionResult = analyze(
+    plan,
+    PatternExtractorConfig.default
+  )
 
   /**
     * Analyze with aggressive settings (more patterns detected)

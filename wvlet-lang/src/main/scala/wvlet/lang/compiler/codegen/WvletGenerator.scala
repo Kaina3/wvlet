@@ -1,15 +1,18 @@
 package wvlet.lang.compiler.codegen
 
+import wvlet.lang.compiler.DBType
+import wvlet.lang.api.StatusCode
 import wvlet.lang.api.Span
 import wvlet.lang.compiler.Context
 import wvlet.lang.compiler.codegen.SyntaxContext.*
 import wvlet.lang.compiler.codegen.CodeFormatter
 import wvlet.lang.compiler.codegen.CodeFormatterConfig
 import wvlet.lang.compiler.transform.ExpressionEvaluator
+import wvlet.lang.model.DataType
 import wvlet.lang.model.SyntaxTreeNode
 import wvlet.lang.model.expr.*
 import wvlet.lang.model.plan.*
-import wvlet.log.LogSupport
+import wvlet.uni.log.LogSupport
 
 class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
     ctx: Context = Context.NoContext
@@ -39,24 +42,25 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         expr(other)
 
   override def render(l: LogicalPlan): Doc =
+    def concatStmts(lst: List[LogicalPlan]): Doc =
+      lst match
+        case Nil =>
+          empty
+        case head :: Nil =>
+          val d = toDoc(head)
+          d
+        case head :: tail =>
+          val d = toDoc(head)
+          head match
+            case q: Relation =>
+              (d + linebreak + ";" + linebreak) / concatStmts(tail)
+            case _ =>
+              d + linebreak + concatStmts(tail)
+    end concatStmts
+
     def toDoc(plan: LogicalPlan): Doc =
       plan match
         case p: PackageDef =>
-          def concatStmts(lst: List[LogicalPlan]): Doc =
-            lst match
-              case Nil =>
-                empty
-              case head :: Nil =>
-                val d = toDoc(head)
-                d
-              case head :: tail =>
-                val d = toDoc(head)
-                head match
-                  case q: Relation =>
-                    (d + linebreak + ";" + linebreak) / concatStmts(tail)
-                  case _ =>
-                    d + linebreak + concatStmts(tail)
-          end concatStmts
 
           code(p) {
             if p.name.isEmpty then
@@ -64,6 +68,16 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             else
               group(text("package") + ws + expr(p.name)(using InStatement)) + linebreak +
                 concatStmts(p.statements)
+          }
+        case f: ForLoop =>
+          code(f) {
+            val until = f.until.map(u => wl("until", expr(u)(using InStatement))).toList
+            group(wl("for", f.variable.name, "in", expr(f.iterable)(using InStatement), until)) +
+              ws + indentedBrace(concatStmts(f.body))
+          }
+        case t: TransactionBlock =>
+          code(t) {
+            text("transaction") + ws + indentedBrace(concatStmts(t.body))
           }
         case d: DDL =>
           ddl(d)(using InStatement)
@@ -120,15 +134,218 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
       else
         lines(n.comments.reverse.map(c => text(c.str))) / d
 
+    // Wvlet has no block comments, so a `--` comment printed inline would swallow any code
+    // rendered after it on the same line (e.g. the rest of an expression). Print trailing
+    // comments on their own line before the node instead, each followed by a hard line break
+    // that enclosing groups cannot collapse back onto one line
     if n.postComments.isEmpty then
       dd
-    else if n.postComments.size > 1 then
-      dd + wsOrNL + concat(n.postComments.reverse.map(c => text(c.str)), linebreak)
     else
-      wl(dd, wl(n.postComments.map(c => text(c.str))))
+      concat(n.postComments.reverse.map(c => text(c.str) + linebreak)) + dd
+
+  /**
+    * Flatten a Doc tree replacing VList (newlines) with explicit pipe operators. This is used for
+    * stage bodies in flows where newline-as-implicit-pipe doesn't work due to parsing ambiguity.
+    */
+  private def flattenWithPipes(d: Doc): Doc =
+    import CodeFormatter.*
+    d match
+      case VList(d1, d2) =>
+        flattenWithPipes(d1) + text(" | ") + flattenWithPipes(d2)
+      case HList(d1, d2) =>
+        flattenWithPipes(d1) + flattenWithPipes(d2)
+      case Nest(inner) =>
+        flattenWithPipes(inner)
+      case Block(inner) =>
+        ws + flattenWithPipes(inner)
+      case Group(inner) =>
+        flattenWithPipes(inner)
+      case NewLine | WhiteSpaceOrNewLine | MaybeNewLine =>
+        ws
+      case LineBreak =>
+        d // preserve explicit line breaks
+      case _ =>
+        d
+
+  /** AlterTable operations expressible with the wvlet reshape / rename statements */
+  private def isReshapeOp(op: AlterTableOps): Boolean =
+    op match
+      case _: AddColumnOp | _: RenameColumnOp | _: DropColumnOp | _: RenameTableOp |
+          _: AlterColumnSetNotNullOp | _: AlterColumnDropNotNullOp | _: AlterColumnSetDefaultOp |
+          _: AlterColumnDropDefaultOp =>
+        true
+      case c: AlterColumnSetDataTypeOp =>
+        c.using.isEmpty
+      case _ =>
+        false
 
   private def ddl(d: DDL)(using sc: SyntaxContext): Doc =
     d match
+      case c: CreateSchema =>
+        code(c) {
+          val opts =
+            if c.options.isEmpty then
+              None
+            else
+              Some(wl("with", cl(c.options.map(o => expr(o)))))
+          group(
+            wl(
+              "create schema",
+              expr(c.schema),
+              c.location.map(l => wl("in", expr(l))),
+              Option.when(c.ifNotExists) {
+                "if not exists"
+              },
+              opts
+            )
+          )
+        }
+      case s: DropSchema =>
+        code(s) {
+          group(
+            wl(
+              "drop schema",
+              expr(s.schema),
+              Option.when(s.ifExists) {
+                "if exists"
+              },
+              Option.when(s.cascade) {
+                "with cascade: true"
+              }
+            )
+          )
+        }
+      case c: CreateTable if c.tableElems.isEmpty =>
+        // The action form: the table shape lives in the `table` declaration
+        code(c) {
+          val verb =
+            if c.replace then
+              "create or replace table"
+            else
+              "create table"
+          group(
+            wl(
+              verb,
+              expr(c.table),
+              Option.when(c.ifNotExists) {
+                "if not exists"
+              }
+            )
+          )
+        }
+      case t: DropTable =>
+        code(t) {
+          group(
+            wl(
+              "drop table",
+              expr(t.table),
+              Option.when(t.ifExists) {
+                "if exists"
+              }
+            )
+          )
+        }
+      case v: DropView =>
+        code(v) {
+          group(
+            wl(
+              "drop view",
+              expr(v.viewName),
+              Option.when(v.ifExists) {
+                "if exists"
+              }
+            )
+          )
+        }
+      case r: RenameDatabase =>
+        code(r) {
+          group(wl("rename schema", expr(r.database), "to", expr(r.renameTo)))
+        }
+      case a: AttachDatabase =>
+        code(a) {
+          val opts =
+            if a.options.isEmpty then
+              None
+            else
+              Some(ws + "with" + nest(wsOrNL + cl(a.options.map(o => expr(o)))))
+          group(wl("import database", expr(a.path), "as", expr(a.alias)) + opts)
+        }
+      case c: CreateDatabase =>
+        code(c) {
+          val opts =
+            if c.options.isEmpty then
+              None
+            else
+              Some(ws + "with" + nest(wsOrNL + cl(c.options.map(o => expr(o)))))
+          group(
+            wl(
+              "create database",
+              expr(c.path),
+              "as",
+              expr(c.alias),
+              Option.when(c.ifNotExists) {
+                "if not exists"
+              }
+            ) + opts
+          )
+        }
+      case c: CreateSnapshot =>
+        code(c) {
+          group(wl("create snapshot", expr(c.name)))
+        }
+      case c: CloneTable =>
+        code(c) {
+          group(wl("create table", expr(c.table), "clone", expr(c.source)) + pinDoc(c.pin))
+        }
+      case r: RestoreTable =>
+        code(r) {
+          group(
+            wl("restore table", expr(r.table)) + pinDoc(r.pin) +
+              r.as.map(a => ws + wl("as", expr(a))).getOrElse(empty)
+          )
+        }
+      case c: CreateBranch =>
+        code(c) {
+          group(wl("create branch", expr(c.name)) + pinDoc(c.pin))
+        }
+      case u: UseBranch =>
+        code(u) {
+          group(wl("use branch", expr(u.name)))
+        }
+      case d: DropBranch =>
+        code(d) {
+          group(wl("drop branch", expr(d.name)))
+        }
+      // reshape and rename have no IF EXISTS form, so ALTER TABLE IF EXISTS stays SQL
+      case a: AlterTable if !a.ifExists && a.operations.forall(isReshapeOp) =>
+        a.operations match
+          case List(r: RenameTableOp) =>
+            code(a) {
+              group(wl("rename table", expr(a.table), "to", expr(r.newName)))
+            }
+          case ops =>
+            val opDocs = ops.collect {
+              case c: AddColumnOp =>
+                wl("add", text(c.column.columnName.leafName) + ":", c.column.columnType.wvExpr)
+              case r: RenameColumnOp =>
+                wl("rename", expr(r.oldName), "as", expr(r.newName))
+              case d: DropColumnOp =>
+                wl("exclude", expr(d.column))
+              case c: AlterColumnSetDataTypeOp =>
+                wl("cast", expr(c.column), "as", c.dataType.wvExpr)
+              case c: AlterColumnSetNotNullOp =>
+                wl("set", expr(c.column), "not null")
+              case c: AlterColumnDropNotNullOp =>
+                wl("drop", expr(c.column), "not null")
+              case c: AlterColumnSetDefaultOp =>
+                wl("set", expr(c.column), "=", expr(c.defaultValue))
+              case c: AlterColumnDropDefaultOp =>
+                wl("drop", expr(c.column), "default")
+            }
+            code(a) {
+              group(wl("reshape", expr(a.table), "{")) + nest(linebreak + lines(opDocs)) +
+                linebreak + "}"
+            }
       case _ =>
         val sqlGen = SqlGenerator(formatter.config)
         val doc    = sqlGen.render(d)
@@ -164,6 +381,17 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         relation(s)
       case a: AppendTo =>
         relation(a)
+      case u: UpdateColumns =>
+        relation(u)
+      case t: Truncate =>
+        code(t) {
+          group(wl("truncate", expr(t.target)))
+        }
+      case c: CreateView =>
+        relation(c.child) /
+          code(c) {
+            group(wl("save as view", expr(c.target)))
+          }
       case _ =>
         val sqlGen = SqlGenerator(formatter.config)
         val d      = sqlGen.render(u)
@@ -207,6 +435,8 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         unary(f, "where", f.filterExpr)
       case l: Limit =>
         unary(l, "limit", l.limit)
+      case l: UnresolvedLimit =>
+        unary(l, "limit", l.limit)
       case o: Offset =>
         unary(o, "offset", o.rows)
       case c: Count =>
@@ -215,7 +445,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         // ModelScan: reference to a defined model with arguments
         code(m) {
           val modelName = text(m.name.fullName)
-          val args =
+          val args      =
             if m.modelArgs.isEmpty then
               empty
             else
@@ -232,10 +462,18 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
           else
             group(text("from") + block(tableInput(t)))
         }
+      // Wvlet has no `with ordinality`
+      case u: Unnest if !u.withOrdinality =>
+        code(u) {
+          if sc.inFromClause then
+            unnest(u)
+          else
+            group(text("from") + block(unnest(u)))
+        }
       case a: AddColumnsToRelation =>
         unary(a, "add", a.newColumns)
       case p: PrependColumnsToRelation =>
-        unary(p, "prepend", p.newColumns)
+        unary(p, "add to left", p.newColumns)
       case s: ShiftColumns =>
         if s.isLeftShift then
           unary(s, "shift", s.shiftItems)
@@ -249,12 +487,23 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         code(a) {
           val tableAlias: Doc = tableAliasOf(a)
           a.child match
+            case u: Unnest if sc.inFromClause && !u.withOrdinality =>
+              group(unnest(u) + wsOrNL + "as" + ws + tableAlias)
+            case u: Unnest if !sc.isNested && !u.withOrdinality =>
+              group(wl("from", unnest(u)) + wsOrNL + "as" + ws + tableAlias)
             case t: TableInput if sc.inFromClause =>
               group(tableInput(t) + wsOrNL + "as" + ws + tableAlias)
             case t: TableInput if !sc.isNested =>
               group(wl("from", tableInput(t)) + wsOrNL + "as" + ws + tableAlias)
             case v: Values =>
               group(values(v) + wsOrNL + "as" + ws + tableAlias)
+            case _ if sc.inFromClause =>
+              // A subquery appearing as a join item: emit only the braced subquery, as a
+              // leading `from` here would start a nested lateral query
+              group(
+                indentedBrace(relation(a.child)(using InSubQuery)) +
+                  nest(ws + "as" + ws + tableAlias)
+              )
             case _ =>
               group(
                 wl("from", indentedBrace(relation(a.child)(using InSubQuery))) +
@@ -274,7 +523,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
               other
 
         def collectLeftDeepJoinChain(rel: Relation): Option[(Relation, List[JoinItem])] =
-          val items = scala.collection.mutable.ListBuffer.empty[JoinItem]
+          val items         = scala.collection.mutable.ListBuffer.empty[JoinItem]
           var cur: Relation = stripJoinBraces(rel)
 
           var joinType0: Option[JoinType] = None
@@ -309,9 +558,14 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             Some((cur, items.toList))
           else
             None
+        end collectLeftDeepJoinChain
 
         def joinKeyword(joinType: JoinType, asof: Boolean): Doc =
-          val asofDoc: Option[Doc] = if asof then Some(text("asof") + ws) else None
+          val asofDoc: Option[Doc] =
+            if asof then
+              Some(text("asof") + ws)
+            else
+              None
           joinType match
             case JoinType.InnerJoin =>
               empty + asofDoc + text("join")
@@ -336,7 +590,8 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
               if u.columns.size == 1 then
                 Some(wl("on", expr(u.columns.head)))
               else
-                Some(wl("on", paren(cl(u.columns.map(expr)))))
+                // In parentheses, the keys would be a condition
+                Some(wl("on", cl(u.columns.map(expr))))
             case u: JoinOn =>
               Some(wl("on", expr(u.expr)))
             case u: JoinOnEq =>
@@ -344,7 +599,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
 
         collectLeftDeepJoinChain(j) match
           case Some((base, joinItems)) =>
-            val baseDoc = relation(base)
+            val baseDoc   = relation(base)
             val joinLines = joinItems.map { it =>
               val rightDoc = relation(it.right)(using InFromClause)
               val condDoc  = joinCond(it.cond)
@@ -378,6 +633,9 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
                   wsOrNL + asof + text("full join")
                 case JoinType.CrossJoin =>
                   wsOrNL + asof + text("cross join")
+                case JoinType.ImplicitJoin if endsWithKeys(j.left) =>
+                  // After `on a`, a comma continues the keys
+                  wsOrNL + text("cross join")
                 case JoinType.ImplicitJoin =>
                   text(",")
 
@@ -386,6 +644,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             code(j) {
               group(left + joinType + ws + right + nest(wsOrNL + cond))
             }
+        end match
       case u: Union if u.isDistinct =>
         // union is not supported in Wvlet, so rewrite it to dedup(concat)
         code(u) {
@@ -444,6 +703,13 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
               case SamplingSize.PercentageExpr(e) =>
                 expr(e)
           s.method match
+            case Some(SamplingMethod.rendezvous) =>
+              val args =
+                if s.seed == 0L then
+                  sizeDoc
+                else
+                  cl(sizeDoc, text(s"seed = ${s.seed}"))
+              wl(text("rendezvous") + paren(args), "by", cl(s.keys.map(expr)))
             case Some(m) =>
               text(m.toString) + paren(sizeDoc)
             case None =>
@@ -501,7 +767,17 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
                 group(wl("append to", expr(a.target)) + paren(cl(a.columns.map(_.fullName))))
               else
                 group(wl("append to", expr(a.target)))
-            targetExpr
+            val keys =
+              if a.keyColumns.isEmpty then
+                None
+              else
+                Some(ws + wl("on", cl(a.keyColumns.map(expr))))
+            group(targetExpr + keys)
+          }
+      case u: UpdateColumns =>
+        relation(u.child) /
+          code(u) {
+            group(wl("update", cl(u.assignments.map(a => wl(expr(a.target), "=", expr(a.expr))))))
           }
       case s: SaveTo =>
         val prev = relation(s.child)
@@ -516,16 +792,176 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
                 expr(x)
               }
             Some(ws + "with" + nest(wsOrNL + cl(lst)))
+        val ifNotExists =
+          Option.when(s.ifNotExists) {
+            ws + "if not exists"
+          }
         prev /
           code(s) {
-            group(wl("save to", path) + opts)
+            group(wl("save to", path) + ifNotExists + opts)
           }
       case e: EmptyRelation =>
         empty
+      case c: CastAs =>
+        relation(c.child) /
+          code(c) {
+            group(wl("cast", "as", expr(c.target)))
+          }
+      case p: PartialQueryApply =>
+        val partialQueryCall =
+          if p.args.isEmpty then
+            expr(p.partialQueryRef)
+          else
+            expr(p.partialQueryRef) + paren(cl(p.args.map(a => expr(a))))
+        relation(p.child) /
+          code(p) {
+            text("|") + ws + partialQueryCall
+          }
+      case c: ConnectedComponents =>
+        relation(c.child) /
+          code(c) {
+            text("|") + ws + text(ConnectedComponents.name) + paren(cl(expr(c.src), expr(c.dst)))
+          }
       case s: Show =>
         code(s) {
           wl("show", s.showType.toString, s.inExpr.map(x => wl("in", expr(x))))
         }
+      case r: RunFlow =>
+        code(r) {
+          val call =
+            if r.args.isEmpty then
+              expr(r.flowName)
+            else
+              expr(r.flowName) + paren(cl(r.args.map(a => expr(a))))
+          wl("run", "flow", call)
+        }
+      case c: CallTool =>
+        code(c) {
+          val target = c
+            .qualifier
+            .map(q => expr(q) + text(".") + expr(c.toolName))
+            .getOrElse(expr(c.toolName))
+          val args = c
+            .args
+            .map {
+              case f: FunctionArg if f.name.isDefined =>
+                wl(text(s"${f.name.get.name}:"), expr(f.value))
+              case a =>
+                expr(a)
+            }
+          wl("call", target + paren(cl(args)))
+        }
+      // Flow-related relations
+      case s: StageDef =>
+        // Note: inputRefs are tracked for dependency analysis but the body already contains
+        // the full relation (including 'from' clause), so we only output the body.
+        // Use flattenWithPipes to output stage body inline with explicit pipes,
+        // avoiding parsing ambiguity with newline-as-implicit-pipe inside flows.
+        val trigger =
+          s.trigger match
+            case Some(t) =>
+              wl("if", triggerExpr(t))
+            case None =>
+              empty
+        val config =
+          if s.config.isEmpty then
+            empty
+          else
+            wl("with", "{") + nest(linebreak + configItems(s.config)) + linebreak + "}"
+        val deps =
+          if s.dependsOn.isEmpty then
+            empty
+          else
+            wl("depends on", cl(s.dependsOn.map(d => expr(d))))
+        val engine = s.engine.map(e => wl("in", expr(e))).getOrElse(empty)
+        val body   = s.body.map(b => flattenWithPipes(relation(b))).getOrElse(empty)
+        code(s) {
+          // depends-on follows the body in the grammar (stage x = <body> depends on y)
+          group(wl("stage", text(s.name.name), trigger, config, engine, "=", body, deps))
+        }
+      case r: FlowRoute =>
+        val prev     = relation(r.child)
+        val byClause = r.byExpr.map(e => wl("by", expr(e))).getOrElse(empty)
+        val cases    = r
+          .cases
+          .map { c =>
+            c.percentage match
+              case Some(pct) =>
+                wl("case", text(s"${pct}"), "->", expr(c.target))
+              case None =>
+                wl("case", expr(c.condition.get), "->", expr(c.target))
+          }
+        val elseCase = r.elseTarget.map(t => wl("else", "->", expr(t)))
+        prev /
+          code(r) {
+            wl("route", byClause) + text(" {") + nest(linebreak + lines(cases ++ elseCase.toList)) +
+              linebreak + "}"
+          }
+      case f: FlowFork =>
+        val prev   = relation(f.child)
+        val stages = f.stages.map(s => relation(s))
+        prev /
+          code(f) {
+            text("fork {") + nest(linebreak + lines(stages)) + linebreak + "}"
+          }
+      case m: FlowMerge =>
+        val sources  = cl(m.sources.map(s => expr(s)))
+        val joinCond = m.joinCondition.map(c => wl("on", expr(c)))
+        code(m) {
+          group(wl("merge", sources, joinCond))
+        }
+      case w: FlowWait =>
+        val prev = relation(w.child)
+        prev /
+          code(w) {
+            group(wl("wait", paren(expr(w.duration))))
+          }
+      case w: FlowWaitUntil =>
+        val prev = relation(w.child)
+        prev /
+          code(w) {
+            group(wl("wait until", expr(w.condition)))
+          }
+      case a: FlowActivate =>
+        val prev    = relation(a.child)
+        val allArgs =
+          expr(a.target) ::
+            a.params
+              .map {
+                case f: FunctionArg if f.name.isDefined =>
+                  wl(text(s"${f.name.get.name}:"), expr(f.value))
+                case p =>
+                  expr(p)
+              }
+        val params = paren(cl(allArgs))
+        prev /
+          code(a) {
+            group(wl("activate", params))
+          }
+      case j: FlowJump =>
+        val prev = relation(j.child)
+        prev /
+          code(j) {
+            group(wl("->", expr(j.targetFlow)))
+          }
+      case e: FlowEnd =>
+        val prev = relation(e.child)
+        prev /
+          code(e) {
+            text("end()")
+          }
+      case a: FlowActivity =>
+        val prev = relation(a.child)
+        prev /
+          code(a) {
+            group(wl("activity", expr(a.activityType)))
+          }
+      case f: ForEachFanOut =>
+        val prev = relation(f.child)
+        prev /
+          code(f) {
+            group(wl("for each", expr(f.keyExpr), "activity", expr(f.activity.activityType)))
+          }
       case other =>
         unsupportedNode(s"relation ${other.nodeName}", other.span)
 
@@ -558,10 +994,9 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         case e: ExecuteExpr =>
           group(wl("execute", expr(e.expr)))
         case i: Import =>
-          val importRef  = expr(i.importRef)
-          val alias      = i.alias.map(a => wl("as", expr(a)))
-          val fromSource = i.fromSource.map(x => wl("from", expr(x)))
-          group(wl("import", importRef, alias, fromSource))
+          val importRef = expr(i.importRef)
+          val alias     = i.alias.map(a => wl("as", expr(a)))
+          group(wl("import", importRef, alias))
         case v: ValDef =>
           val name             = v.name.name
           val body             = expr(v.expr)
@@ -572,19 +1007,33 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
               text(name) + ": " + v.dataType.typeName.toString
           group(wl("val", nameAndType, "=", body))
         case m: ModelDef =>
-          group(
-            wl(
-              "model",
-              text(m.name.fullName) + {
-                if m.params.isEmpty then
-                  None
-                else
-                  Some(paren(cl(m.params.map(x => expr(x)))))
-              },
-              m.givenRelationType.map(t => wl(": ", t.typeName)),
-              "= {"
-            )
-          ) + nest(linebreak + relation(m.child)) + linebreak + "}" + linebreak
+          val modelName =
+            text(m.name.fullName) + {
+              if m.params.isEmpty then
+                None
+              else
+                Some(paren(cl(m.params.map(x => expr(x)))))
+            }
+          // The type annotation attaches to the name (`model m: t = ...`). TypeName is not a
+          // Doc-convertible value, so its name string must be passed explicitly
+          val nameAndType = m
+            .givenRelationType
+            .map(t => modelName + ": " + t.typeName.name)
+            .getOrElse(modelName)
+          val config =
+            if m.config.isEmpty then
+              empty
+            else
+              // One line, comma-separated: the enclosing group may flatten line breaks
+              wl(
+                "with",
+                "{",
+                cl(m.config.map(item => wl(text(item.key.unquotedValue) + ":", expr(item.value)))),
+                "}"
+              )
+          val connector = m.connector.map(c => wl("in", expr(c))).getOrElse(empty)
+          group(wl("model", nameAndType, connector, config, "= {")) +
+            nest(linebreak + relation(m.child)) + linebreak + "}" + linebreak
         case t: TypeDef =>
           val typeParams =
             if t.params.isEmpty then
@@ -592,30 +1041,273 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             else
               bracket(cl(t.params.map(_.wvExpr)))
           val defContexts = wl(t.defContexts.map(x => wl("in", expr(x.contextType))))
-          val parent      = t.parent.map(p => wl("extends", expr(p)))
+          val parent      =
+            if t.parents.isEmpty then
+              None
+            else
+              Some(wl("extends", cl(t.parents.map(p => expr(p)))))
 
           val sep =
             if t.elems.isEmpty then
               empty
             else
               "= "
-          group(wl("type", text(t.name.name) + typeParams, defContexts, parent, sep)) +
-            indentedBrace(concat(t.elems.map(e => group(expr(e))), linebreak))
+          val keyword =
+            if t.isTableDef then
+              "table"
+            else if t.isTrait then
+              "trait"
+            else
+              "type"
+          t.likeSource match
+            case Some(source) =>
+              // `table <name> like <source>` carries no body of its own
+              group(wl(keyword, text(t.name.name), defContexts, "like", expr(source)))
+            case None =>
+              group(wl(keyword, text(t.name.name) + typeParams, defContexts, parent, sep)) +
+                indentedBrace(concat(t.elems.map(e => group(expr(e))), linebreak))
+        case e: ExtendDef =>
+          group(
+            wl(
+              "extend",
+              expr(e.name),
+              "as",
+              text(e.traitName.fullName) + bracket(text(e.typeArg.wvExpr)),
+              "= "
+            )
+          ) + indentedBrace(concat(e.defs.map(d => group(expr(d))), linebreak))
+        case p: PartialQueryDef =>
+          val params =
+            if p.params.isEmpty then
+              empty
+            else
+              paren(cl(p.params.map(x => expr(x))))
+          group(wl("def", text(p.name.name) + params, "=")) + nest(linebreak + relation(p.body))
+        case f: FlowDef =>
+          val dependency =
+            f.dependency match
+              case Some(DependsOnFlow(flowName, _)) =>
+                wl("depends", "on", expr(flowName))
+              case Some(FlowStatePredicate(flowName, stateName, _)) =>
+                wl("if", expr(flowName) + "." + stateName)
+              case None =>
+                empty
+          val params =
+            if f.params.isEmpty then
+              empty
+            else
+              paren(cl(f.params.map(x => expr(x))))
+          val config =
+            if f.config.isEmpty then
+              empty
+            else
+              wl("with", "{") + nest(linebreak + configItems(f.config)) + linebreak + "}"
+          group(wl("flow", text(f.name.name), dependency, params, config, "= {")) +
+            nest(linebreak + lines(f.stages.map(s => relation(s)))) + linebreak + "}"
         case t: ShowQuery =>
           group(wl("show", "query", expr(t.name)))
+        case u: UseSchema if u.explicit =>
+          group(wl("use", "schema", expr(u.schema)))
         case u: UseSchema =>
           group(wl("use", expr(u.schema)))
+        case u: UseDatabase =>
+          group(wl("use", "database", expr(u.name)))
+        case u: UseDevice =>
+          group(wl("use", "device", expr(u.device)))
+        case u: UseConnector =>
+          group(wl("use", "connector", expr(u.connector)))
         case e: ExplainPlan =>
           group(wl("explain", render(e.child)))
         case other =>
           unsupportedNode(s"statement ${other.nodeName}", other.span)
     }
 
+  /**
+    * Print an expression appearing as an operand of a larger expression. Wvlet's `case` and `if`
+    * expressions have no closing keyword (no `end`), so their last then/else expression parses
+    * greedily: printed bare inside another expression (e.g. `case ... else null > x`), the operator
+    * and everything after it would be re-parsed as part of the last branch. Wrap them in
+    * parentheses to preserve the expression boundary
+    */
+  private def operand(e: Expression)(using sc: SyntaxContext): Doc =
+    e match
+      // `not regexp_matches(...)` would negate the comparison it is an operand of
+      case _: CaseExpr | _: IfExpr | _: NotRLike =>
+        paren(expr(e))
+      case _ =>
+        expr(e)
+
+  /**
+    * The operand of a sign or of a postfix form (`x::t`, `x.f`, `x[i]`), which bind tighter than
+    * every operator. SQL brackets many of them otherwise (`cast(a + b as t)`), so that the operand
+    * has no parentheses of its own. A sign in parentheses also keeps `--` from starting a comment
+    */
+  private def tightOperand(e: Expression)(using sc: SyntaxContext): Doc =
+    if SqlPrecedence.of(e) < SqlPrecedence.Atom then
+      paren(expr(e))
+    else
+      operand(e)
+
+  /** Whether a relation is printed with the keys of a join at its end */
+  private def endsWithKeys(r: Relation): Boolean =
+    r match
+      case j: Join =>
+        j.cond match
+          case _: JoinOnTheSameColumns =>
+            true
+          case NoJoinCriteria | _: NaturalJoin =>
+            // Its right side is printed last
+            endsWithKeys(j.right)
+          case _ =>
+            false
+      case _ =>
+        false
+
+  /** SQL that Wvlet has no form of. An operand is evaluated once, where its hole is */
+  private def sqlTemplate(parts: (Doc | String)*): Doc =
+    val body = parts.map {
+      case s: String =>
+        text(s)
+      case d: Doc =>
+        d
+    }
+    text("sql\"") + body.reduce(_ + _) + text("\"")
+
+  private def hole(e: Expression)(using sc: SyntaxContext): Doc = text("$") + brace(expr(e))
+
+  /** The name of a type in the SQL of a template, which is not translated for the database later */
+  private def sqlTypeName(t: DataType): String =
+    def isTrino = config.sqlDBType == DBType.Trino
+    def isHive  = config.sqlDBType == DBType.Hive
+    t match
+      case DataType.ByteType =>
+        "tinyint"
+      case DataType.ShortType =>
+        "smallint"
+      case DataType.IntType =>
+        "integer"
+      case DataType.LongType =>
+        "bigint"
+      case DataType.FloatType | DataType.RealType if !isHive =>
+        "real"
+      case DataType.StringType if isHive =>
+        "string"
+      case DataType.StringType =>
+        "varchar"
+      case DataType.BinaryType if !isHive =>
+        "varbinary"
+      case t: DataType.TimestampType =>
+        // Its own name has no time zone
+        val precision = t.precision.map(p => s"(${p.sqlExpr})").getOrElse("")
+        val zone      =
+          if t.withTimeZone then
+            " with time zone"
+          else
+            ""
+        s"${t.typeName.name}${precision}${zone}"
+      case DataType.ArrayType(e) if !isHive =>
+        if isTrino then
+          s"array(${sqlTypeName(e)})"
+        else
+          s"${sqlTypeName(e)}[]"
+      case other =>
+        val name = other.sqlExpr
+        // Nested types are written differently in each database, and quotes would end the template
+        if !name.matches("[A-Za-z_][A-Za-z0-9_]*(\\([0-9, ]*\\))?") then
+          throw StatusCode
+            .NOT_IMPLEMENTED
+            .newException(s"TRY_CAST to ${name} can't be converted to Wvlet")
+        name
+    end match
+
+  end sqlTypeName
+
+  /** The operand of `.f` or `[i]`, which the type of a cast before it would take as its own */
+  private def receiver(e: Expression)(using sc: SyntaxContext): Doc =
+    e match
+      case c: Cast if !c.tryCast =>
+        paren(expr(e))
+      case _: GenericLiteral | _: IntervalLiteral =>
+        paren(expr(e))
+      case _ =>
+        tightOperand(e)
+
+  /** Whether `e` is printed as `x = v`, which names v where a name is allowed */
+  private def isAssignment(e: Expression): Boolean =
+    e match
+      case Eq(_: Identifier, right, _) =>
+        !right.isInstanceOf[NullLiteral]
+      case _ =>
+        false
+
+  /** A select item or a grouping key, where `x = v` is a column x of v */
+  private def notAssignment(e: Expression)(using sc: SyntaxContext): Doc =
+    if isAssignment(e) then
+      paren(expr(e))
+    else
+      expr(e)
+
+  /**
+    * An argument of a scalar or aggregate call, where `x = v` names an argument if the function has
+    * a parameter x
+    */
+  private def callArg(a: FunctionArg)(using sc: SyntaxContext): Doc =
+    (a.name, a.value) match
+      case (Some(n), v) =>
+        wl(text(NameExpr.fromString(n.name).toWvletAttributeName), text("=>"), expr(a.withoutName))
+      case (None, v) if a.paramName.isEmpty && isAssignment(v) =>
+        expr(a.copy(value = ParenthesizedExpression(a.value, a.value.span)))
+      case _ =>
+        expr(a)
+
+  /** The SQL parser's trim([side] [chars] from string), as the functions Wvlet can call */
+  private def sqlTrim(f: FunctionApply): FunctionApply =
+    val isTrim =
+      f.base match
+        case i: Identifier =>
+          i.unquotedValue.equalsIgnoreCase("trim")
+        case _ =>
+          false
+    f.args match
+      case init :+ string if string.name.exists(_.name == "from") && isTrim =>
+        val sides         = Map("LEADING" -> "ltrim", "TRAILING" -> "rtrim", "BOTH" -> "trim")
+        val (name, chars) =
+          init match
+            case (head @ FunctionArg(_, i: Identifier, _, _, _, _)) :: rest
+                if sides.contains(i.leafName) =>
+              (sides(i.leafName), rest)
+            case _ =>
+              ("trim", init)
+        f.copy(base = UnquotedIdentifier(name, f.base.span), args = string.withoutName :: chars)
+      case _ =>
+        f
+
+  /**
+    * SQL's `x is [not] true`, which is never NULL. Wvlet has no such test, and its `is` is `=`,
+    * which is NULL for a NULL x
+    */
+  private def truthTest(e: BinaryExpression, whenNull: Boolean)(using sc: SyntaxContext): Doc =
+    // Parentheses keep x = true from naming an argument
+    val left =
+      e.left match
+        case i: Identifier =>
+          expr(i)
+        case other =>
+          paren(expr(other))
+    val op =
+      if whenNull then
+        "!="
+      else
+        "="
+    text("coalesce") + paren(cl(paren(wl(left, op, expr(e.right))), text(whenNull.toString)))
+
   private def expr(e: Expression)(using sc: SyntaxContext): Doc =
     code(e) {
       e match
         case g: UnresolvedGroupingKey =>
-          expr(g.child)
+          notAssignment(g.child)
+        case trim: FunctionApply if sqlTrim(trim) ne trim =>
+          expr(sqlTrim(trim))
         case f: FunctionApply =>
           // Special handling for MAP(...) so we can emit Wvlet-native map { key: value, ... }
           f.base match
@@ -654,7 +1346,7 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
                     expr(BackQuotedIdentifier(d.unquotedValue, d.dataType, d.span))
                   case other =>
                     expr(other)
-              val args = paren(cl(f.args.map(x => expr(x))))
+              val args = paren(cl(f.args.map(x => callArg(x))))
               val w    = f.window.map(x => expr(x))
               val stem = base + args
               wl(stem, w)
@@ -663,11 +1355,16 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
           val window = expr(w.window)
           wl(base, window)
         case f: FunctionArg =>
-          // TODO handle arg name mapping
-          if f.isDistinct then
-            wl("distinct", expr(f.value))
-          else
-            expr(f.value)
+          val v =
+            if f.isDistinct then
+              wl("distinct", expr(f.value))
+            else
+              expr(f.value)
+          f.name match
+            case Some(name) =>
+              wl(text(name.name), text("="), v)
+            case None =>
+              v
         case w: Window =>
           val s = List.newBuilder[Doc]
           if w.partitionBy.nonEmpty then
@@ -680,29 +1377,33 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             }
           wl("over", paren(wl(s.result())))
         case Eq(left, n: NullLiteral, _) =>
-          wl(expr(left), "is", expr(n))
+          wl(operand(left), "is", expr(n))
         case NotEq(left, n: NullLiteral, _) =>
-          wl(expr(left), "is not", expr(n))
+          wl(operand(left), "is not", expr(n))
         case IsNull(child, _) =>
-          wl(expr(child), "is null")
+          wl(operand(child), "is null")
         case IsNotNull(child, _) =>
-          wl(expr(child), "is not null")
+          wl(operand(child), "is not null")
+        case d @ DistinctFrom(_, _: BooleanLiteral, _) =>
+          truthTest(d, whenNull = true)
+        case d @ NotDistinctFrom(_, _: BooleanLiteral, _) =>
+          truthTest(d, whenNull = false)
         case DistinctFrom(left, right, _) =>
-          wl(expr(left), "!=", expr(right))
+          sqlTemplate(hole(left), " is distinct from ", hole(right))
         case NotDistinctFrom(left, right, _) =>
-          wl(expr(left), "=", expr(right))
+          sqlTemplate(hole(left), " is not distinct from ", hole(right))
         case a: ArithmeticUnaryExpr =>
           a.sign match
             case Sign.NoSign =>
               expr(a.child)
             case Sign.Positive =>
-              text("+") + expr(a.child)
+              text("+") + tightOperand(a.child)
             case Sign.Negative =>
-              text("-") + expr(a.child)
+              text("-") + tightOperand(a.child)
         case l: LikeExpression =>
           // Handle LIKE and NOT LIKE with optional ESCAPE clause
           val escapeClause = l.escape.map(e => ws + text("escape") + ws + expr(e)).getOrElse(empty)
-          expr(l.left) + ws + text(l.operatorName) + ws + expr(l.right) + escapeClause
+          operand(l.left) + ws + text(l.operatorName) + ws + operand(l.right) + escapeClause
         case r: RLikeExpression =>
           // Wvlet doesn't have native RLIKE, translate to regexp_matches
           r match
@@ -711,21 +1412,29 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             case _: NotRLike =>
               text("not") + ws + text("regexp_matches") + paren(cl(expr(r.left), expr(r.right)))
         case c: LogicalConditionalExpression =>
-          expr(c.left) + wsOrNL + text(c.operatorName) + ws + expr(c.right)
+          operand(c.left) + wsOrNL + text(c.operatorName) + ws + operand(c.right)
         case b: BinaryExpression =>
-          wl(expr(b.left), b.operatorName, expr(b.right))
+          wl(operand(b.left), b.operatorName, operand(b.right))
         case s: StringPart =>
           text(s.stringValue)
         case i: IntervalLiteral =>
           val s = StringLiteral.fromString(i.stringValue, i.span)
-          expr(s) + text(":interval")
+          expr(s) + text(":duration")
+        case d: DurationLiteral =>
+          text(d.stringValue)
         case g: GenericLiteral =>
           text(s"${g.value.stringValue}:${g.literalType.typeName}")
+        case c: ConfigItem =>
+          wl(expr(c.key) + ":", expr(c.value))
         case l: Literal =>
           text(l.stringValue)
         case bq: BackquoteInterpolatedIdentifier =>
           // Only output prefix if it's not empty
-          val prefixDoc = if bq.prefix.isEmpty then text("") else expr(bq.prefix)
+          val prefixDoc =
+            if bq.prefix.isEmpty then
+              text("")
+            else
+              expr(bq.prefix)
           val body = bq
             .parts
             .map {
@@ -743,14 +1452,14 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
           text(i.toWvletAttributeName)
         case s: SortItem =>
           wl(
-            expr(s.sortKey),
+            operand(s.sortKey),
             s.ordering.map(x => text(x.expr)),
             s.nullOrdering.map(x => text(x.expr))
           )
         case a: Alias =>
           wl(expr(a.expr), "as", expr(a.nameExpr))
         case s: SingleColumn =>
-          val left    = expr(s.expr)
+          val left    = notAssignment(s.expr)
           val leftStr = formatter.render(0, left)
           if s.nameExpr.isEmpty then
             left
@@ -801,17 +1510,17 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
         case i: IfExpr =>
           wl("if", expr(i.cond), "then", block(expr(i.onTrue)), "else", block(expr(i.onFalse)))
         case n: Not =>
-          wl("not", expr(n.child))
+          wl("not", operand(n.child))
         case l: ListExpr =>
           cl(l.exprs.map(x => expr(x)))
         case d @ DotRef(qual: Expression, name: NameExpr, _, _) =>
-          expr(qual) + text(".") + expr(name)
+          receiver(qual) + text(".") + expr(name)
         case in: In =>
-          val left  = expr(in.a)
+          val left  = operand(in.a)
           val right = cl(in.list.map(x => expr(x)))
           wl(left, "in", paren(right))
         case notIn: NotIn =>
-          val left  = expr(notIn.a)
+          val left  = operand(notIn.a)
           val right = cl(notIn.list.map(x => expr(x)))
           wl(left, "not in", paren(right))
         case tupleIn: TupleIn =>
@@ -834,20 +1543,23 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
           wl("exists", expr(e.child))
         case a: ArrayConstructor =>
           bracket(cl(a.values.map(x => expr(x))))
+        case r: RowBag =>
+          text("{") + cl(r.rows.map(x => expr(x))) + text("}")
         case r: RowConstructor =>
           paren(cl(r.values.map(x => expr(x))))
         case a: ArrayAccess =>
-          expr(a.arrayExpr) + text("[") + expr(a.index) + text("]")
+          receiver(a.arrayExpr) + text("[") + expr(a.index) + text("]")
         case c: CaseExpr =>
           wl(
-            wl("case", c.target.map(expr)),
+            // A case has no end, so one inside would take the branches after it
+            wl("case", c.target.map(operand)),
             c.whenClauses
               .map { w =>
-                nest(newline + wl("when", expr(w.condition), "then", expr(w.result)))
+                nest(newline + wl("when", operand(w.condition), "then", operand(w.result)))
               },
             c.elseClause
               .map { e =>
-                nest(newline + wl("else", expr(e)))
+                nest(newline + wl("else", operand(e)))
               }
           )
         case l: LambdaExpr =>
@@ -872,13 +1584,16 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             }
           wl("map", brace(cl(entries)))
         case b: Between =>
-          wl(expr(b.e), "between", expr(b.a), "and", expr(b.b))
+          wl(operand(b.e), "between", operand(b.a), "and", operand(b.b))
         case b: NotBetween =>
-          wl(expr(b.e), "not between", expr(b.a), "and", expr(b.b))
+          wl(operand(b.e), "not between", operand(b.a), "and", operand(b.b))
+        case c: Cast if c.tryCast =>
+          sqlTemplate("try_cast(", hole(c.child), s" as ${sqlTypeName(c.castType)})")
         case c: Cast =>
-          expr(c.child) + text(".") + text(s"to_${c.castType.typeName}")
+          // `::` cast keeps type parameters (e.g. decimal[7,2]), which `.to_xxx` cannot express
+          tightOperand(c.child) + text("::") + text(c.castType.wvExpr)
         case a: AtTimeZone =>
-          expr(a.expr) + text(".atTimeZone") + paren(expr(a.timezone))
+          receiver(a.expr) + text(".atTimeZone") + paren(expr(a.timezone))
         case n: NativeExpression =>
           expr(ExpressionEvaluator.eval(n))
         case p: PivotKey =>
@@ -902,10 +1617,24 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
             d.defaultValue.map(x => wl("=", expr(x)))
           )
         case f: FieldDef =>
-          group(wl(f.name.name + ":", expr(f.fieldType), f.body.map(b => wl("=", expr(b)))))
+          group(
+            wl(
+              f.name.name + ":",
+              expr(f.fieldType),
+              Option.when(f.primaryKey)(text("primary key")),
+              Option.when(f.unique)(text("unique")),
+              Option.when(f.notNull)(text("not null")),
+              f.body.map(b => wl("=", expr(b)))
+            )
+          )
         case e: Extract =>
           // Convert EXTRACT(field FROM expr) to expr.extract(field)
-          expr(e.expr) + text(".extract") + paren(text(s"'${e.interval.toString.toLowerCase}'"))
+          receiver(e.expr) + text(".extract") + paren(text(s"'${e.interval.toString.toLowerCase}'"))
+        case r: Rollup =>
+          // Print as a function-style grouping key; SQL generators emit it back as ROLLUP(...)
+          text("rollup") + paren(cl(r.groupingKeys.map(x => expr(x))))
+        case c: Cube =>
+          text("cube") + paren(cl(c.groupingKeys.map(x => expr(x))))
         case n: NamedParameter =>
           // Output named parameter as $name (e.g., $P3)
           text(s"$$${n.name}")
@@ -922,13 +1651,55 @@ class WvletGenerator(config: CodeFormatterConfig = CodeFormatterConfig())(using
       case other =>
         text(e.toWvletAttributeName)
 
+  private def unnest(u: Unnest)(using sc: SyntaxContext): Doc =
+    text("unnest") + paren(cl(u.columns.map(c => expr(c))))
+
   private def tableInput(e: TableInput)(using sc: SyntaxContext): Doc =
     e match
       case t: TableRef =>
-        nameExpr(t.name)
+        nameExpr(t.name) + pinDoc(t.pin)
       case t: TableScan =>
-        nameExpr(t.name.toExpr)
+        nameExpr(t.name.toExpr) + pinDoc(t.pin)
+      case r: RawSQL =>
+        expr(r.sqlExpr) + r.connector.map(c => ws + text("in") + ws + text(c)).getOrElse(empty)
       case other =>
         expr(e.sqlExpr)
+
+  private def pinDoc(pin: Option[TablePin]): Doc =
+    pin match
+      case Some(p) =>
+        ws + text(p.wvlet)
+      case None =>
+        empty
+
+  /**
+    * Generate code for a list of config items.
+    */
+  private def configItems(items: List[ConfigItem])(using sc: SyntaxContext): Doc = lines(
+    // Config keys parse as plain words (keywords included), so print them unquoted
+    items.map(item => group(wl(text(item.key.unquotedValue) + ":", expr(item.value))))
+  )
+
+  /**
+    * Generate code for a stage trigger expression.
+    *
+    * Handles operator precedence by wrapping TriggerOr in parentheses when inside TriggerAnd, since
+    * 'and' has higher precedence than 'or'.
+    */
+  private def triggerExpr(t: StageTrigger)(using sc: SyntaxContext): Doc =
+    t match
+      case StatePredicate(stageName, stateName, _) =>
+        expr(stageName) + text(".") + text(stateName)
+      case TriggerAnd(left, right, _) =>
+        // Wrap TriggerOr children in parentheses to preserve precedence
+        def childDoc(c: StageTrigger): Doc =
+          c match
+            case _: TriggerOr =>
+              paren(triggerExpr(c))
+            case _ =>
+              triggerExpr(c)
+        childDoc(left) + text(" and ") + childDoc(right)
+      case TriggerOr(left, right, _) =>
+        triggerExpr(left) + text(" or ") + triggerExpr(right)
 
 end WvletGenerator

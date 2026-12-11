@@ -1,0 +1,647 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package wvlet.lang.engine
+
+import wvlet.lang.compiler.Context
+import wvlet.lang.engine.catalog.BenchmarkKeys
+import wvlet.lang.engine.exec.TaskRunner
+import wvlet.lang.engine.plan.Optimization
+import wvlet.lang.engine.plan.OptimizerOptions
+import wvlet.lang.model.plan.Relation
+import wvlet.uni.test.UniTest
+
+/**
+  * Turning off any one planner optimization may change plans but never results: spec/basic and
+  * TPC-H, with each optimization disabled in turn, must still return the rows DuckDB returns (as
+  * they do with every optimization on, see [[EngineBasicSpecTest]] and [[EngineTPCHTest]]). This
+  * catches a query whose correct result secretly depends on an optimization.
+  *
+  * The queries are compiled, and their DuckDB rows computed, once for all optimizations: only the
+  * engine runs again for each one.
+  *
+  * Only the queries whose plan changes without the optimization run again: the same plan gives the
+  * rows the other tests check. No plan shows an optimization of how operators execute
+  * ([[executionOnly]]): these, and the rest of [[noPlanChange]], are off in groups of about ten,
+  * which every query runs. With `WVLET_ENGINE_VERIFY=all` ([[VerificationMode.runAll]]), every
+  * query runs without each one
+  */
+class EngineOptimizerToggleTest extends UniTest:
+
+  /** One spec folder's queries, compiled once. `skip` names the files left out */
+  private class ToggleSuite(open: => EngineConformance, skip: Set[String]):
+    private var opened = false
+    private lazy val c =
+      val conformance = open
+      opened = true
+      conformance
+
+    private class Query(
+        val name: String,
+        val fileName: String,
+        val relation: Relation,
+        val ctx: Context
+    ):
+      private var known: Option[c.Reference] = None
+
+      /** What DuckDB returns, asked once. An error is asked again, as it may not last */
+      def reference: c.Reference = known.getOrElse {
+        val r = c.referenceOf(relation)(using ctx)
+        if r.rows.isRight then
+          known = Some(r)
+        r
+      }
+
+    private lazy val queries: Seq[Query] = c
+      .units
+      .filterNot(u => skip.contains(u.sourceFile.fileName))
+      .flatMap { u =>
+        c.queries(u)((name, q) => Query(name, u.sourceFile.fileName, q, summon[Context]))
+      }
+
+    private def plansOf(options: OptimizerOptions): Seq[String] =
+      val engine = c.engine.withOptimizer(options)
+      queries.map(q => EngineConformance.explain(engine, q.relation)(using q.ctx))
+
+    private lazy val basePlans = plansOf(OptimizerOptions())
+
+    private def changed(options: OptimizerOptions): Seq[Query] = queries
+      .zip(basePlans)
+      .zip(plansOf(options))
+      .collect {
+        // An error of EXPLAIN doesn't show the plan
+        case ((q, base), plan) if base != plan || plan.startsWith("error: ") =>
+          q
+      }
+
+    /** How many queries' plans change with `options` */
+    def numChanged(options: OptimizerOptions): Int = changed(options).size
+
+    /**
+      * Fail unless the queries whose plans change with `options` return DuckDB's rows, skipping the
+      * files in `tooSlow`
+      */
+    def checkChanged(options: OptimizerOptions, tooSlow: Set[String]): Unit = check(
+      options,
+      changed(options).filterNot(q => tooSlow.contains(q.fileName))
+    )
+
+    /** Fail unless every query returns DuckDB's rows with `options` */
+    def checkAll(options: OptimizerOptions, tooSlow: Set[String]): Unit = check(
+      options,
+      queries.filterNot(q => tooSlow.contains(q.fileName))
+    )
+
+    private def check(options: OptimizerOptions, run: Seq[Query]): Unit =
+      val engine   = c.engine.withOptimizer(options)
+      val failures = run
+        .map { q =>
+          given Context = q.ctx
+          // Not `compare`, which would also run each query in every verification mode
+          c.compareTo(q.reference, q.name)(engine.execute(q.relation))
+        }
+        .filterNot(_.matched)
+      if failures.nonEmpty then
+        fail(failures.map(r => s"${r.name}: ${r.message}").mkString("\n"))
+
+    def close(): Unit =
+      if opened then
+        c.close()
+
+  end ToggleSuite
+
+  private val basic = ToggleSuite(
+    EngineConformance("spec/basic", Nil, _ => ()),
+    EngineBasicSpecTest.knownGaps
+  )
+
+  private val tpch =
+    val tables = EngineTPCHBench.tables
+    ToggleSuite(
+      EngineConformance(
+        "spec/tpch",
+        tables.map(t => s"create view ${t} as select * from 'spec/tpch/data/${t}.parquet'"),
+        engine =>
+          tables.foreach(t =>
+            engine.catalog.registerParquet(t, s"spec/tpch/data/${t}.parquet", BenchmarkKeys.tpch(t))
+          )
+      ),
+      Set.empty
+    )
+
+  /**
+    * The TPC-H and TPC-DS queries, compiled once for all optimizations, and their plans per base
+    * settings, planned once
+    */
+  private object plans:
+    private var opened      = Seq.empty[EnginePlanGolden.CompiledSuite]
+    private lazy val suites =
+      opened = EnginePlanGolden.suites.map(_.compile())
+      opened
+
+    private val basePlans = scala
+      .collection
+      .mutable
+      .Map
+      .empty[(OptimizerOptions, Int), Map[String, String]]
+
+    /** True if some plan with `options` isn't the one with `base`. Stops at the first such plan */
+    def differ(base: OptimizerOptions, options: OptimizerOptions): Boolean = suites
+      .iterator
+      .zipWithIndex
+      .exists { (suite, i) =>
+        val expected = basePlans.getOrElseUpdate((base, i), suite.plans(base).toMap)
+        suite.plans(options).exists((file, plan) => expected(file) != plan)
+      }
+
+    def close(): Unit = opened.foreach(_.close())
+
+  /**
+    * Queries too slow to run without an optimization: without OR factoring, q19's join has no
+    * equality key and becomes a cross join of lineitem and part
+    */
+  private val tpchTooSlow: Map[Optimization, Set[String]] = Map(
+    Optimization.FactorOr -> Set("q19.wv")
+  )
+
+  /**
+    * Optimizations whose TPC-H and TPC-DS plans `count_in_subqueries` replaces: the shared CTEs
+    * they re-plan or rewrite are read by IN subqueries that it computes at plan time (TPC-DS q14,
+    * q95). They are compared with it disabled on both sides
+    */
+  private val withoutCountIn: Set[Optimization] = Set(
+    Optimization.ReplanSemiJoinBuilds,
+    Optimization.ReplanSharedInputs,
+    Optimization.SelfJoinAggregate,
+    // TPC-H q20's aggregation is in an IN subquery computed at plan time
+    Optimization.LeftGroupKeySemiJoins
+  )
+
+  /**
+    * Optimizations that change no TPC-H or TPC-DS plan, with the reason. The comments name the
+    * tests that check that they take effect
+    */
+  private val noPlanChange: Map[Optimization, String] = Map(
+    // EngineWindowRewritesTest checks the five window rewrites' plans and rows
+    Optimization.CollapseWindowFrames -> "No TPC-H or TPC-DS window has such a frame or partition",
+    Optimization.WindowPartitionFilters -> "No TPC-H or TPC-DS window has such a filter above it",
+    Optimization.WindowSemiJoins  -> "No TPC-H or TPC-DS window has such a semi join above it",
+    Optimization.ReduceWindowKeys -> "No TPC-H or TPC-DS window has such keys",
+    Optimization.WindowTopNPrefix -> "No TPC-H or TPC-DS window has such a rank bound",
+    // EnginePlanningMemoTest checks that a subquery's correlation is checked once
+    Optimization.PlanningMemo ->
+      "Changes how often planning checks a subquery's correlation, not the plan",
+    // EngineSampleRowsTest checks the parts read and that the rows stay the same
+    Optimization.SampleScanParts -> "Changes row-count samples, which the benchmark queries lack",
+    // CommonSubexpressionsTest checks that both ways share the same subexpressions
+    Optimization.CseHashedKeys ->
+      "Changes how common subexpressions are counted, not which ones are shared",
+    // EngineEagerAggregationTest checks the rewrite; it needs join orders of about the same cost
+    Optimization.EagerJoinOrder ->
+      "Fires only when two join orders cost about the same, as TPC-H q10's do at SF100",
+    // EngineLateColumnsTest checks the rewrite and its rows; it needs 64x the limit's rows at the
+    // sort, which the golden scales don't reach (TPC-H q10 sorts at most 150 customers)
+    Optimization.LateColumns ->
+      "Fires only above 64 rows per kept row at the sort, beyond the golden plans' scales",
+    // The subqueries become the same constants either way, one query per group or per subquery
+    Optimization.PrefetchScalarSubqueries ->
+      "Changes how scalar subqueries are evaluated while planning, not the plan",
+    // EnginePresizeAggregatesTest checks that the flag sets the aggregations' group estimates
+    Optimization.PresizeAggregates ->
+      "Changes the initial size of aggregation tables, not the plan",
+    // EngineMaterializedCTEStatsTest checks that the flag changes the plan
+    Optimization.ReplanCTEBodies -> "No TPC-H or TPC-DS shared CTE body reads another shared CTE",
+    // StatsTest checks that both ways count the same distinct values
+    Optimization.PrimitiveResultDistinct ->
+      "Changes how a computed CTE's distinct values are counted, not the counts",
+    // ParallelResultStatsTest checks that both ways count the same values and rows
+    Optimization.ParallelResultStats ->
+      "Changes which threads compute a computed CTE's statistics, not the plans",
+    // PartitionedAggOpTest checks that both ways give the same partitions
+    Optimization.ParallelAggPartitioning ->
+      "Changes how aggregation input is routed to partitions, not the plan",
+    // DeferredNullChecksTest checks that both ways give the same null checks
+    Optimization.DeferredNullChecks ->
+      "Changes how IS NULL reads a column not gathered yet, not the plan",
+    // EnginePlanAcceleratorTest checks that the flag offers plans to an accelerator
+    Optimization.GpuOffload ->
+      "Changes plans only with a PlanAccelerator, which these engines don't have",
+    // EngineConcurrentSharedCTEsTest checks that the flag starts the results concurrently
+    Optimization.ConcurrentSharedCTEs ->
+      "Changes when shared CTE results are computed, not the plan",
+    // EngineConcurrentJoinBuildsTest checks that the flag runs a pipeline's builds as one step
+    Optimization.ConcurrentJoinBuilds ->
+      "Changes when the hash join builds of a pipeline run, not the plan",
+    // EngineWindowTopNTest checks that the flag reaches the window operators, and WindowOpTest that
+    // both folds give the same values
+    Optimization.RunningWindowKernels ->
+      "Changes how running window aggregates are folded, not the plan",
+    // EngineRuntimeJoinFiltersTest and EngineScanRowFiltersTest check that the flag puts per-row
+    // join filters into the probe scans' row filters, with the same rows
+    Optimization.ScanJoinRowFilters ->
+      "Changes where probe scans test per-row join filters, not the plan",
+    // EngineScanRowFiltersTest checks that the flag orders the probe scans' row filters, with the
+    // same rows
+    Optimization.JoinRowFiltersFirst ->
+      "Changes the order of a probe scan's row filter conjuncts, not the plan",
+    // EngineScanRowFiltersTest checks that the flag orders a sparse key's filter after a dense one
+    Optimization.SparseKeyPassRates ->
+      "Changes the estimated pass rates that order a probe scan's row filters, not the plan",
+    // JoinBuildKeyStepsTest checks that the parallel key steps find the same rows
+    Optimization.ParallelJoinKeys ->
+      "Changes which threads compute a join build's keys and table, not the plan",
+    // LongJoinTableTest checks that both entry layouts find the same rows
+    Optimization.NarrowJoinEntries ->
+      "Changes how a flat join table lays out its entries, not the plan",
+    // LongJoinTableTest checks the size limit with and without the flag
+    Optimization.LargeFlatTables ->
+      "Changes how many slots a flat join table may take, not the plan",
+    // EngineScanRowFiltersTest checks that the flag skips the row groups holding no build key
+    Optimization.KeySetRowGroups ->
+      "Changes which row groups a probe scan reads by its join filters' keys, not the plan",
+    // ParquetFolderTest checks that a folder reads the same rows as its files, split and with stats
+    Optimization.FolderFileScans -> "Changes how a folder of Parquet files is read, not the plan",
+    // IcebergFilesTest and ParquetFolderTest check that Iceberg tables and schema-evolved folders
+    // read the same rows file by file; the golden plans read single files
+    Optimization.DatasetFileScans ->
+      "Changes how an Iceberg table or schema-evolved folder is read, not the plan",
+    // ParquetFolderTest checks that a partitioned folder's row filters return the same rows
+    Optimization.PartitionRowFilters ->
+      "Changes which partitioned folders take row filters, which the golden sources aren't",
+    // JoinEnumeratorTest and ParquetFolderTest check that the credit reorders the joins over
+    // partitions holding one key value each, which the generated golden sources have none of
+    Optimization.PartitionProbeScanCost ->
+      "Changes join order only over Parquet parts holding one key value each",
+    // IcebergFilesTest checks that an Iceberg table of plain files splits into row groups
+    Optimization.IcebergRowGroups -> "Changes how an Iceberg table's files are read, not the plan",
+    // EngineParallelColumnDecodeTest checks that the flag decodes a single row group's columns as
+    // tasks, with the same rows
+    Optimization.ParallelColumnDecode ->
+      "Changes how a single row group's columns are decoded, not the plan",
+    // EngineParallelColumnDecodeTest checks that the flag builds PLAIN strings by row ranges, with
+    // the same rows
+    Optimization.ParallelStringDecode ->
+      "Changes how a parallel decode builds its strings, not the plan",
+    // MorselOpTest and EngineSliceSingleBatchProbesTest check that a run over one batch slices,
+    // with the same rows
+    Optimization.SliceSingleBatchProbes ->
+      "Changes how a pipeline over one batch is split into tasks, not the plan",
+    // EngineSharedScansTest checks that TPC-H q22's subquery reads the shared customer scan
+    Optimization.MatchCopiedSubqueryScans ->
+      "Changes which scan a plan-time subquery reads, which the root plan doesn't show",
+    // GroupTableTest checks that nearly unique columns give up their codes after a few rows
+    Optimization.StringCodeProbe ->
+      "Changes when a join build gives up its string codes, not the plan",
+    // EngineWindowTopNTest checks that the flag reaches the window operators, and WindowOpTest that
+    // shared partitions give the same values
+    Optimization.WindowSharePartitions ->
+      "Changes how often window partitions are sorted, not the plan",
+    // EngineWindowTopNTest checks that the flag reaches the window operators, and
+    // WindowSortKernelTest that both sorts give the same row order
+    Optimization.WindowSortKernels -> "Changes how window partitions are sorted, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the partial aggregates, and
+    // PartialAggSkipTest that passing rows through gives the same final groups
+    Optimization.AdaptivePartialAggs ->
+      "Changes when partial aggregates stop grouping, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the partitioned aggregations, and
+    // AggKeyPackingTest that packed keys give the same groups
+    Optimization.PackAggKeys -> "Changes how partitioned aggregations compare keys, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flags reach the aggregations, and
+    // PackedGroupTableTest that packed and unscaled keys give the same groups
+    Optimization.StreamPackAggKeys -> "Changes how aggregations compare keys, not the plan",
+    Optimization.LongDecimalKeys   -> "Changes how aggregations compare keys, not the plan",
+    // EngineJoinBuildStringCodesTest checks that the flag reaches the joins, and GroupTableTest the
+    // grouping
+    Optimization.JoinBuildStringCodes ->
+      "Changes how join builds hold strings and aggregations compare them, not the plan",
+    // EngineDictionaryGroupKeysTest checks that the flag reaches the scans, and GroupTableTest that
+    // grouping by dictionary codes gives the same groups
+    Optimization.DictionaryGroupKeys ->
+      "Changes how scans decode strings and aggregations compare them, not the plan",
+    // EngineDictionaryEntryScansTest checks that the flag reaches the scans and that reading
+    // dictionary entries only gives the same strings
+    Optimization.DictionaryEntryScans ->
+      "Changes how scans copy dictionary-encoded strings, not the plan",
+    // EnginePlainStringBytesTest checks that the flag reaches the scans and that the results
+    // match String vectors
+    Optimization.PlainStringBytes -> "Changes how scans hold PLAIN strings, not the plan",
+    // EngineLazyDictionaryStringsTest checks that the flag reaches the scans and that the
+    // entries-backed vectors give the same strings
+    Optimization.LazyDictionaryStrings ->
+      "Changes how scans hold dictionary-encoded strings, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the hash aggregations, and
+    // FusedAccumulatorsTest that the fused loop gives the same counts and sums
+    Optimization.FusedAccumulators ->
+      "Changes how hash aggregations fold their aggregates, not the plan",
+    // FusedDecimalMulTest checks that the fused products equal Arith's, and that the flag reaches
+    // the projections
+    Optimization.FusedDecimalArith ->
+      "Changes how decimal products of a constant sum evaluate; they print as before",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the hash aggregations, and
+    // FusedAccumulatorsTest that the column-major fold gives the same counts and sums
+    Optimization.ColumnMajorFusedSums ->
+      "Changes the order in which fused hash aggregations fold their sums, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the partial aggregates, and
+    // PartialAggSkipTest that one-row partial results give the same groups
+    Optimization.OneRowPartials ->
+      "Changes how partial aggregates build their one-row results, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the hash aggregations, and
+    // SelectedInputsTest that reading deferred columns in place gives the same groups
+    Optimization.AggregateSelectedRows ->
+      "Changes how hash aggregations read deferred input columns, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the projections and hash
+    // aggregations, and DenseSelectedRowsTest that computing over the source rows gives the same
+    // results
+    Optimization.DenseSelectedRows ->
+      "Changes how projections and aggregations read a filter's deferred columns",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the hash aggregations, and
+    // AggScratchBuffersTest that reused arrays give the same results
+    Optimization.AggScratchBuffers ->
+      "Changes which arrays hash aggregations compute into, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the hash aggregations, and
+    // LongGroupTableTest that the table gives the same groups as a GroupTable
+    Optimization.LongGroupTables ->
+      "Changes how hash aggregations look up single Int64 keys, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the hash aggregations, and
+    // LongGroupTableTest that grouping runs gives the same groups as hashing
+    Optimization.SortedGroupRuns ->
+      "Changes how hash aggregations assign ids to sorted single Int64 keys, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the partitioned aggregations, and
+    // SortedAggSplitsTest that splitting sorted input gives the same groups as hash routing
+    Optimization.SortedAggSplits ->
+      "Changes how partitioned aggregations split sorted input, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the partitioned aggregations, and
+    // PartitionedAggOpTest that routing by the packed key gives the same groups
+    Optimization.PackedAggRouting ->
+      "Changes how partitioned aggregations route rows to partitions, not the plan",
+    // EngineAdaptivePartialAggsTest checks that the flag reaches the partitioned aggregations, and
+    // PartitionedAggOpTest that sizing by rows gives the same groups
+    Optimization.SizePartitionsByRows ->
+      "Changes how partitioned aggregations size their group tables, not the plan",
+    // EngineDictionaryFiltersTest checks that the flag reaches the filters and that per-entry
+    // evaluation keeps the same rows
+    Optimization.DictionaryFilters ->
+      "Changes how filters evaluate dictionary-coded strings, not the plan",
+    // EngineDictionaryFiltersTest checks that the flag reaches the filters, and SelectionTest that
+    // per-entry selection keeps the same rows
+    Optimization.DictionarySelection ->
+      "Changes how filters select rows of dictionary-coded strings, not the plan",
+    // MemoryAccountingTest checks that the flag turns reservations and limits off
+    Optimization.MemoryAccounting ->
+      "Changes whether queries count their memory against a limit, not the plan",
+    // ParquetFooterCacheTest checks that the flag reuses parsed footers
+    Optimization.ParquetFooterCache -> "Changes how often Parquet footers are parsed, not the plan",
+    // LogCatalogPruningTest checks the pruned files, plans, and conflicts of L-Store tables
+    Optimization.LogCatalogPruning -> "No TPC-H or TPC-DS table is an L-Store table",
+    // LogCatalogRootsTest checks that writes compact only with the flag, and the same reads
+    Optimization.LogCatalogCompaction ->
+      "Changes when L-Store writes compact the catalog, not plans",
+    // LogCatalogExpiryTest checks that writes expire only with the flag
+    Optimization.LogCatalogExpiry -> "Changes when L-Store writes delete expired files, not plans",
+    // LogFileRewriteTest checks that writes merge small files only with the flag
+    Optimization.LogFileRewrite -> "Changes when L-Store writes merge small files, not plans",
+    // LogIcebergExportTest checks that writes refresh a following export only with the flag
+    Optimization.LogIcebergExportRefresh ->
+      "Changes when L-Store writes refresh Iceberg exports, not plans",
+    // LogColumnIdsTest checks that alter commits only the schema with the flag, and rewrites without
+    Optimization.LogMetadataSchemaChanges -> "Changes how L-Store alter writes files, not plans",
+    // EngineMaskedCaseWhenTest checks that the flag reaches the projections, and CaseWhenTest that
+    // masking gives the same values as the branch choice
+    Optimization.MaskedCaseWhen -> "Changes how CASE expressions build their output, not the plan",
+    // EngineCaseAggFiltersTest checks that the flag reaches the CASE expressions, and CaseWhenTest
+    // that picking constants gives the same values as the branch choice
+    Optimization.ConstCaseSelect -> "Changes how CASE expressions build their output, not the plan",
+    // EngineDictionaryAggFiltersTest checks that the flag reaches the aggregates, and
+    // PerSharedDictEntryTest that per-entry results give the same values as per-row evaluation
+    Optimization.DictionaryAggFilters ->
+      "Changes how aggregate FILTERs evaluate dictionary-coded strings, not the plan",
+    // EngineRoutedAggFiltersTest checks that the flag reaches the aggregates, and
+    // RoutedAggFiltersTest that routing gives the same results as each FILTER's own mask
+    Optimization.RoutedAggFilters ->
+      "Changes how aggregate FILTERs over one dictionary fold their rows, not the plan",
+    // EngineSubstringInListsTest checks that the flag reaches the filters, and SubstringInListTest
+    // that region lookups give the same rows as built substrings
+    Optimization.SubstringInLists -> "Changes how string IN lists test substrings, not the plan",
+    // EngineRuntimeJoinFiltersTest checks that the flag sets per-row filters on probe scans
+    Optimization.RowJoinFilters -> "Changes which rows the probe scans emit, not the plan",
+    // RankFilterRowsTest checks the estimates. TPC-DS q44 already builds on its rankings at SF0.1;
+    // the toggle flips its build side at SF10
+    Optimization.RankFilterRows ->
+      "Changes TPC-DS q44's join order at SF10, not at the golden plans' SF0.1",
+    // SampledStringDistinctTest checks the join order; golden plans' string columns all have counts
+    Optimization.SampledStringDistinct ->
+      "Changes join order only over string keys of files past 1M rows (TPC-DS q85 at SF100)",
+    // FairTaskQueueTest and ThreadPoolRunnerFairTest check the scheduling
+    Optimization.FairTaskScheduling -> "Changes which query's pool task runs next, not the plan",
+    Optimization.FairCoordinators   ->
+      "Changes which query's coordinator task runs next, not the plan",
+    // AggSpillTest checks that the flag keeps a spilling aggregation's input in memory
+    Optimization.SpillAggregation ->
+      "Changes whether aggregations past the spill threshold spill their input, not the plan",
+    // PartitionedAggOpTest checks that a spilled partition's rows reach several partitions
+    Optimization.SpilledRoutingRemix ->
+      "Changes which partition task aggregates a spilled partition's rows, not the plan",
+    // SpilledGroupFilterTest checks which groups a spilled aggregation emits
+    Optimization.FilterSpilledGroups ->
+      "Changes which groups a spilled aggregation emits below a filter, not the plan",
+    // AggSpillTest checks that an aggregation whose routed copy doesn't fit spills its input
+    Optimization.CountAggRouting ->
+      "Changes whether aggregations reserve their routed copy and spill, not the plan",
+    // JoinSpillTest checks that the flag keeps a spilling join's build in memory
+    Optimization.SpillJoin ->
+      "Changes whether join builds past the spill threshold spill partitions, not the plan",
+    // SpillThresholdTest checks the default threshold with and without the flag
+    Optimization.SpillHeadroom -> "Changes the default spill threshold, not the plan",
+    // SortSpillTest checks that the flag keeps a spilling sort's input in memory
+    Optimization.SpillSort ->
+      "Changes whether sorts past the spill threshold write sorted runs, not the plan",
+    // WindowSpillTest checks that the flag keeps a spilling window's input in memory
+    Optimization.SpillWindow ->
+      "Changes whether windows past the spill threshold spill their input, not the plan",
+    // MemoryAccountingTest checks that shared results return their memory after their last reader
+    Optimization.ReleaseCTEResults ->
+      "Changes when shared CTE results drop their rows, not the plan",
+    // CTESpillTest checks spilled results against in-memory runs
+    Optimization.SpillCTEResults ->
+      "Changes whether shared CTE results past the spill threshold go to a file, not the plan",
+    // SpillBlocksTest and AggSpillTest check the spilled rows and bytes with and without the flag
+    Optimization.Latin1SpillStrings -> "Changes how spill files hold strings, not the plan",
+    // CTESpillTest checks the encoded rows with and without the flag
+    Optimization.ParallelSharedSpill ->
+      "Changes which thread encodes a spilled shared result, not the plan",
+    // ScanDecodeBudgetTest checks that the flag lets every part run at once
+    Optimization.BoundScanDecode -> "Changes how many scan parts decode at once, not the plan",
+    // EngineConcurrentJoinBuildsTest checks the order of the builds
+    Optimization.BreakerBuildsFirst -> "Changes the order in which join builds run, not the plan",
+    // RowKeyFilterTest checks the bitmap past MaxKeys
+    Optimization.LargeBuildRowFilter ->
+      "Changes which per-row filter a large join build sets, not the plan",
+    // JoinSpillTest checks spilled joins with and without the Bloom filter
+    Optimization.SpillJoinProbeBloom ->
+      "Changes which probe rows of a spilled join go to files, not the plan",
+    // BloomFillTest checks the filter's bits against the serial fill's
+    Optimization.SpillBloomParallelFill ->
+      "Changes which threads fill a spilled build's Bloom filter, not the plan",
+    // SpilledBuildTest checks the spilled build's filters
+    Optimization.SpilledBuildRowFilter ->
+      "Changes which per-row filter a spilled join build sets, not the plan",
+    // SpilledBuildTest checks what a second build gets meanwhile
+    Optimization.ReleaseInputBeforeSpill ->
+      "Changes when a refused join build returns its reservation, not the plan",
+    // SpilledBuildTest checks which builds return to memory
+    Optimization.UnspillUnevictedBuild ->
+      "Changes which join builds count as spilled, not the plan",
+    // JoinSpillTest checks the stages' rows, tasks and order
+    Optimization.ParallelSpillStages ->
+      "Changes which threads join spilled partitions, not the plan",
+    // JoinSpillTest checks that split spill tails build their partitions without hanging
+    Optimization.SpillTailLocalBuilds ->
+      "Changes which threads build spilled partitions' joins, not the plan",
+    // BoundedHashJoinTest checks the output batches with and without the flag
+    Optimization.BoundHashJoins -> "Changes the size of hash joins' output batches, not the plan",
+    // NestedLoopJoinTest checks the output batches with and without the flag
+    Optimization.BoundNestedLoops ->
+      "Changes the size of nested-loop joins' output batches, not the plan",
+    // RemoteKeyFilterTest (runner) checks the rows read with and without it
+    Optimization.RemoteKeyFilters ->
+      "Only remote parts of federated statements take build keys; no golden plan has one",
+    // RemoteKeyFilterTest (runner) checks the rows read with and without it
+    Optimization.RemoteStringKeyFilters ->
+      "Only remote parts of federated statements take string build keys; no golden plan has one",
+    // ConnectedComponentsOpTest and ConnectedComponentsQueryTest check both algorithms' rows
+    Optimization.UnionFindComponents ->
+      "Changes how connected_components computes, not the plan; no TPC-H or TPC-DS query has one",
+    // ConnectedComponentsOpTest checks the parallel ids' rows
+    Optimization.ParallelConnectedComponents ->
+      "Changes how connected_components computes; no TPC-H or TPC-DS query has one",
+    // EngineBoundExprSimplifierTest checks its scan filters and rows
+    Optimization.UnwrapDateCasts ->
+      "The golden-plan TPC-H and TPC-DS queries compare dates with date literals"
+  )
+
+  /**
+    * Optimizations of [[noPlanChange]] that do rewrite or order plans, though not the TPC-H or
+    * TPC-DS plans of the golden scales: spec/basic has plans that some of them change
+    */
+  private val changesOtherPlans: Set[Optimization] = Set(
+    Optimization.CollapseWindowFrames,
+    Optimization.WindowPartitionFilters,
+    Optimization.WindowSemiJoins,
+    Optimization.ReduceWindowKeys,
+    Optimization.WindowTopNPrefix,
+    Optimization.EagerJoinOrder,
+    Optimization.LateColumns,
+    Optimization.ReplanCTEBodies,
+    Optimization.RankFilterRows,
+    Optimization.SampledStringDistinct,
+    Optimization.PartitionProbeScanCost
+  )
+
+  /** Optimizations of how operators execute, which no plan shows */
+  private val executionOnly: Set[Optimization] = noPlanChange.keySet -- changesOtherPlans
+
+  /**
+    * The rows and columns of a grid of the optimizations in [[noPlanChange]], also those of
+    * [[changesOtherPlans]], which may change no plan of the two suites. Two of them share at most
+    * one group, so for any pair there is a group with the first off and the second on
+    */
+  private val executionGroups: Seq[Set[Optimization]] =
+    val all  = Optimization.values.toIndexedSeq.filter(noPlanChange.contains)
+    val side = math.ceil(math.sqrt(all.size)).toInt
+    val grid = all.zipWithIndex
+    grid.groupMap((_, i) => i / side)(_._1).toSeq.sortBy(_._1).map(_._2.toSet) ++
+      grid.groupMap((_, i) => i % side)(_._1).toSeq.sortBy(_._1).map(_._2.toSet)
+
+  override def afterAll: Unit =
+    basic.close()
+    tpch.close()
+    plans.close()
+
+  test("find the queries whose plans change") {
+    val off = OptimizerOptions().withDisabled(Optimization.PruneColumns)
+    (basic.numChanged(off) >= 60) shouldBe true
+    (tpch.numChanged(off) >= 20) shouldBe true
+  }
+
+  for (group, i) <- executionGroups.zipWithIndex do
+    test(
+      s"spec/basic and spec/tpch without group ${i}: ${group
+          .map(_.name)
+          .toSeq
+          .sorted
+          .mkString(", ")}"
+    ) {
+      val options = OptimizerOptions().withDisabled(group.toSeq*)
+      basic.checkAll(options, Set.empty)
+      tpch.checkAll(options, Set.empty)
+    }
+
+  test("turn every optimization of no changed plan off, with any other one on") {
+    for
+      a <- noPlanChange.keySet
+      b <- noPlanChange.keySet
+      if a != b
+    do
+      executionGroups.exists(g => g.contains(a) && !g.contains(b)) shouldBe true
+  }
+
+  for o <- Optimization.values do
+    val options = OptimizerOptions().withDisabled(o)
+    val tooSlow = tpchTooSlow.getOrElse(o, Set.empty)
+
+    if VerificationMode.runAll then
+      test(s"spec/basic without ${o.name}") {
+        basic.checkAll(options, Set.empty)
+      }
+
+      test(s"spec/tpch without ${o.name}") {
+        tpch.checkAll(options, tooSlow)
+      }
+    else if !executionOnly.contains(o) then
+      test(s"plans of spec/basic that change without ${o.name}") {
+        basic.checkChanged(options, Set.empty)
+      }
+
+      test(s"plans of spec/tpch that change without ${o.name}") {
+        tpch.checkChanged(options, tooSlow)
+      }
+
+    test(s"disabling ${o.name} changes some TPC-H or TPC-DS plan") {
+      if TaskRunner.default.parallelism <= 1 && o == Optimization.Parallelize then
+        ignore("Plans are not parallelized on one processor")
+      noPlanChange.get(o).foreach(ignore(_))
+      val base =
+        if o == Optimization.PrefixLikeSelectivity then
+          // Sampled string values estimate the prefix LIKEs of Parquet scans first
+          OptimizerOptions().withDisabled(Optimization.StringValueSelectivity)
+        else if o == Optimization.NestedGroupEstimates then
+          // TPC-DS q65's nested aggregation reads its shared CTE's exact row count otherwise
+          OptimizerOptions().withDisabled(Optimization.ShareDuplicateSubqueries)
+        else if o == Optimization.LeftGroupKeySemiJoins then
+          // TPC-H q20's aggregation is on the right of its join once probe scans are charged
+          OptimizerOptions().withDisabled(
+            Optimization.CountInSubqueries,
+            Optimization.ProbeScanCost
+          )
+        else if withoutCountIn.contains(o) then
+          OptimizerOptions().withDisabled(Optimization.CountInSubqueries)
+        else
+          OptimizerOptions()
+      val changed = plans.differ(base, base.withDisabled(o))
+      if !changed then
+        fail(s"Disabling ${o.name} changed no plan: is the flag wired to the optimization?")
+    }
+
+  end for
+
+end EngineOptimizerToggleTest

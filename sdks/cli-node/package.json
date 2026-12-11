@@ -1,0 +1,56 @@
+{
+  "name": "@wvlet/cli",
+  "version": "0.0.0",
+  "description": "wvlet command-line compiler for Node.js — compile .wv flow-style queries to SQL",
+  "type": "module",
+  "bin": {
+    "wvlet": "./bin/wvlet.js"
+  },
+  "scripts": {
+    "build:scalajs": "cd ../.. && ./sbt cliCoreJS/fullLinkJS",
+    "build:scalajs:dev": "cd ../.. && ./sbt cliCoreJS/fastLinkJS",
+    "build": "pnpm run build:scalajs",
+    "prepublishOnly": "pnpm run build",
+    "test": "node --test test/*.test.js"
+  },
+  "files": [
+    "bin",
+    "lib/main.js",
+    "src",
+    "README.md"
+  ],
+  "dependencies": {
+    "koffi": "^3.4.0"
+  },
+  "optionalDependencies": {
+    "@duckdb/node-bindings-darwin-arm64": "2.0.1-r.1",
+    "@duckdb/node-bindings-darwin-x64": "2.0.1-r.1",
+    "@duckdb/node-bindings-linux-arm64": "2.0.1-r.1",
+    "@duckdb/node-bindings-linux-arm64-musl": "2.0.1-r.1",
+    "@duckdb/node-bindings-linux-x64": "2.0.1-r.1",
+    "@duckdb/node-bindings-linux-x64-musl": "2.0.1-r.1",
+    "@duckdb/node-bindings-win32-arm64": "2.0.1-r.1",
+    "@duckdb/node-bindings-win32-x64": "2.0.1-r.1"
+  },
+  "keywords": [
+    "wvlet",
+    "sql",
+    "query",
+    "compiler",
+    "cli"
+  ],
+  "author": "wvlet.org",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wvlet/wvlet.git",
+    "directory": "sdks/cli-node"
+  },
+  "bugs": {
+    "url": "https://github.com/wvlet/wvlet/issues"
+  },
+  "homepage": "https://wvlet.org/",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

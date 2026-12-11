@@ -7,14 +7,13 @@ import java.nio.file.{Files, Path, Paths}
 /**
   * Parse-only checker for external directories.
   *
-  * Usage:
-  *   ExternalParseOnlyMain --dir <path> [--limit <n>]
-  *   ExternalParseOnlyMain <path> [--limit <n>]
+  * Usage: ExternalParseOnlyMain --dir <path> [--limit <n>] ExternalParseOnlyMain <path> [--limit
+  * <n>]
   */
 object ExternalParseOnlyMain:
 
   def main(args: Array[String]): Unit =
-    val dir = parseDirArg(args).orElse(sys.env.get("WVLET_EXTERNAL_DIR"))
+    val dir      = parseDirArg(args).orElse(sys.env.get("WVLET_EXTERNAL_DIR"))
     val limitOpt = parseLimitArg(args)
 
     dir match
@@ -35,9 +34,12 @@ object ExternalParseOnlyMain:
         }
 
         val allUnits = CompilationUnit.fromPath(resolvedPath.toString)
-        val units = limitOpt match
-          case Some(n) => allUnits.take(n)
-          case None    => allUnits
+        val units    =
+          limitOpt match
+            case Some(n) =>
+              allUnits.take(n)
+            case None =>
+              allUnits
 
         if units.isEmpty then
           throw new IllegalArgumentException(
@@ -54,15 +56,25 @@ object ExternalParseOnlyMain:
           catch
             case e: Throwable =>
               failure += 1
-              System.err.println(s"[parse failed] ${unit.relativeFilePath}: ${Option(e.getMessage).getOrElse(e.getClass.getName)}")
+              System
+                .err
+                .println(
+                  s"[parse failed] ${unit.relativeFilePath}: ${Option(e.getMessage).getOrElse(
+                      e.getClass.getName
+                    )}"
+                )
         }
 
         println(s"Parsed: ${success}/${units.size}")
         if failure > 0 then
           throw new RuntimeException(s"Parse failed: ${failure}/${units.size}")
+    end match
+
+  end main
 
   private def parseDirArg(args: Array[String]): Option[String] =
-    if args == null || args.isEmpty then None
+    if args == null || args.isEmpty then
+      None
     else
       val idx = args.indexOf("--dir")
       if idx >= 0 && idx + 1 < args.length then
@@ -72,13 +84,15 @@ object ExternalParseOnlyMain:
         Option(args(0)).filter(a => a.nonEmpty && !a.startsWith("-"))
 
   private def parseLimitArg(args: Array[String]): Option[Int] =
-    if args == null || args.isEmpty then None
+    if args == null || args.isEmpty then
+      None
     else
       val idx = args.indexOf("--limit")
       if idx >= 0 && idx + 1 < args.length then
         val raw = args(idx + 1)
-        val n =
-          try raw.toInt
+        val n   =
+          try
+            raw.toInt
           catch
             case _: NumberFormatException =>
               throw new IllegalArgumentException(s"Invalid --limit value: ${raw}")
@@ -89,7 +103,7 @@ object ExternalParseOnlyMain:
         None
 
   private def resolveExistingDir(path: String): Option[Path] =
-    val p = Paths.get(path)
+    val p          = Paths.get(path)
     val candidates =
       if p.isAbsolute then
         Seq(p)
